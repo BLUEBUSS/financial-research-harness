@@ -79,7 +79,11 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
 
     if (command === "scan") {
       if (!first) throw new Error("missing project path");
-      const result = await scanChanges({ projectRoot: resolve(first), runId: option(args, "--run-id") ?? `run_${Date.now()}` });
+      const result = await scanChanges({
+        projectRoot: resolve(first),
+        baselineId: option(args, "--baseline-id"),
+        runId: option(args, "--run-id") ?? `run_${Date.now()}`
+      });
       write(io, result);
       return 0;
     }

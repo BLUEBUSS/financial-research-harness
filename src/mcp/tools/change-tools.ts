@@ -4,7 +4,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ResearchChangeSchema } from "../../domain/schemas.js";
 import { scanChanges } from "../../change/scanner.js";
-import { buildBaselineCandidate } from "../../project/baseline-candidate.js";
+import { buildBaselineCandidate, promoteBaselineCandidate } from "../../project/baseline-candidate.js";
 import { parseMarkdownObject } from "../../storage/markdown-object.js";
 import { MarkdownObjectStore, assertSafeObjectId } from "../../storage/object-store.js";
 import { absolutePathSchema, errorResult, successResult } from "../register-tools.js";
@@ -22,6 +22,23 @@ export function registerChangeTools(server: McpServer): void {
       try {
         const candidate = await buildBaselineCandidate({ projectRoot, candidateId: baselineId });
         return successResult({ ...candidate, requiresConfirmation: true });
+      } catch (error) {
+        return errorResult(error);
+      }
+    }
+  );
+
+  server.registerTool(
+    "research_baseline_promote",
+    {
+      title: "Promote baseline candidate",
+      description: "Promote one explicitly selected baseline candidate to accepted state and persist the project pointer.",
+      inputSchema: { projectRoot: absolutePathSchema, candidateId: z.string().min(1) },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    async ({ projectRoot, candidateId }) => {
+      try {
+        return successResult(await promoteBaselineCandidate({ projectRoot, candidateId }));
       } catch (error) {
         return errorResult(error);
       }

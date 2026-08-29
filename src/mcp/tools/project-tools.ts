@@ -56,7 +56,7 @@ export function registerProjectTools(server: McpServer): void {
           profile: manifest.profile,
           status: manifest.status,
           primaryEntityId: manifest.primaryEntityId,
-          acceptedBaselineId: undefined,
+          acceptedBaselineId: manifest.acceptedBaselineId,
           statePaths: manifest.context.defaultStatePaths
         });
       } catch (error) {

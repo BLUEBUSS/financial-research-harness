@@ -106,4 +106,39 @@ describe("change scanner", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("refuses to guess an accepted baseline from filenames", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-scan-pointer-"));
+    try {
+      await initializeProject({
+        root,
+        id: "project_acme",
+        name: "Acme Research",
+        primaryEntity: {
+          id: "entity_acme",
+          type: "company",
+          name: "Acme Corporation",
+          aliases: [],
+          identifiers: { registry: "acme" }
+        },
+        now: "2026-08-30T00:00:00Z"
+      });
+      await mkdir(join(root, ".research", "baselines"), { recursive: true });
+      const baseline = {
+        id: "baseline_old",
+        projectId: "project_acme",
+        acceptedAt: "2026-08-30T00:00:00Z",
+        claimVersions: {},
+        factIds: [],
+        relationshipIds: [],
+        watchpointIds: []
+      };
+      await writeFile(join(root, ".research", "baselines", "baseline_old.json"), JSON.stringify(baseline));
+      await writeFile(join(root, ".research", "baselines", "baseline_new.json"), JSON.stringify({ ...baseline, id: "baseline_new" }));
+
+      await expect(scanChanges({ projectRoot: root, runId: "run_pointer" })).rejects.toThrow(/accepted baseline|pointer/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

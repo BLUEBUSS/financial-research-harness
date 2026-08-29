@@ -13,6 +13,7 @@ import {
 } from "../domain/schemas.js";
 import { parseMarkdownObject } from "../storage/markdown-object.js";
 import { MarkdownObjectStore, assertSafeObjectId } from "../storage/object-store.js";
+import { parseManifest } from "../project/manifest.js";
 import { classifyChange } from "./classification.js";
 import { groupByEvent } from "./group-events.js";
 
@@ -27,14 +28,9 @@ type FactRecord = Fact & {
 
 export type ScannedResearchChange = ResearchChange & { inboxVisible: boolean };
 
-async function latestBaselineId(projectRoot: string): Promise<string | undefined> {
-  const entries = await readdir(join(projectRoot, ".research", "baselines"), { withFileTypes: true }).catch(() => []);
-  const files = entries.filter((entry) => entry.isFile() && entry.name.endsWith(".json")).map((entry) => entry.name);
-  return files.sort().at(-1)?.replace(/\.json$/, "");
-}
-
 async function readBaseline(projectRoot: string, baselineId?: string) {
-  const id = baselineId ?? (await latestBaselineId(projectRoot));
+  const manifest = parseManifest(await readFile(join(projectRoot, "research-project.yaml"), "utf8"));
+  const id = baselineId ?? manifest.acceptedBaselineId;
   if (!id) throw new Error("no accepted baseline was found");
   const path = join(projectRoot, ".research", "baselines", `${assertSafeObjectId(id)}.json`);
   return BaselineSchema.parse(JSON.parse(await readFile(path, "utf8")));

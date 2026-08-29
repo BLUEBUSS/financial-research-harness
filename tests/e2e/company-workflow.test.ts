@@ -78,7 +78,7 @@ describe("generic company research acceptance workflow", () => {
           evidenceLinkIds: ["evidence_1"]
         })}\n`
       );
-      expect(await cli(["scan", root, "--run-id", "run_acceptance"])).toBe(0);
+      expect(await cli(["scan", root, "--baseline-id", "baseline_accepted", "--run-id", "run_acceptance"])).toBe(0);
       const scan = JSON.parse(output.at(-1) ?? "{}");
       expect(scan.changes[0].affectedClaimIds).toEqual(["claim_demand"]);
       output.length = 0;

@@ -14,6 +14,7 @@ export const ProjectManifestSchema = z.object({
   createdAt: nonEmptyString,
   updatedAt: nonEmptyString,
   status: z.enum(["active", "paused", "archived"]),
+  acceptedBaselineId: nonEmptyString.optional(),
   primaryEntityId: nonEmptyString,
   entities: z.array(nonEmptyString).min(1),
   sourcePolicy: z.object({

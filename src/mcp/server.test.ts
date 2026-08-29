@@ -12,6 +12,7 @@ const expectedTools = [
   "research_source_import",
   "research_source_index",
   "research_baseline_build",
+  "research_baseline_promote",
   "research_context_get",
   "research_change_scan",
   "research_change_list",
@@ -67,6 +68,46 @@ describe("research-core MCP server", () => {
         profile: "company"
       });
       expect(JSON.stringify(result.structuredContent)).not.toContain("sources/");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("promotes a baseline candidate and reports the persisted accepted pointer", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-mcp-promote-"));
+    const { client } = await connectedClient();
+
+    try {
+      await client.callTool({
+        name: "research_project_init",
+        arguments: {
+          root,
+          id: "project_acme",
+          name: "Acme Research",
+          primaryEntity: {
+            id: "entity_acme",
+            type: "company",
+            name: "Acme Corporation",
+            aliases: [],
+            identifiers: { registry: "acme" }
+          }
+        }
+      });
+      const built = await client.callTool({
+        name: "research_baseline_build",
+        arguments: { projectRoot: root, baselineId: "candidate_acme" }
+      });
+      expect(built.structuredContent).toMatchObject({ status: "candidate", id: "candidate_acme" });
+      await client.callTool({
+        name: "research_baseline_promote",
+        arguments: { projectRoot: root, candidateId: "candidate_acme" }
+      });
+      const status = await client.callTool({
+        name: "research_project_status",
+        arguments: { root }
+      });
+
+      expect(status.structuredContent).toMatchObject({ acceptedBaselineId: "candidate_acme" });
     } finally {
       await rm(root, { recursive: true, force: true });
     }
