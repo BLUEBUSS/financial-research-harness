@@ -1,8 +1,8 @@
 # 实施计划目录
 
-当前项目仍处于产品发现和架构设计阶段。
+v0.1 产品发现和架构设计已经确认。实施计划将依据已批准设计生成。
 
-在以下内容完成并获得确认前，不编写实施计划：
+以下设计输入已经完成：
 
 1. NVDA Research Project 目录与 manifest；
 2. Fact、Evidence、Claim、Event、Relationship 和 Change 对象；
@@ -12,7 +12,6 @@
 6. MVP fixture、Evals 和验收标准；
 7. 代码来源和许可证台账。
 
-设计确认后，正式实施计划应写入：
+正式实施计划写入：
 
 `docs/plans/YYYY-MM-DD-<topic>-implementation-plan.md`
-

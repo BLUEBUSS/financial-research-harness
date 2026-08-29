@@ -1,6 +1,6 @@
 # Financial Research Harness
 
-> 状态：产品发现与架构设计阶段
+> 状态：v0.1 产品设计已确认，准备进入实施计划
 >
 > 建立日期：2026-08-29
 >
@@ -102,8 +102,16 @@ A 建立和逐步完善公司资料
 ## 文档索引
 
 - `docs/discovery/2026-08-29-product-discovery.md`：完整的产品问题、追问、回答与推导。
+- `docs/discovery/2026-08-29-design-questionnaire-decisions.md`：40 项设计问卷及最终选择。
+- `docs/design/2026-08-29-v0.1-product-design.md`：已确认的 v0.1 产品设计。
+- `docs/design/2026-08-29-research-project-protocol.md`：NVDA 公司研究目录、对象模型、版本与写权限。
+- `docs/design/2026-08-29-trust-change-evals.md`：来源门槛、变化检测、审批和 Evals。
 - `docs/architecture/2026-08-29-source-assessment.md`：Codex 与 Antlyst 源码能力对照及可迁移边界。
+- `docs/architecture/2026-08-29-v0.1-system-architecture.md`：Codex、MCP、Research Core、SQLite 和双前端边界。
 - `docs/decisions/0001-codex-extension-first.md`：先扩展、后决定是否 Fork Codex Core 的架构决策。
+- `docs/decisions/0002-local-files-source-of-truth.md`：本地文件与 SQLite 的事实源边界。
+- `docs/decisions/0003-trust-and-write-boundaries.md`：自动写事实、人工确认判断的信任边界。
+- `docs/decisions/0004-local-first-dual-interface.md`：本地单用户和双入口架构。
 - `docs/plans/README.md`：设计完成后的实施计划入口；当前尚未进入实现。
 
 ## 项目边界
@@ -113,4 +121,3 @@ A 建立和逐步完善公司资料
 - 无法确认归属的方案只作为需求和经验输入，在本项目中重新设计；
 - Codex 相关使用遵循其 Apache 2.0 许可证及 NOTICE 要求；
 - 第一阶段为本地单用户产品，不建设云端多用户后端。
-
