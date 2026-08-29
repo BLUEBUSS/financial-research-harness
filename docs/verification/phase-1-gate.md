@@ -41,7 +41,7 @@ These are bounded fixture results, not live-provider performance claims:
 
 ## Known limitations and risks
 
-1. `research_baseline_build` currently returns a confirmation-gated candidate summary; full candidate generation is not yet exposed through the MCP adapter.
+1. Baseline candidate generation is exposed through the MCP adapter and remains confirmation-gated; accepted baseline promotion is an explicit proposal/review responsibility.
 2. The historical NVDA pack records official URLs and structured expectations but does not download or commit full source documents by default.
 3. The current SQLite rebuild indexes document metadata and Claims first; the remaining domain tables are schema-ready and will be populated as their stores are implemented.
 4. There is no custom finance UI, cloud backend, K-line workflow, or Codex Core modification by design.
