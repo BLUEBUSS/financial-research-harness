@@ -137,4 +137,70 @@ describe("bounded research context", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("recalls a Chinese claim for a Chinese research question with match reasons", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-context-cjk-"));
+    try {
+      await initializeProject({
+        root,
+        id: "project_acme",
+        name: "Acme Research",
+        primaryEntity: {
+          id: "entity_acme",
+          type: "company",
+          name: "Acme Corporation",
+          aliases: [],
+          identifiers: { registry: "acme" }
+        },
+        now: "2026-08-30T00:00:00Z"
+      });
+      const claims = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
+      await claims.write(
+        {
+          id: "claim_data_center",
+          title: "数据中心需求增长",
+          statement: "数据中心需求仍在增长阶段。",
+          status: "active",
+          evidenceStrength: "moderate",
+          evidenceLinks: ["evidence_cjk"],
+          risks: [],
+          catalysts: [],
+          invalidationConditions: [],
+          openQuestions: [],
+          version: 1,
+          updatedAt: "2026-08-30T00:00:00Z"
+        },
+        "证据指针 evidence_cjk"
+      );
+      await claims.write(
+        {
+          id: "claim_competition",
+          title: "竞争格局稳定",
+          statement: "竞争格局保持稳定。",
+          status: "active",
+          evidenceStrength: "moderate",
+          evidenceLinks: [],
+          risks: [],
+          catalysts: [],
+          invalidationConditions: [],
+          openQuestions: [],
+          version: 1,
+          updatedAt: "2026-08-30T00:00:00Z"
+        },
+        "无关内容"
+      );
+
+      const result = await assembleContext({
+        projectRoot: root,
+        question: "数据中心需求是否仍在增长？",
+        maxCharacters: 1200
+      });
+
+      expect(result.content).toContain("claim_data_center");
+      expect(result.content).not.toContain("claim_competition");
+      expect(result.selected.find((item) => item.pointer.includes("claim_data_center"))?.reason).toMatch(/数据|中心|需求|增长/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

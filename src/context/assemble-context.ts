@@ -14,13 +14,29 @@ import { fitContextBudget, type ContextCandidate, type ContextExclusion } from "
 
 const stopWords = new Set(["a", "an", "and", "are", "do", "for", "is", "of", "the", "to", "what", "will"]);
 
-function questionTokens(question: string): string[] {
-  return [...new Set(question.toLowerCase().split(/[^a-z0-9]+/).filter((token) => token && !stopWords.has(token)))];
+export function tokenizeResearchText(text: string): string[] {
+  const chunks = text.toLowerCase().match(/[\u3400-\u9fff]+|[\p{L}\p{N}]+/gu) ?? [];
+  const tokens: string[] = [];
+  for (const chunk of chunks) {
+    if (/^[\u3400-\u9fff]+$/.test(chunk)) {
+      tokens.push(chunk);
+      for (let index = 0; index < chunk.length - 1; index += 1) {
+        tokens.push(chunk.slice(index, index + 2));
+      }
+    } else if (!stopWords.has(chunk)) {
+      tokens.push(chunk);
+    }
+  }
+  return [...new Set(tokens)];
 }
 
-function matchesQuestion(text: string, tokens: string[]): boolean {
+function matchingTokens(text: string, tokens: string[]): string[] {
   const candidate = text.toLowerCase();
-  return tokens.some((token) => candidate.includes(token));
+  return tokens.filter((token) => candidate.includes(token));
+}
+
+function questionTokens(question: string): string[] {
+  return tokenizeResearchText(question);
 }
 
 async function optionalText(path: string): Promise<string | undefined> {
@@ -90,12 +106,13 @@ export async function assembleContext(input: {
   const claims = await readMarkdownObjects(input.projectRoot, "research/claims", ClaimSchema);
   const selectedClaimIds = new Set<string>();
   for (const item of claims) {
-    if (matchesQuestion(claimText(item.object), tokens)) {
+    const matched = matchingTokens(claimText(item.object), tokens);
+    if (matched.length > 0) {
       selectedClaimIds.add(item.object.id);
       candidates.push({
         pointer: item.pointer,
         text: `claim=${item.object.id}; title=${item.object.title}; statement=${item.object.statement}; evidence=${item.object.evidenceLinks.join(",")}`,
-        reason: "claim matches the research question"
+        reason: `claim matches the research question on tokens: ${matched.join(", ")}`
       });
     } else {
       excluded.push({ pointer: item.pointer, reason: "claim is not relevant to the research question" });
@@ -104,13 +121,16 @@ export async function assembleContext(input: {
 
   const watchpoints = await readMarkdownObjects(input.projectRoot, "research/watchpoints", WatchpointSchema);
   for (const item of watchpoints) {
-    const relevant = matchesQuestion(`${item.object.title} ${item.object.description}`, tokens) ||
+    const matched = matchingTokens(`${item.object.title} ${item.object.description}`, tokens);
+    const relevant = matched.length > 0 ||
       item.object.relatedClaimIds.some((id) => selectedClaimIds.has(id));
     if (relevant) {
       candidates.push({
         pointer: item.pointer,
         text: `watchpoint=${item.object.id}; title=${item.object.title}; description=${item.object.description}; claims=${item.object.relatedClaimIds.join(",")}`,
-        reason: "watchpoint matches the research question or selected claim"
+        reason: matched.length > 0
+          ? `watchpoint matches the research question on tokens: ${matched.join(", ")}`
+          : "watchpoint is related to a selected claim"
       });
     } else {
       excluded.push({ pointer: item.pointer, reason: "watchpoint is not relevant to the research question" });
@@ -121,14 +141,17 @@ export async function assembleContext(input: {
   const maxDocuments = input.maxDocuments ?? manifest.context.maxDocuments;
   let changeCount = 0;
   for (const item of changes) {
+    const matched = matchingTokens(changeText(item.object, item.body), tokens);
     const relevant = item.object.affectedClaimIds.some((id) => selectedClaimIds.has(id)) ||
-      matchesQuestion(changeText(item.object, item.body), tokens);
+      matched.length > 0;
     if (relevant && changeCount < maxDocuments) {
       changeCount += 1;
       candidates.push({
         pointer: item.pointer,
         text: `change=${item.object.id}; classification=${item.object.classification}; materiality=${item.object.materiality}; claims=${item.object.affectedClaimIds.join(",")}; evidence=${item.object.evidenceLinks.join(",")}`,
-        reason: "recent change is relevant to the research question"
+        reason: matched.length > 0
+          ? `recent change matches the research question on tokens: ${matched.join(", ")}`
+          : "recent change affects a selected claim"
       });
     } else {
       excluded.push({
