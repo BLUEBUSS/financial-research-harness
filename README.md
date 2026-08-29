@@ -112,7 +112,8 @@ A 建立和逐步完善公司资料
 - `docs/decisions/0002-local-files-source-of-truth.md`：本地文件与 SQLite 的事实源边界。
 - `docs/decisions/0003-trust-and-write-boundaries.md`：自动写事实、人工确认判断的信任边界。
 - `docs/decisions/0004-local-first-dual-interface.md`：本地单用户和双入口架构。
-- `docs/plans/README.md`：设计完成后的实施计划入口；当前尚未进入实现。
+- `docs/plans/2026-08-29-codex-native-nvda-mvp.md`：第一阶段 Codex 原生 NVDA MVP 实施计划。
+- `docs/plans/README.md`：实施计划索引与 Phase 2 入口条件。
 
 ## 项目边界
 

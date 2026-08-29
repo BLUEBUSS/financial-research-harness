@@ -15,3 +15,7 @@ v0.1 产品发现和架构设计已经确认。实施计划将依据已批准设
 正式实施计划写入：
 
 `docs/plans/YYYY-MM-DD-<topic>-implementation-plan.md`
+
+当前计划：
+
+- `2026-08-29-codex-native-nvda-mvp.md`：第一阶段 Codex 原生 NVDA MVP。完成 dogfood 门槛后，才为自建 React 金融前端单独设计和规划第二阶段。
