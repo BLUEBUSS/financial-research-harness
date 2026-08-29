@@ -1,0 +1,28 @@
+# Local credentials and secrets
+.env
+.env.*
+!.env.example
+secrets/
+*.key
+*.pem
+
+# Build and dependency artifacts
+node_modules/
+target/
+dist/
+build/
+
+# Local databases and transient state
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.wal
+*.shm
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
