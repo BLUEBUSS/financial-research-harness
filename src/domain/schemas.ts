@@ -2,7 +2,7 @@ import { z } from "zod";
 
 const nonEmptyString = z.string().min(1);
 
-const safeRelativePath = nonEmptyString.refine(
+export const SafeRelativePathSchema = nonEmptyString.refine(
   (value) => {
     if (/^(?:[A-Za-z]:[\\/]|[\\/])/.test(value)) return false;
     const segments = value.split(/[\\/]/);
@@ -151,8 +151,8 @@ export const SourceDocumentSchema = z.object({
   publishedAt: isoLikeTimestamp.optional(),
   observedAt: isoLikeTimestamp,
   effectivePeriod: nonEmptyString.optional(),
-  originalPath: safeRelativePath,
-  extractedPath: safeRelativePath.optional(),
+  originalPath: SafeRelativePathSchema,
+  extractedPath: SafeRelativePathSchema.optional(),
   contentHash: z.string().regex(/^[0-9a-f]{64}$/i),
   upstreamSourceId: nonEmptyString.optional(),
   parseStatus: ParseStatusSchema

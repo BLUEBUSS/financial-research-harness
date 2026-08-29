@@ -1,0 +1,28 @@
+kind: financial-research-project
+version: 1
+id: project_example
+name: Example Company Research
+profile: company
+language: en-US
+createdAt: 2026-08-30T00:00:00Z
+updatedAt: 2026-08-30T00:00:00Z
+status: active
+primaryEntityId: entity_example
+entities:
+  - entity_example
+sourcePolicy:
+  primaryPreferred: true
+  externalIndependentSourcesRequired: 2
+  preserveExternalVerificationLabel: true
+automation:
+  scanMode: manual
+  factWrites: automatic
+  thesisWrites: requireConfirmation
+context:
+  maxDocuments: 12
+  maxCharacters: 48000
+  defaultStatePaths:
+    - research/coverage.md
+    - research/open-questions.md
+    - research/claims
+    - research/watchpoints
