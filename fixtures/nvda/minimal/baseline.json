@@ -1,0 +1,20 @@
+{
+  "id": "baseline_reference",
+  "projectId": "project_reference",
+  "acceptedAt": "2026-08-30T00:00:00Z",
+  "claimVersions": {
+    "claim_demand": 1,
+    "claim_supply": 1,
+    "claim_competition": 1,
+    "claim_data": 1
+  },
+  "factIds": [
+    "fact_guidance_old",
+    "fact_supply_old",
+    "fact_competition_old",
+    "fact_data_old",
+    "fact_unrelated_old"
+  ],
+  "relationshipIds": [],
+  "watchpointIds": []
+}

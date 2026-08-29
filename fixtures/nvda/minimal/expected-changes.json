@@ -1,0 +1,6 @@
+[
+  {"id":"change_event_guidance","affectedClaimIds":["claim_demand"],"classification":"strengthen","materiality":"high","evidenceLinkIds":["evidence_guidance"],"inboxVisible":true},
+  {"id":"change_event_shared_upstream","affectedClaimIds":["claim_supply"],"classification":"strengthen","materiality":"medium","evidenceLinkIds":["evidence_supply_a","evidence_supply_b"],"inboxVisible":true},
+  {"id":"change_event_conflict","affectedClaimIds":["claim_competition"],"classification":"uncertain","materiality":"high","evidenceLinkIds":["evidence_conflict"],"inboxVisible":true},
+  {"id":"change_event_gap","affectedClaimIds":["claim_data"],"classification":"gap_closed","materiality":"medium","evidenceLinkIds":["evidence_gap"],"inboxVisible":true}
+]
