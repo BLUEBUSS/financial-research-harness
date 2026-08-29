@@ -1,0 +1,53 @@
+kind: historical-research-fixture
+version: 1
+referenceProject: project_nvda
+redistribution: metadata-and-structured-excerpts-only
+sources:
+  - id: doc_nvda_2024_10k
+    sourceClass: primary
+    publisher: NVIDIA Corporation
+    sourceUrl: https://www.sec.gov/Archives/edgar/data/1045810/000104581024000029/nvda-20240128.htm
+    publishedAt: 2024-02-21T00:00:00Z
+    observedAt: 2026-08-30T00:00:00Z
+    upstreamSourceId: sec_filing_0001045810_24_000029
+    redistribution: official-public-html
+  - id: doc_nvda_2024_annual_report
+    sourceClass: primary
+    publisher: NVIDIA Corporation
+    sourceUrl: https://investor.nvidia.com/financial-info/annual-reports-and-proxies/default.aspx
+    publishedAt: 2024-02-21T00:00:00Z
+    observedAt: 2026-08-30T00:00:00Z
+    upstreamSourceId: sec_filing_0001045810_24_000029
+    redistribution: metadata-only
+  - id: doc_tsmc_2024_annual_report
+    sourceClass: primary
+    publisher: Taiwan Semiconductor Manufacturing Company
+    sourceUrl: https://investor.tsmc.com/sites/ir/annual-report/2024/2024%20Annual%20Report-E.pdf
+    publishedAt: 2025-04-15T00:00:00Z
+    observedAt: 2026-08-30T00:00:00Z
+    upstreamSourceId: tsmc_annual_report_2024
+    redistribution: official-public-pdf
+  - id: doc_tsmc_2024_annual_report_html
+    sourceClass: external_signal
+    publisher: Taiwan Semiconductor Manufacturing Company
+    sourceUrl: https://investor.tsmc.com/static/annualReports/2024/english/ebook/files/basic-html/page102.html
+    publishedAt: 2025-04-15T00:00:00Z
+    observedAt: 2026-08-30T00:00:00Z
+    upstreamSourceId: tsmc_annual_report_2024
+    redistribution: metadata-only
+  - id: doc_microsoft_2024_annual_report
+    sourceClass: verified_external
+    publisher: Microsoft Corporation
+    sourceUrl: https://www.microsoft.com/investor/reports/ar24/
+    publishedAt: 2024-07-30T00:00:00Z
+    observedAt: 2026-08-30T00:00:00Z
+    upstreamSourceId: microsoft_annual_report_2024
+    redistribution: official-public-html
+  - id: doc_nvda_2024_annual_meeting
+    sourceClass: primary
+    publisher: NVIDIA Corporation
+    sourceUrl: https://investor.nvidia.com/events-and-presentations/events-and-presentations/event-details/2024/2024-Annual-Meeting-of-Stockholders/default.aspx
+    publishedAt: 2024-06-26T00:00:00Z
+    observedAt: 2026-08-30T00:00:00Z
+    upstreamSourceId: nvda_annual_meeting_2024
+    redistribution: metadata-only

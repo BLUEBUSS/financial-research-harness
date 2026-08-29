@@ -1,0 +1,6 @@
+[
+  {"id":"change_nvda_datacenter_growth","classification":"strengthen","materiality":"high","affectedClaimIds":["claim_nvda_ai_demand"],"evidenceLinkIds":["evidence_nvda_datacenter"]},
+  {"id":"change_tsmc_cowos_2024","classification":"strengthen","materiality":"medium","affectedClaimIds":["claim_nvda_supply_capacity"],"evidenceLinkIds":["evidence_tsmc_pdf","evidence_tsmc_html"],"sourceLineage":"tsmc_annual_report_2024"},
+  {"id":"change_supply_demand_conflict","classification":"uncertain","materiality":"high","affectedClaimIds":["claim_nvda_supply_capacity"],"evidenceLinkIds":["evidence_conflict_nvda","evidence_conflict_customer"],"conflictGroupId":"conflict_supply_2024"},
+  {"id":"change_annual_meeting","classification":"no_material_impact","materiality":"low","affectedClaimIds":[],"evidenceLinkIds":["evidence_annual_meeting"]}
+]
