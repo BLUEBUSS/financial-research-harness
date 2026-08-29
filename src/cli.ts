@@ -1,0 +1,116 @@
+import { resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { importSourceDocument } from "./source/import-source.js";
+import { initializeProject } from "./project/initialize.js";
+import { parseManifest } from "./project/manifest.js";
+import { rebuildIndex } from "./index-db/rebuild.js";
+import { scanChanges } from "./change/scanner.js";
+import { ProposalStore } from "./proposal/proposal-store.js";
+
+export interface CliIO {
+  stdout: (value: string) => void;
+  stderr?: (value: string) => void;
+}
+
+export function isCliEntry(argvPath: string, moduleUrl: string): boolean {
+  return resolve(argvPath) === resolve(fileURLToPath(moduleUrl));
+}
+
+function option(args: string[], name: string): string | undefined {
+  const index = args.indexOf(name);
+  return index >= 0 ? args[index + 1] : undefined;
+}
+
+function requiredOption(args: string[], name: string): string {
+  const value = option(args, name);
+  if (!value) throw new Error(`missing required option ${name}`);
+  return value;
+}
+
+function write(io: CliIO, value: unknown): void {
+  io.stdout(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+export async function runCli(args: string[], io: CliIO = { stdout: (value) => process.stdout.write(value) }): Promise<number> {
+  try {
+    const [command, first, second] = args;
+    if (command === "init") {
+      if (!first) throw new Error("missing project path");
+      const symbol = requiredOption(args, "--symbol");
+      if (!/^[A-Za-z0-9._-]+$/.test(symbol)) throw new Error("symbol must be a safe identifier");
+      const root = resolve(first);
+      const result = await initializeProject({
+        root,
+        id: `project_${symbol.toLowerCase()}`,
+        name: `${symbol} Research`,
+        primaryEntity: {
+          id: `entity_${symbol.toLowerCase()}`,
+          type: "company",
+          name: symbol,
+          aliases: [],
+          identifiers: { symbol }
+        }
+      });
+      const manifest = parseManifest(await readFile(result.manifestPath, "utf8"));
+      write(io, { id: manifest.id, name: manifest.name, profile: manifest.profile, status: manifest.status, symbol, manifestPath: result.manifestPath });
+      return 0;
+    }
+
+    if (command === "status") {
+      if (!first) throw new Error("missing project path");
+      const manifest = parseManifest(await readFile(resolve(first, "research-project.yaml"), "utf8"));
+      write(io, { id: manifest.id, name: manifest.name, profile: manifest.profile, status: manifest.status, primaryEntityId: manifest.primaryEntityId });
+      return 0;
+    }
+
+    if (command === "import") {
+      if (!first || !second) throw new Error("usage: import <project> <file> --class <source-class>");
+      const document = await importSourceDocument({
+        projectRoot: resolve(first),
+        inputPath: resolve(second),
+        sourceClass: requiredOption(args, "--class") as "primary" | "verified_external" | "external_signal" | "user_material",
+        publisher: option(args, "--publisher") ?? "User-provided source",
+        sourceUrl: option(args, "--url")
+      });
+      write(io, { documentId: document.id, sourceClass: document.sourceClass, originalPath: document.originalPath, metadataPath: document.extractedPath, contentHash: document.contentHash });
+      return 0;
+    }
+
+    if (command === "scan") {
+      if (!first) throw new Error("missing project path");
+      const result = await scanChanges({ projectRoot: resolve(first), runId: option(args, "--run-id") ?? `run_${Date.now()}` });
+      write(io, result);
+      return 0;
+    }
+
+    if (command === "proposal" && first === "review") {
+      const root = second;
+      const proposalId = args[3];
+      if (!root || !proposalId) throw new Error("usage: proposal review <project> <id> --decision <decision>");
+      const projectRoot = resolve(root);
+      const manifest = parseManifest(await readFile(resolve(projectRoot, "research-project.yaml"), "utf8"));
+      const reviewed = await new ProposalStore({ root: projectRoot, projectId: manifest.id }).review(
+        proposalId,
+        requiredOption(args, "--decision") as "accept" | "modify" | "reject" | "defer"
+      );
+      write(io, { proposalId: reviewed.object.id, status: reviewed.object.status, reviewedAt: reviewed.object.reviewedAt });
+      return 0;
+    }
+
+    if (command === "index" && first === "rebuild") {
+      if (!second) throw new Error("missing project path");
+      write(io, await rebuildIndex(resolve(second)));
+      return 0;
+    }
+
+    throw new Error("unknown command");
+  } catch (error) {
+    io.stderr?.(`${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+}
+
+if (process.argv[1] && isCliEntry(process.argv[1], import.meta.url)) {
+  process.exitCode = await runCli(process.argv.slice(2));
+}
