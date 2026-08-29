@@ -1,8 +1,8 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ClaimSchema, type Claim, type UpdateProposal } from "../domain/schemas.js";
+import { ClaimSchema, RelationshipSchema, WatchpointSchema, type Claim, type UpdateProposal } from "../domain/schemas.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 import { BaselineStore } from "../storage/baseline-store.js";
 import { ProposalStore } from "./proposal-store.js";
@@ -77,6 +77,87 @@ describe("proposal store", () => {
       });
       const baseline = await new BaselineStore({ root }).read("baseline_proposal_accept");
       expect(baseline.object.claimVersions).toEqual({ claim_acme: 2 });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("creates a complete project baseline snapshot after accepting one claim", async () => {
+    const { root, claims, claim } = await setup();
+
+    try {
+      await claims.write({ ...claim, id: "claim_other", title: "Other claim" }, "# Other claim\n");
+      await mkdir(join(root, "extracted", "documents", "doc_1"), { recursive: true });
+      await writeFile(join(root, "extracted", "documents", "doc_1", "facts.jsonl"), `${JSON.stringify({
+        id: "fact_1",
+        subjectEntityId: "entity_acme",
+        predicate: "revenue",
+        value: 10,
+        unit: "USD",
+        period: "2026-Q2",
+        sourceDocumentId: "doc_1",
+        sourceLocator: "page:1",
+        extractionStatus: "reviewed"
+      })}\n`);
+      await new MarkdownObjectStore({ root, directory: "research/relationships", schema: RelationshipSchema }).write(
+        {
+          id: "relationship_1",
+          fromEntityId: "entity_acme",
+          toEntityId: "entity_partner",
+          type: "partner",
+          status: "verified_external",
+          evidenceLinks: []
+        },
+        "# Relationship\n"
+      );
+      await new MarkdownObjectStore({ root, directory: "research/watchpoints", schema: WatchpointSchema }).write(
+        {
+          id: "watchpoint_1",
+          title: "Demand slowdown",
+          description: "Watch demand.",
+          relatedClaimIds: [claim.id],
+          status: "active"
+        },
+        "# Watchpoint\n"
+      );
+
+      const store = new ProposalStore({ root, projectId: "project_acme" });
+      await store.create(proposal(claim, "proposal_full_snapshot", "Demand is accelerating."));
+      await store.review("proposal_full_snapshot", "accept", { reviewedAt: "2026-08-31T00:00:00Z" });
+      const baseline = await new BaselineStore({ root }).read("baseline_proposal_full_snapshot");
+
+      expect(baseline.object.claimVersions).toEqual({ claim_acme: 2, claim_other: 1 });
+      expect(baseline.object.factIds).toEqual(["fact_1"]);
+      expect(baseline.object.relationshipIds).toEqual(["relationship_1"]);
+      expect(baseline.object.watchpointIds).toEqual(["watchpoint_1"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a stale proposal when the target claim version changed", async () => {
+    const { root, claims, claim } = await setup();
+
+    try {
+      const store = new ProposalStore({ root, projectId: "project_acme" });
+      await store.create(proposal(claim, "proposal_stale", "Demand is accelerating."));
+      await claims.write({ ...claim, version: 2, statement: "Demand was already revised.", updatedAt: "2026-08-30T01:00:00Z" }, "# Revised\n");
+
+      await expect(store.review("proposal_stale", "accept", { reviewedAt: "2026-08-31T00:00:00Z" })).rejects.toThrow(/stale|version/i);
+      expect((await claims.read(claim.id)).object.version).toBe(2);
+      expect((await store.read("proposal_stale")).object.status).toBe("pending");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects non-Claim targets instead of treating them as Claims", async () => {
+    const { root, claim } = await setup();
+
+    try {
+      const store = new ProposalStore({ root, projectId: "project_acme" });
+      const unsupported = { ...proposal(claim, "proposal_relationship"), targetObjectType: "relationship" } as unknown as UpdateProposal;
+      await expect(store.create(unsupported)).rejects.toThrow(/claim|target/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -1,10 +1,74 @@
-import { rm } from "node:fs/promises";
-import { ClaimSchema, UpdateProposalSchema, type Claim, type UpdateProposal } from "../domain/schemas.js";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import type { ZodType } from "zod";
+import {
+  ClaimSchema,
+  FactSchema,
+  RelationshipSchema,
+  UpdateProposalSchema,
+  WatchpointSchema,
+  type Baseline,
+  type Claim,
+  type UpdateProposal
+} from "../domain/schemas.js";
 import { BaselineStore } from "../storage/baseline-store.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
+import { parseMarkdownObject } from "../storage/markdown-object.js";
 import { transitionProposalStatus, type ProposalDecision } from "./state-machine.js";
 
 const proposalDirectories = ["proposals/pending", "proposals/accepted", "proposals/rejected"] as const;
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, entry]) => [key, canonicalize(entry)])
+    );
+  }
+  return value;
+}
+
+async function readObjectIds<T extends { id: string }>(root: string, directory: string, schema: ZodType<T>): Promise<string[]> {
+  const directoryPath = join(root, directory);
+  const entries = await readdir(directoryPath, { withFileTypes: true }).catch(() => []);
+  const ids: string[] = [];
+  for (const entry of entries.filter((item) => item.isFile() && item.name.endsWith(".md"))) {
+    ids.push(parseMarkdownObject(await readFile(join(directoryPath, entry.name), "utf8"), schema).object.id);
+  }
+  return ids.sort();
+}
+
+async function readProjectBaselineSnapshot(root: string, projectId: string, acceptedAt: string, id: string, claim: Claim): Promise<Baseline> {
+  const claimEntries = await readdir(join(root, "research", "claims"), { withFileTypes: true }).catch(() => []);
+  const claimVersions: Record<string, number> = {};
+  for (const entry of claimEntries.filter((item) => item.isFile() && item.name.endsWith(".md"))) {
+    const object = parseMarkdownObject(
+      await readFile(join(root, "research", "claims", entry.name), "utf8"),
+      ClaimSchema
+    ).object;
+    claimVersions[object.id] = object.version;
+  }
+  claimVersions[claim.id] = claim.version;
+
+  const factIds: string[] = [];
+  const documentEntries = await readdir(join(root, "extracted", "documents"), { withFileTypes: true }).catch(() => []);
+  for (const entry of documentEntries.filter((item) => item.isDirectory())) {
+    const facts = await readFile(join(root, "extracted", "documents", entry.name, "facts.jsonl"), "utf8").catch(() => "");
+    for (const line of facts.split(/\r?\n/).filter(Boolean)) factIds.push(FactSchema.parse(JSON.parse(line)).id);
+  }
+
+  return {
+    id,
+    projectId,
+    acceptedAt,
+    claimVersions: Object.fromEntries(Object.entries(claimVersions).sort(([left], [right]) => left.localeCompare(right))),
+    factIds: [...new Set(factIds)].sort(),
+    relationshipIds: await readObjectIds(root, "research/relationships", RelationshipSchema),
+    watchpointIds: await readObjectIds(root, "research/watchpoints", WatchpointSchema)
+  };
+}
 
 export interface ProposalReviewInput {
   reviewedAt?: string;
@@ -21,6 +85,7 @@ export class ProposalStore {
 
   async create(proposal: UpdateProposal): Promise<UpdateProposal> {
     const validated = UpdateProposalSchema.parse({ ...proposal, status: "pending" });
+    if (validated.targetObjectType !== "claim") throw new Error("v0.1 only supports Claim proposals");
     await this.store("proposals/pending").write(
       validated,
       `## Rationale\n\n${validated.rationale}\n\n## Evidence\n\n${validated.evidenceLinks.map((id) => "- " + id).join("\n")}\n`
@@ -55,7 +120,14 @@ export class ProposalStore {
 
     if (decision === "accept" || decision === "modify") {
       const claims = new MarkdownObjectStore({ root: this.input.root, directory: "research/claims", schema: ClaimSchema });
-      const target = (await claims.read(current.object.targetObjectId)).object;
+      if (current.object.targetObjectType !== "claim") throw new Error("v0.1 only supports Claim proposals");
+      const storedTarget = await claims.read(current.object.targetObjectId);
+      const target = storedTarget.object;
+      const before = ClaimSchema.parse(current.object.before);
+      if (before.id !== target.id || before.version !== target.version ||
+        JSON.stringify(canonicalize(before)) !== JSON.stringify(canonicalize(target))) {
+        throw new Error("stale proposal: target Claim changed since proposal creation");
+      }
       const proposed = decision === "modify" ? input.modifiedAfter : ClaimSchema.parse(current.object.after);
       if (!proposed) throw new Error("modified proposal requires modifiedAfter");
       const updatedClaim = ClaimSchema.parse({
@@ -65,19 +137,16 @@ export class ProposalStore {
         updatedAt: reviewedAt,
         userConfirmedAt: reviewedAt
       });
-      const targetBody = (await claims.read(target.id)).body;
-      await claims.write(updatedClaim, targetBody);
+      await claims.write(updatedClaim, storedTarget.body);
       next = { ...next, after: updatedClaim };
       await new BaselineStore({ root: this.input.root }).write(
-        {
-          id: `baseline_${current.object.id}`,
-          projectId: this.input.projectId,
-          acceptedAt: reviewedAt,
-          claimVersions: { [updatedClaim.id]: updatedClaim.version },
-          factIds: [],
-          relationshipIds: [],
-          watchpointIds: []
-        },
+        await readProjectBaselineSnapshot(
+          this.input.root,
+          this.input.projectId,
+          reviewedAt,
+          `baseline_${current.object.id}`,
+          updatedClaim
+        ),
         `# Accepted baseline\n\nCreated from ${current.object.id}.\n`
       );
     }

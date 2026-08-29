@@ -100,12 +100,7 @@ export const ChangeStatusSchema = z.enum([
   "investigating",
   "proposed"
 ]);
-export const ProposalTargetTypeSchema = z.enum([
-  "claim",
-  "relationship",
-  "watchpoint",
-  "project_state"
-]);
+export const ProposalTargetTypeSchema = z.literal("claim");
 export const ProposalStatusSchema = z.enum([
   "pending",
   "accepted",

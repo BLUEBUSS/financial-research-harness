@@ -8,7 +8,8 @@ import {
   EntitySchema,
   FactSchema,
   InstrumentIdentitySchema,
-  SourceDocumentSchema
+  SourceDocumentSchema,
+  UpdateProposalSchema
 } from "./schemas.js";
 
 describe("research domain schemas", () => {
@@ -117,5 +118,21 @@ describe("research domain schemas", () => {
       .join("\n");
 
     expect(runtimeText).not.toMatch(/NVDA|NVIDIA|NASDAQ/i);
+  });
+
+  it("rejects unsupported non-Claim proposal targets in v0.1", () => {
+    expect(() =>
+      UpdateProposalSchema.parse({
+        id: "proposal_1",
+        changeId: "change_1",
+        targetObjectType: "relationship",
+        targetObjectId: "relationship_1",
+        before: {},
+        after: {},
+        rationale: "Unsupported target.",
+        evidenceLinks: [],
+        status: "pending"
+      })
+    ).toThrow();
   });
 });
