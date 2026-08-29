@@ -28,24 +28,64 @@ export function publisherIdentity(publisher: string): string {
 }
 
 export function groupIndependentSources(documents: SourceDocument[]): IndependentSourceGroup[] {
-  const groups = new Map<string, IndependentSourceGroup>();
+  const parent = documents.map((_, index) => index);
+  const keyOwners = new Map<string, number>();
 
-  for (const document of documents) {
-    const key = document.upstreamSourceId
-      ? `upstream:${document.upstreamSourceId}`
-      : document.sourceUrl
-        ? `url:${normalizeSourceUrl(document.sourceUrl)}`
-        : `unresolved:${document.id}`;
-    const existing = groups.get(key);
+  const find = (index: number): number => {
+    let root = index;
+    while (parent[root] !== root) root = parent[root] as number;
+    while (parent[index] !== index) {
+      const next = parent[index] as number;
+      parent[index] = root;
+      index = next;
+    }
+    return root;
+  };
+
+  const union = (left: number, right: number): void => {
+    const leftRoot = find(left);
+    const rightRoot = find(right);
+    if (leftRoot !== rightRoot) parent[rightRoot] = leftRoot;
+  };
+
+  documents.forEach((document, index) => {
+    const keys = document.upstreamSourceId
+      ? [`upstream:${document.upstreamSourceId}`]
+      : [
+          ...(document.sourceUrl ? [`url:${normalizeSourceUrl(document.sourceUrl)}`] : []),
+          ...(document.sourceUrl
+            ? [`publisher:${publisherIdentity(document.publisher)}`]
+            : [`unresolved:${document.id}`])
+        ];
+    for (const key of keys) {
+      const owner = keyOwners.get(key);
+      if (owner === undefined) keyOwners.set(key, index);
+      else union(owner, index);
+    }
+  });
+
+  const groups = new Map<number, IndependentSourceGroup>();
+  documents.forEach((document, index) => {
+    const root = find(index);
+    const existing = groups.get(root);
     if (existing) {
       existing.sourceIds.push(document.id);
     } else {
-      groups.set(key, {
-        key,
+      const lineageResolved = Boolean(document.upstreamSourceId);
+      groups.set(root, {
+        key: lineageResolved
+          ? `upstream:${document.upstreamSourceId}`
+          : document.sourceUrl
+            ? `publisher:${publisherIdentity(document.publisher)}`
+            : `unresolved:${document.id}`,
         sourceIds: [document.id],
-        lineageResolved: !key.startsWith("unresolved:")
+        lineageResolved
       });
     }
+  });
+
+  for (const [root, group] of groups) {
+    group.lineageResolved = documents.some((document, index) => find(index) === root && Boolean(document.upstreamSourceId));
   }
 
   return [...groups.values()];

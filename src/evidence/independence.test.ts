@@ -41,4 +41,15 @@ describe("source independence", () => {
     expect(groups).toHaveLength(2);
     expect(groups.every((group) => group.lineageResolved)).toBe(false);
   });
+
+  it("does not treat different URLs from one publisher as independent without lineage evidence", () => {
+    const groups = groupIndependentSources([
+      source({ id: "doc_a", sourceUrl: "https://example.com/report-a" }),
+      source({ id: "doc_b", sourceUrl: "https://example.com/report-b" })
+    ]);
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.sourceIds).toEqual(["doc_a", "doc_b"]);
+    expect(groups[0]?.lineageResolved).toBe(false);
+  });
 });

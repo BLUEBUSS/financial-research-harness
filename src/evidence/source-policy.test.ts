@@ -65,6 +65,18 @@ describe("source policy", () => {
     expect(result.independentSourceCount).toBe(0);
   });
 
+  it("does not upgrade two URLs from the same publisher without explicit lineage", () => {
+    const result = assessSourcePolicy({
+      documents: [
+        source({ id: "doc_a", sourceUrl: "https://example.com/report-a", publisher: "Same Publisher" }),
+        source({ id: "doc_b", sourceUrl: "https://example.com/report-b", publisher: "Same Publisher" })
+      ]
+    });
+
+    expect(result.classification).toBe("external_signal");
+    expect(result.independentSourceCount).toBe(0);
+  });
+
   it("marks conflicting high-quality sources as conflicted", () => {
     const result = assessSourcePolicy({
       documents: [
