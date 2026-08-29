@@ -33,6 +33,8 @@ export const PROJECT_AGENTS = `# Company Research Project
 
 Read the project status and bounded context before starting research.
 
+Use the \`company-research-project\` Skill and the local \`research_*\` MCP tools. Start with \`research_project_status\` and \`research_context_get\`.
+
 - Treat \`sources/\` as read-only. Add originals only through controlled import.
 - Keep facts, external signals, agent inference, and user judgment separate.
 - Never change an active Claim directly. Create, review, and receive user confirmation for an UpdateProposal first.
