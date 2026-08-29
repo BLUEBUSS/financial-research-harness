@@ -10,12 +10,12 @@ Scope: Codex-native local company research core, filesystem source of truth, reb
 | --- | --- | --- |
 | `corepack pnpm install --frozen-lockfile` | PASS | pnpm 10.23.0; lockfile unchanged |
 | `corepack pnpm typecheck` | PASS | TypeScript exit 0 |
-| `corepack pnpm test` | PASS | 24 test files, 67 tests |
+| `corepack pnpm test` | PASS | 25 test files, 78 tests |
 | `corepack pnpm build` | PASS | TypeScript build exit 0 |
 | CLI clean-project command check | PASS | init/status/import/index rebuild completed in a temporary project |
 | Generic company E2E | PASS | init/import/scan, one accept, one reject, SQLite rebuild, bounded context restore |
 | Minimal change fixture | PASS | grouped events, duplicate lineage, conflict uncertainty, gap closure, no-impact exclusion |
-| Historical reference fixture integrity | PASS | official URL metadata, FactSchema, source locators, as-of dates, lineage fields |
+| Historical reference fixture metadata integrity | PASS | official URL metadata, FactSchema, source locators, as-of dates, lineage fields; not a raw-source scan E2E |
 
 ## Acceptance story evidence
 
@@ -42,7 +42,7 @@ These are bounded fixture results, not live-provider performance claims:
 ## Known limitations and risks
 
 1. Baseline candidate generation is exposed through the MCP adapter and remains confirmation-gated; accepted baseline promotion is an explicit proposal/review responsibility.
-2. The historical NVDA pack records official URLs and structured expectations but does not download or commit full source documents by default.
+2. The historical NVDA pack records official URLs and structured expectations but does not download or commit full source documents by default; real-original offline scan E2E remains blocked pending scanner design review and a permitted local source pack.
 3. The current SQLite rebuild indexes document metadata and Claims first; the remaining domain tables are schema-ready and will be populated as their stores are implemented.
 4. There is no custom finance UI, cloud backend, K-line workflow, or Codex Core modification by design.
 5. Historical fixture content and third-party redistribution permissions must be rechecked before any downloaded material is committed or shared.
