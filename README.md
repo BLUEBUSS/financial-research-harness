@@ -1,6 +1,6 @@
 # Financial Research Harness
 
-> 状态：v0.1 产品设计已确认，准备进入实施计划
+> 状态：Phase 1 Codex-native NVDA MVP 实施中；Research Core 与测试闭环已建立
 >
 > 建立日期：2026-08-29
 >
@@ -19,6 +19,8 @@
 5. 以可追溯、可确认、可审计的方式推进持续研究。
 
 当前工作名只是描述性名称，不代表最终产品品牌。
+
+当前实现分支为 `codex/nvda-mvp`。NVDA 仅作为 Company Research Project Protocol 的首个 reference case / golden fixture；运行时代码、schema、目录初始化、MCP、Skill 和测试基础设施保持 company-generic。
 
 ## 目标优先级
 
@@ -114,6 +116,9 @@ A 建立和逐步完善公司资料
 - `docs/decisions/0004-local-first-dual-interface.md`：本地单用户和双入口架构。
 - `docs/plans/2026-08-29-codex-native-nvda-mvp.md`：第一阶段 Codex 原生 NVDA MVP 实施计划。
 - `docs/plans/README.md`：实施计划索引与 Phase 2 入口条件。
+- `docs/guides/codex-setup.md`：Codex、CLI 和本地 MCP 设置。
+- `docs/guides/nvda-dogfood.md`：NVDA reference case 的 dogfood 记录协议。
+- `docs/guides/troubleshooting.md`：本地运行、索引和信任边界排查。
 
 ## 项目边界
 
