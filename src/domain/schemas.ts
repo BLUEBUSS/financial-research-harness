@@ -113,6 +113,7 @@ export const ProposalStatusSchema = z.enum([
   "rejected",
   "deferred"
 ]);
+export const ProposalDecisionSchema = z.enum(["accept", "modify", "reject", "defer", "reopen"]);
 
 export const InstrumentIdentitySchema = z.object({
   assetClass: InstrumentAssetClassSchema,
@@ -257,7 +258,16 @@ export const UpdateProposalSchema = z.object({
   rationale: nonEmptyString,
   evidenceLinks: z.array(nonEmptyString),
   status: ProposalStatusSchema,
-  reviewedAt: isoLikeTimestamp.optional()
+  reviewedAt: isoLikeTimestamp.optional(),
+  auditTrail: z
+    .array(
+      z.object({
+        decision: ProposalDecisionSchema,
+        at: isoLikeTimestamp,
+        rationale: nonEmptyString.optional()
+      })
+    )
+    .optional()
 });
 
 export const BaselineSchema = z.object({
