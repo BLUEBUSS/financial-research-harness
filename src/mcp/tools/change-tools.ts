@@ -4,6 +4,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ResearchChangeSchema } from "../../domain/schemas.js";
 import { scanChanges } from "../../change/scanner.js";
+import { buildBaselineCandidate } from "../../project/baseline-candidate.js";
 import { parseMarkdownObject } from "../../storage/markdown-object.js";
 import { MarkdownObjectStore, assertSafeObjectId } from "../../storage/object-store.js";
 import { absolutePathSchema, errorResult, successResult } from "../register-tools.js";
@@ -18,7 +19,12 @@ export function registerChangeTools(server: McpServer): void {
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
     },
     async ({ projectRoot, baselineId }) => {
-      return successResult({ status: "candidate", projectRoot, baselineId: baselineId ?? "candidate_pending_review", requiresConfirmation: true });
+      try {
+        const candidate = await buildBaselineCandidate({ projectRoot, candidateId: baselineId });
+        return successResult({ ...candidate, requiresConfirmation: true });
+      } catch (error) {
+        return errorResult(error);
+      }
     }
   );
 
