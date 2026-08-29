@@ -1,0 +1,52 @@
+# Phase 1 Verification Gate
+
+Date: 2026-08-30
+Branch: `codex/nvda-mvp`
+Scope: Codex-native local company research core, filesystem source of truth, rebuildable SQLite, one stdio MCP, and reference fixtures.
+
+## Deterministic checks
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| `corepack pnpm install --frozen-lockfile` | PASS | pnpm 10.23.0; lockfile unchanged |
+| `corepack pnpm typecheck` | PASS | TypeScript exit 0 |
+| `corepack pnpm test` | PASS | 24 test files, 67 tests |
+| `corepack pnpm build` | PASS | TypeScript build exit 0 |
+| CLI clean-project command check | PASS | init/status/import/index rebuild completed in a temporary project |
+| Generic company E2E | PASS | init/import/scan, one accept, one reject, SQLite rebuild, bounded context restore |
+| Minimal change fixture | PASS | grouped events, duplicate lineage, conflict uncertainty, gap closure, no-impact exclusion |
+| Historical reference fixture integrity | PASS | official URL metadata, FactSchema, source locators, as-of dates, lineage fields |
+
+## Acceptance story evidence
+
+- Original source bytes are stored under a class-specific `sources/` path and are never overwritten when bytes change.
+- Baselines record exact Claim versions; accepted updates create a new candidate baseline.
+- Same-upstream records are grouped into one event and are not treated as independent verification.
+- Conflicted evidence remains `uncertain`.
+- An unrelated price/event record is excluded from the Changes Inbox and retained in run diagnostics.
+- Claim-level evidence ids and source locators remain visible as pointers.
+- A rejected proposal leaves the active Claim content and version unchanged.
+- Deleting `.research/index.sqlite` and rebuilding restores indexed documents and Claims without changing source files.
+- The Codex Skill requires status-first, bounded context, evidence separation, citation preservation, and confirmation-gated Claim writes.
+
+## Metric snapshot
+
+These are bounded fixture results, not live-provider performance claims:
+
+- Fact validation: 8/8 historical expected facts parse and reference a declared source; critical validation errors: 0.
+- Minimal change classification: 4/4 expected inbox changes matched classification, materiality, affected Claim ids, and evidence ids.
+- Minimal inbox false positives: 0/4 visible changes; one unrelated record was excluded with diagnostics.
+- Citation metric implementation: unit coverage verifies the required-item denominator and invalid citation detection; no live full-document citation score is claimed.
+- Key event misses in the minimal fixture: 0; historical fixture remains metadata/structured-excerpt based until an explicit local download run.
+
+## Known limitations and risks
+
+1. `research_baseline_build` currently returns a confirmation-gated candidate summary; full candidate generation is not yet exposed through the MCP adapter.
+2. The historical NVDA pack records official URLs and structured expectations but does not download or commit full source documents by default.
+3. The current SQLite rebuild indexes document metadata and Claims first; the remaining domain tables are schema-ready and will be populated as their stores are implemented.
+4. There is no custom finance UI, cloud backend, K-line workflow, or Codex Core modification by design.
+5. Historical fixture content and third-party redistribution permissions must be rechecked before any downloaded material is committed or shared.
+
+## Phase 2 gate
+
+Do not start the custom finance UI from this branch until repeated dogfood sessions show useful context restoration, a trustworthy material-change signal, understood inbox false positives, accepted and rejected/modified proposals, and specific Codex-native UX limitations.
