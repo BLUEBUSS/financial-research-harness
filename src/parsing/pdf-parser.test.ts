@@ -67,7 +67,7 @@ describe("generic deterministic PDF parser", () => {
     const loader = () => ({
       promise: Promise.resolve({
         numPages: 1,
-        getPermissions: async () => [PermissionFlag.PRINT],
+        getPermissions: async () => new Set([PermissionFlag.PRINT]),
         getPage: async () => { pageCalls += 1; throw new Error("must not read page"); }
       }),
       destroy: async () => undefined
@@ -83,5 +83,27 @@ describe("generic deterministic PDF parser", () => {
     const permissionLoader = () => ({ promise: Promise.resolve({ numPages: 1, getPermissions: async () => { throw new Error("permission read failed"); }, getPage: async () => { throw new Error("must not read page"); } }), destroy: async () => undefined });
     await expect(parsePdfDocument({ sourceDocumentId: "doc_password", sourceClass: "primary", sourceHash, bytes: new Uint8Array(), parserVersion: "pdf-v1", loader: passwordLoader })).resolves.toMatchObject({ diagnostics: ["encrypted-or-restricted-pdf"], artifacts: [] });
     await expect(parsePdfDocument({ sourceDocumentId: "doc_permission_error", sourceClass: "primary", sourceHash, bytes: new Uint8Array(), parserVersion: "pdf-v1", loader: permissionLoader })).resolves.toMatchObject({ diagnostics: ["restricted-pdf"], artifacts: [] });
+  });
+
+  it("handles null, allowed, and denied Set permissions before page extraction", async () => {
+    const page = { getTextContent: async () => ({ items: [{ str: "allowed" }] }) };
+    const run = (permissions: Set<number> | null, calls: { pages: number }) => () => ({
+      promise: Promise.resolve({ numPages: 1, getPermissions: async () => permissions, getPage: async () => { calls.pages += 1; return page; } }),
+      destroy: async () => undefined
+    });
+    const nullCalls = { pages: 0 };
+    const nullResult = await parsePdfDocument({ sourceDocumentId: "doc_null_permissions", sourceClass: "primary", sourceHash, bytes: new Uint8Array(), parserVersion: "pdf-v1", loader: run(null, nullCalls) });
+    expect(nullResult.artifacts).toHaveLength(1);
+    expect(nullCalls.pages).toBe(1);
+
+    const allowedCalls = { pages: 0 };
+    const allowedResult = await parsePdfDocument({ sourceDocumentId: "doc_allowed_permissions", sourceClass: "primary", sourceHash, bytes: new Uint8Array(), parserVersion: "pdf-v1", loader: run(new Set([PermissionFlag.COPY]), allowedCalls) });
+    expect(allowedResult.artifacts).toHaveLength(1);
+    expect(allowedCalls.pages).toBe(1);
+
+    const deniedCalls = { pages: 0 };
+    const deniedResult = await parsePdfDocument({ sourceDocumentId: "doc_denied_permissions", sourceClass: "primary", sourceHash, bytes: new Uint8Array(), parserVersion: "pdf-v1", loader: run(new Set([PermissionFlag.PRINT]), deniedCalls) });
+    expect(deniedResult.diagnostics).toContain("restricted-pdf");
+    expect(deniedCalls.pages).toBe(0);
   });
 });

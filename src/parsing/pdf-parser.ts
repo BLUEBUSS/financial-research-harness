@@ -8,7 +8,7 @@ interface PdfPageLike {
 
 interface PdfDocumentLike {
   numPages: number;
-  getPermissions?: () => Promise<number[] | null>;
+  getPermissions: () => Promise<Set<number> | null>;
   getPage: (pageNumber: number) => Promise<PdfPageLike>;
 }
 
@@ -73,8 +73,8 @@ export async function parsePdfDocument(input: PdfParseInput): Promise<PdfParseRe
   }
 
   try {
-    const permissions = await document.getPermissions?.();
-    if (permissions && !permissions.includes(PermissionFlag.COPY)) {
+    const permissions = await document.getPermissions();
+    if (permissions && !permissions.has(PermissionFlag.COPY)) {
       await loadingTask?.destroy();
       loadingTask = undefined;
       return emptyResult(input, ["restricted-pdf"], ["restricted-pdf"], document.numPages);

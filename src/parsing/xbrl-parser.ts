@@ -36,6 +36,13 @@ function parseBoundedInteger(value: string | undefined, label: string): number {
   return parsed;
 }
 
+function normalizeFormat(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const local = value.toLowerCase().split(":").pop();
+  if (local === "numdotdecimal" || local === "num-dot-decimal") return local;
+  throw new Error("unsupported transformation format");
+}
+
 function validateDecimals(value: string | undefined): void {
   if (value !== undefined && value !== "INF" && !/^-?\d+$/u.test(value)) throw new Error("invalid decimals");
 }
@@ -44,11 +51,8 @@ function normalizeRawNumber(raw: string, format: string | undefined): { digits: 
   const trimmed = raw.trim();
   const negative = trimmed.startsWith("-");
   const unsigned = trimmed.replace(/^[+-]/u, "");
-  const isNumDotDecimal = format === undefined || format === "ixt:numdotdecimal" || format === "numdotdecimal";
-  if (!isNumDotDecimal) throw new Error("unsupported transformation format");
-  if (format !== undefined && !isNumDotDecimal) throw new Error("unsupported transformation format");
   if (unsigned.includes(",")) {
-    if (format !== undefined || !/^\d{1,3}(,\d{3})*(?:\.\d+)?$/u.test(unsigned)) throw new Error("malformed decimal lexical value");
+    if (!/^\d{1,3}(,\d{3})*(?:\.\d+)?$/u.test(unsigned)) throw new Error("malformed decimal lexical value");
   } else if (!/^\d+(?:\.\d+)?$/u.test(unsigned)) {
     throw new Error("malformed decimal lexical value");
   }
@@ -84,16 +88,27 @@ function applyDecimalScale(raw: string, format: string | undefined, sign: string
 }
 
 function parseUnit(document: ReturnType<typeof load>, element: Parameters<ReturnType<typeof load>>[0]): string | undefined {
-  const divide = document(element).find("*").toArray().find((child) => localName(child) === "divide");
+  const descendants = document(element).find("*").toArray();
+  const divide = descendants.find((child) => localName(child) === "divide");
   if (divide) {
-    const numerator = document(divide).find("*").toArray().find((child) => localName(child) === "unitnumerator");
-    const denominator = document(divide).find("*").toArray().find((child) => localName(child) === "unitdenominator");
-    const numeratorMeasure = numerator ? childText(document, numerator, "measure") : undefined;
-    const denominatorMeasure = denominator ? childText(document, denominator, "measure") : undefined;
+    if (descendants.filter((child) => localName(child) === "divide").length !== 1) return undefined;
+    const divideChildren = document(divide).children().toArray();
+    if (divideChildren.length !== 2) return undefined;
+    const numerator = divideChildren.find((child) => localName(child) === "unitnumerator");
+    const denominator = divideChildren.find((child) => localName(child) === "unitdenominator");
+    if (!numerator || !denominator) return undefined;
+    const readSingleMeasure = (container: Parameters<ReturnType<typeof load>>[0]): string | undefined => {
+      const children = document(container).children().toArray();
+      if (children.length !== 1 || localName(children[0]) !== "measure" || document(children[0]).children().length !== 0) return undefined;
+      return document(children[0]).text().trim() || undefined;
+    };
+    const numeratorMeasure = readSingleMeasure(numerator);
+    const denominatorMeasure = readSingleMeasure(denominator);
     return numeratorMeasure && denominatorMeasure ? `${numeratorMeasure}/${denominatorMeasure}` : undefined;
   }
-  const measures = document(element).find("*").toArray().filter((child) => localName(child) === "measure").map((child) => document(child).text().trim()).filter(Boolean);
-  return measures.length === 1 ? measures[0] : undefined;
+  const children = document(element).children().toArray();
+  if (children.length !== 1 || localName(children[0]) !== "measure" || document(children[0]).children().length !== 0) return undefined;
+  return document(children[0]).text().trim() || undefined;
 }
 
 export function parseInlineXbrl(input: ParserInput & { html: string }): ParserResult {
@@ -148,7 +163,7 @@ export function parseInlineXbrl(input: ParserInput & { html: string }): ParserRe
     const context = contextId ? contexts.get(contextId) : undefined;
     try {
       if (!concept || !contextId || !context || !unitRef || !units.has(unitRef)) throw new Error("missing or unknown unit/context");
-      const format = document(element).attr("format");
+      const format = normalizeFormat(document(element).attr("format"));
       const scale = parseBoundedInteger(document(element).attr("scale"), "scale");
       const decimals = document(element).attr("decimals");
       validateDecimals(decimals);

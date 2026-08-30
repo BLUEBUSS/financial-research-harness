@@ -81,4 +81,29 @@ describe("generic deterministic Inline XBRL parser", () => {
     expect(result.artifacts[0]).toMatchObject({ concept: "ex:Valid", normalizedValue: "1.5" });
     expect(result.diagnostics.join(" ")).toMatch(/malformed|format/i);
   });
+
+  it("accepts grouped and ungrouped num-dot-decimal values while rejecting bad grouping", () => {
+    const html = `<html><body>
+      <xbrli:context id="c"><xbrli:period><xbrli:instant>2025-01-01</xbrli:instant></xbrli:period></xbrli:context>
+      <xbrli:unit id="u"><xbrli:measure>USD</xbrli:measure></xbrli:unit>
+      <ix:nonFraction name="ex:Grouped" contextRef="c" unitRef="u" format="ixt:num-dot-decimal">1,234.50</ix:nonFraction>
+      <ix:nonFraction name="ex:Plain" contextRef="c" unitRef="u" format="ixt:numdotdecimal">1234.50</ix:nonFraction>
+      <ix:nonFraction name="ex:European" contextRef="c" unitRef="u" format="ixt:num-dot-decimal">1,50</ix:nonFraction>
+      <ix:nonFraction name="ex:BadGrouping" contextRef="c" unitRef="u" format="ixt:num-dot-decimal">12,34.50</ix:nonFraction>
+    </body></html>`;
+    const result = parseInlineXbrl({ sourceDocumentId: "doc_grouped", sourceClass: "primary", sourceHash, html, parserVersion: "xbrl-v1" });
+    expect(result.artifacts.map((artifact) => artifact.kind === "xbrl_fact" ? artifact.normalizedValue : undefined)).toEqual(["1234.5", "1234.5"]);
+    expect(result.coverage).toMatchObject({ facts: 2, malformedFacts: 2 });
+  });
+
+  it("rejects divide units with multiple numerator or denominator measures", () => {
+    const html = `<html><body>
+      <xbrli:context id="c"><xbrli:period><xbrli:instant>2025-01-01</xbrli:instant></xbrli:period></xbrli:context>
+      <xbrli:unit id="bad"><xbrli:divide><xbrli:unitNumerator><xbrli:measure>USD</xbrli:measure><xbrli:measure>EUR</xbrli:measure></xbrli:unitNumerator><xbrli:unitDenominator><xbrli:measure>shares</xbrli:measure></xbrli:unitDenominator></xbrli:divide></xbrli:unit>
+      <ix:nonFraction name="ex:BadUnit" contextRef="c" unitRef="bad">1</ix:nonFraction>
+    </body></html>`;
+    const result = parseInlineXbrl({ sourceDocumentId: "doc_bad_unit", sourceClass: "primary", sourceHash, html, parserVersion: "xbrl-v1" });
+    expect(result.artifacts).toEqual([]);
+    expect(result.diagnostics.join(" ")).toMatch(/unit|malformed|unsupported/i);
+  });
 });
