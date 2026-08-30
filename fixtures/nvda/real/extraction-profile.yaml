@@ -1,0 +1,24 @@
+kind: financial-research-extraction-profile
+version: 1
+id: profile_nvda_phase1_5
+name: NVDA Phase 1.5 company research extraction profile
+maxExcerptChars: 600
+rules:
+  - id: rule_nvda_demand
+    artifactKind: text_block
+    entityIds: [entity_nvidia]
+    entityAliases: [NVIDIA, NVIDIA Corporation]
+    sections: [Management Discussion, Outlook]
+    keywords: [demand, data center, AI infrastructure, capital expenditures]
+    predicate: demand_signal
+    riskTier: high
+    maxExcerptChars: 400
+  - id: rule_nvda_supply
+    artifactKind: text_block
+    entityIds: [entity_nvidia]
+    entityAliases: [NVIDIA, NVIDIA Corporation]
+    sections: [Management Discussion, Risk Factors]
+    keywords: [supply, capacity, CoWoS, advanced packaging, lead time]
+    predicate: supply_signal
+    riskTier: high
+    maxExcerptChars: 400

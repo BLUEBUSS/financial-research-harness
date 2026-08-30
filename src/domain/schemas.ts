@@ -263,6 +263,7 @@ const ParsedArtifactVariantSchema = z.discriminatedUnion("kind", [
     kind: z.literal("xbrl_fact"),
     ...ArtifactCommonSchema,
     concept: nonEmptyString,
+    label: nonEmptyString.optional(),
     normalizedValue: z.string().regex(/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/, "must be a canonical decimal string"),
     sign: z.enum(["positive", "negative"]).optional(),
     scale: z.number().int().optional(),
@@ -312,6 +313,39 @@ export const FactSchema = z.object({
   extractionStatus: ExtractionStatusSchema,
   conflictGroupId: nonEmptyString.optional()
 });
+
+export const CandidateRiskTierSchema = z.enum(["low", "medium", "high"]);
+export const CandidateStatusSchema = z.enum(["pending_review", "accepted", "modified", "rejected", "deferred"]);
+export const CandidateTypeSchema = z.enum(["structured", "narrative"]);
+
+export const FactCandidateSchema = z.object({
+  kind: z.literal("fact_candidate"),
+  id: safeId,
+  version: z.number().int().positive(),
+  candidateType: CandidateTypeSchema,
+  riskTier: CandidateRiskTierSchema,
+  status: CandidateStatusSchema,
+  subjectEntityId: safeId.optional(),
+  predicate: nonEmptyString,
+  value: nonEmptyString,
+  unit: nonEmptyString.optional(),
+  period: nonEmptyString.optional(),
+  excerpt: z.string().min(1).max(600).optional(),
+  sourceClass: SourceClassSchema,
+  sourceArtifactIds: z.array(safeId).min(1),
+  provenance: z.array(z.object({
+    artifactId: safeId,
+    sourceDocumentId: safeId,
+    sourceHash: sha256Hash,
+    sourceClass: SourceClassSchema,
+    locator: z.record(z.string(), JsonSafeValueSchema),
+    parserName: nonEmptyString,
+    parserVersion: safeId
+  }).strict()).min(1),
+  ruleId: safeId,
+  inputHash: sha256Hash,
+  conflictGroupId: safeId.optional()
+}).strict();
 
 export const ClaimSchema = z.object({
   id: nonEmptyString,
@@ -512,6 +546,10 @@ export type InstrumentIdentity = z.infer<typeof InstrumentIdentitySchema>;
 export type SourceDocument = z.infer<typeof SourceDocumentSchema>;
 export type ParsedArtifact = z.infer<typeof ParsedArtifactSchema>;
 export type Fact = z.infer<typeof FactSchema>;
+export type CandidateRiskTier = z.infer<typeof CandidateRiskTierSchema>;
+export type CandidateStatus = z.infer<typeof CandidateStatusSchema>;
+export type CandidateType = z.infer<typeof CandidateTypeSchema>;
+export type FactCandidate = z.infer<typeof FactCandidateSchema>;
 export type Claim = z.infer<typeof ClaimSchema>;
 export type EvidenceLink = z.infer<typeof EvidenceLinkSchema>;
 export type Relationship = z.infer<typeof RelationshipSchema>;
