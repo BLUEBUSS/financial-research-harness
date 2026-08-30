@@ -6,12 +6,12 @@ import { describe, expect, it } from "vitest";
 import { BaselineSchema, ClaimSchema, SourceDocumentSchema } from "../domain/schemas.js";
 import { initializeProject } from "../project/initialize.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
-import { scanChanges } from "./scanner.js";
+import { prepareChangeRun, scanChanges } from "./scanner.js";
 
 const fixtureRoot = join(process.cwd(), "fixtures", "nvda", "minimal");
 
 describe("change scanner", () => {
-  it("groups fixture events, classifies affected claims, and excludes unrelated facts", async () => {
+  it("prepares fixture events without consuming answer fields", async () => {
     const root = await mkdtemp(join(tmpdir(), "research-scan-"));
     const facts = (await readFile(join(fixtureRoot, "new-facts.jsonl"), "utf8"))
       .trim()
@@ -86,22 +86,18 @@ describe("change scanner", () => {
         await writeFile(join(documentRoot, "facts.jsonl"), `${JSON.stringify(fact)}\n`);
       }
 
-      const result = await scanChanges({ projectRoot: root, baselineId: baseline.id, runId: "run_reference" });
-      const expected = JSON.parse(await readFile(join(fixtureRoot, "expected-changes.json"), "utf8")) as Array<Record<string, unknown>>;
+      const result = await prepareChangeRun({ projectRoot: root, baselineId: baseline.id, runId: "run_reference" });
 
-      expect(result.changes).toHaveLength(expected.length);
-      const actual = result.changes.map((change) => ({
-        id: change.id,
-        affectedClaimIds: change.affectedClaimIds,
-        classification: change.classification,
-        materiality: change.materiality,
-        evidenceLinkIds: change.evidenceLinks,
-        inboxVisible: change.inboxVisible
-      })).sort((left, right) => String(left.id).localeCompare(String(right.id)));
-      expected.sort((left, right) => String(left.id).localeCompare(String(right.id)));
-      expect(actual).toEqual(expected);
-      expect(result.diagnosticsPath).toMatch(/changes[\\/]runs[\\/]run_reference\.json$/);
-      expect(JSON.parse(await readFile(join(root, result.diagnosticsPath), "utf8")).excluded).toHaveLength(1);
+      expect(result.deltas).toHaveLength(5);
+      expect(result.deltas.find((delta) => delta.id === "delta_event_shared_upstream")?.factIds).toEqual([
+        "fact_supply_new_a",
+        "fact_supply_new_b"
+      ]);
+      expect(result.deltas.every((delta) => !(
+        "classification" in delta || "materiality" in delta || "evidenceLinkIds" in delta
+      ))).toBe(true);
+      expect(result.unresolved).toEqual([]);
+      expect(result.diagnosticsPath).toMatch(/changes[\\/]runs[\\/]run_reference\.prepare\.json$/);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

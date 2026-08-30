@@ -17,6 +17,9 @@ import { parseManifest } from "../project/manifest.js";
 import { classifyChange } from "./classification.js";
 import { groupByEvent } from "./group-events.js";
 
+export { prepareChangeRun, prepareDeltas } from "./prepare-deltas.js";
+export type { PreparedChangeRun } from "./prepare-deltas.js";
+
 type FactRecord = Fact & {
   eventId?: string;
   affectedClaimIds?: string[];
