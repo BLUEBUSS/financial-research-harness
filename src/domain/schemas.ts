@@ -1,6 +1,8 @@
 import { z } from "zod";
 
 const nonEmptyString = z.string().min(1);
+const safeId = nonEmptyString.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "must be a safe identifier");
+const sha256Hash = z.string().regex(/^[0-9a-f]{64}$/i, "must be a SHA-256 hex digest");
 
 export const SafeRelativePathSchema = nonEmptyString.refine(
   (value) => {
@@ -109,6 +111,14 @@ export const ProposalStatusSchema = z.enum([
   "deferred"
 ]);
 export const ProposalDecisionSchema = z.enum(["accept", "modify", "reject", "defer", "reopen"]);
+export const DeterministicMatchKindSchema = z.enum([
+  "evidence_link",
+  "watchpoint",
+  "relationship",
+  "source_lineage",
+  "project_rule"
+]);
+export const AssessorKindSchema = z.enum(["deterministic", "codex_agent", "human_review"]);
 
 export const InstrumentIdentitySchema = z.object({
   assetClass: InstrumentAssetClassSchema,
@@ -275,6 +285,78 @@ export const BaselineSchema = z.object({
   watchpointIds: z.array(nonEmptyString)
 });
 
+export const DeterministicMatchSchema = z.object({
+  kind: DeterministicMatchKindSchema,
+  objectId: safeId,
+  factIds: z.array(safeId),
+  claimIds: z.array(safeId).optional(),
+  watchpointIds: z.array(safeId).optional(),
+  relationshipIds: z.array(safeId).optional(),
+  reason: nonEmptyString,
+  materialityFloor: MaterialitySchema.optional()
+});
+
+export const PreparedDeltaSchema = z.object({
+  id: safeId,
+  projectId: safeId,
+  runId: safeId,
+  baselineId: safeId,
+  factIds: z.array(safeId),
+  sourceDocumentIds: z.array(safeId),
+  entityIds: z.array(safeId),
+  predicates: z.array(nonEmptyString),
+  conflictGroupIds: z.array(safeId),
+  candidateClaimIds: z.array(safeId),
+  candidateWatchpointIds: z.array(safeId),
+  deterministicMatches: z.array(DeterministicMatchSchema),
+  unresolvedReasons: z.array(nonEmptyString),
+  inputHash: sha256Hash
+});
+
+export const AssessorProvenanceSchema = z.object({
+  kind: AssessorKindSchema,
+  model: nonEmptyString.optional(),
+  schemaVersion: nonEmptyString,
+  promptVersion: nonEmptyString.optional(),
+  rulesetVersion: nonEmptyString
+});
+
+export const NewClaimCandidateSchema = z.object({
+  title: nonEmptyString,
+  statement: nonEmptyString,
+  reason: nonEmptyString
+});
+
+export const ImpactAssessmentSchema = z.object({
+  id: safeId,
+  deltaId: safeId,
+  assessor: AssessorProvenanceSchema,
+  classification: ChangeClassificationSchema,
+  affectedClaimIds: z.array(safeId),
+  evidenceLinkIds: z.array(safeId),
+  proposedMateriality: MaterialitySchema,
+  rationale: nonEmptyString,
+  followUpQuestions: z.array(nonEmptyString),
+  newClaimCandidate: NewClaimCandidateSchema.optional(),
+  outputHash: sha256Hash
+});
+
+export const ValidatorResultSchema = z.object({
+  name: nonEmptyString,
+  accepted: z.boolean(),
+  reason: nonEmptyString.optional()
+});
+
+export const ValidatedImpactSchema = z.object({
+  assessmentId: safeId,
+  deltaId: safeId,
+  materialityFloor: MaterialitySchema,
+  finalMateriality: MaterialitySchema,
+  validatorResults: z.array(ValidatorResultSchema),
+  accepted: z.boolean(),
+  rejectionReasons: z.array(nonEmptyString)
+});
+
 export type ResearchProject = z.infer<typeof ResearchProjectSchema>;
 export type Entity = z.infer<typeof EntitySchema>;
 export type InstrumentIdentity = z.infer<typeof InstrumentIdentitySchema>;
@@ -289,3 +371,6 @@ export type ResearchChange = z.infer<typeof ResearchChangeSchema>;
 export type UpdateProposal = z.infer<typeof UpdateProposalSchema>;
 export type Baseline = z.infer<typeof BaselineSchema>;
 export type ChangeClassification = z.infer<typeof ChangeClassificationSchema>;
+export type PreparedDelta = z.infer<typeof PreparedDeltaSchema>;
+export type ImpactAssessment = z.infer<typeof ImpactAssessmentSchema>;
+export type ValidatedImpact = z.infer<typeof ValidatedImpactSchema>;

@@ -9,7 +9,10 @@ import {
   FactSchema,
   InstrumentIdentitySchema,
   SourceDocumentSchema,
-  UpdateProposalSchema
+  UpdateProposalSchema,
+  PreparedDeltaSchema,
+  ImpactAssessmentSchema,
+  ValidatedImpactSchema
 } from "./schemas.js";
 
 describe("research domain schemas", () => {
@@ -134,5 +137,93 @@ describe("research domain schemas", () => {
         status: "pending"
       })
     ).toThrow();
+  });
+
+  it("parses a prepared delta without carrying an impact conclusion", () => {
+    const delta = PreparedDeltaSchema.parse({
+      id: "delta_1",
+      projectId: "project_acme",
+      runId: "run_1",
+      baselineId: "baseline_1",
+      factIds: ["fact_1"],
+      sourceDocumentIds: ["doc_1"],
+      entityIds: ["entity_acme"],
+      predicates: ["revenue"],
+      conflictGroupIds: [],
+      candidateClaimIds: ["claim_1"],
+      candidateWatchpointIds: [],
+      deterministicMatches: [
+        {
+          kind: "evidence_link",
+          objectId: "evidence_1",
+          factIds: ["fact_1"],
+          claimIds: ["claim_1"],
+          reason: "Fact is explicitly linked to the Claim."
+        }
+      ],
+      unresolvedReasons: [],
+      inputHash: "a".repeat(64)
+    });
+
+    expect(delta.candidateClaimIds).toEqual(["claim_1"]);
+    expect("classification" in delta).toBe(false);
+  });
+
+  it("requires structured assessor provenance and rationale for an impact assessment", () => {
+    const assessment = ImpactAssessmentSchema.parse({
+      id: "assessment_1",
+      deltaId: "delta_1",
+      assessor: {
+        kind: "codex_agent",
+        model: "bounded-codex",
+        schemaVersion: "impact-assessment.v1",
+        promptVersion: "prompt.v1",
+        rulesetVersion: "rules.v1"
+      },
+      classification: "uncertain",
+      affectedClaimIds: [],
+      evidenceLinkIds: ["evidence_1"],
+      proposedMateriality: "medium",
+      rationale: "The bounded evidence is not sufficient to determine direction.",
+      followUpQuestions: ["Which source can resolve the conflict?"],
+      outputHash: "b".repeat(64)
+    });
+
+    expect(assessment.assessor.schemaVersion).toBe("impact-assessment.v1");
+    expect(() => ImpactAssessmentSchema.parse({ ...assessment, rationale: "" })).toThrow();
+    expect(() => ImpactAssessmentSchema.parse({ ...assessment, assessor: { kind: "codex_agent" } })).toThrow();
+  });
+
+  it("records validation outcomes and rejects invalid hashes", () => {
+    const validated = ValidatedImpactSchema.parse({
+      assessmentId: "assessment_1",
+      deltaId: "delta_1",
+      materialityFloor: "high",
+      finalMateriality: "high",
+      validatorResults: [
+        { name: "source-policy", accepted: true, reason: "Primary source" },
+        { name: "citation", accepted: false, reason: "Locator missing" }
+      ],
+      accepted: false,
+      rejectionReasons: ["citation gate failed"]
+    });
+
+    expect(validated.accepted).toBe(false);
+    expect(() => PreparedDeltaSchema.parse({
+      id: "delta_1",
+      projectId: "project_acme",
+      runId: "run_1",
+      baselineId: "baseline_1",
+      factIds: [],
+      sourceDocumentIds: [],
+      entityIds: [],
+      predicates: [],
+      conflictGroupIds: [],
+      candidateClaimIds: [],
+      candidateWatchpointIds: [],
+      deterministicMatches: [],
+      unresolvedReasons: [],
+      inputHash: "not-a-sha256"
+    })).toThrow();
   });
 });
