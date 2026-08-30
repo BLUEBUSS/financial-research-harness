@@ -25,7 +25,7 @@ rules:
   - id: rule_nvda_revenue
     artifactKind: xbrl_fact
     entityIds: [entity_nvidia]
-    sourceDocumentIds: [source_nvda_fy2024_10k, source_nvda_fy2025_q1_10q]
+    sourceDocumentIds: [source_nvda_fy2024_10k, source_nvda_fy2025_q1_10q, source_nvda_fy2025_q2_10q]
     concepts: [us-gaap:Revenue]
     expectedUnits: [USD]
     periodPolicy: required
@@ -34,7 +34,7 @@ rules:
   - id: rule_nvda_gross_profit
     artifactKind: xbrl_fact
     entityIds: [entity_nvidia]
-    sourceDocumentIds: [source_nvda_fy2024_10k, source_nvda_fy2025_q1_10q]
+    sourceDocumentIds: [source_nvda_fy2024_10k, source_nvda_fy2025_q1_10q, source_nvda_fy2025_q2_10q]
     concepts: [us-gaap:GrossProfit]
     expectedUnits: [USD]
     periodPolicy: required

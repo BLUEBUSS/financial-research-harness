@@ -75,6 +75,9 @@ export const ExtractionProfileSchema = z.object({
   profile.rules.forEach((rule, index) => {
     if (ids.has(rule.id)) context.addIssue({ code: "custom", path: ["rules", index, "id"], message: "rule ids must be unique" });
     ids.add(rule.id);
+    if ((rule.riskTier === "medium" || rule.riskTier === "high") && (!rule.entityIds || rule.entityIds.length !== 1)) {
+      context.addIssue({ code: "custom", path: ["rules", index, "entityIds"], message: "medium/high rules require exactly one subject entity" });
+    }
   });
 });
 

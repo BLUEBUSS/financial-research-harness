@@ -235,6 +235,7 @@ export class CandidateStore {
       if (candidate.sourceArtifactIds.length !== 1 || !provenance || provenance.artifactId !== candidate.sourceArtifactIds[0]) throw new Error("candidate provenance is inconsistent");
       if (!provenance || provenance.sourceDocumentId !== sourceDocument.id || provenance.sourceHash !== sourceDocument.contentHash || provenance.sourceClass !== sourceDocument.sourceClass) throw new Error("candidate source identity does not match promotion source");
       if (!candidate.subjectEntityId || candidate.subjectEntityId !== input.expectedSubjectEntityId) throw new Error("candidate subject identity does not match promotion request");
+      if (candidate.candidateType === "structured" && (candidate.riskTier === "medium" || candidate.riskTier === "high") && (!candidate.unit || !candidate.period)) throw new Error("structured medium/high candidate requires unit and period");
       const fact = FactSchema.parse({
         id: `fact_${candidate.id}`,
         subjectEntityId: candidate.subjectEntityId,

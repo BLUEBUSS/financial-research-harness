@@ -116,6 +116,20 @@ describe("candidate state and promotion store", () => {
     }
   });
 
+  it("requires dimensions for structured high-risk text values too", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-structured-text-"));
+    try {
+      await setup(root);
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const created = await store.create(candidate({ id: "candidate_text_value", value: "1,234", unit: undefined, period: undefined }));
+      await store.review("candidate_text_value", { action: "accept", reviewer: "user_1", reason: "Reviewed text value.", expectedVersion: 1, expectedHash: store.hash(created) });
+      const source = SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8")));
+      await expect(store.promote("candidate_text_value", { sourceDocument: source, expectedSubjectEntityId: "entity_example" })).rejects.toThrow(/unit|period|dimension/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("serializes concurrent promotions and never creates duplicate Facts", async () => {
     const root = await mkdtemp(join(tmpdir(), "candidate-store-promote-race-"));
     try {
