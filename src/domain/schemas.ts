@@ -264,6 +264,10 @@ const ParsedArtifactVariantSchema = z.discriminatedUnion("kind", [
     ...ArtifactCommonSchema,
     concept: nonEmptyString,
     normalizedValue: JsonSafeValueSchema,
+    sign: z.enum(["positive", "negative"]).optional(),
+    scale: z.number().int().optional(),
+    decimals: nonEmptyString.optional(),
+    contextId: nonEmptyString,
     unit: nonEmptyString.optional(),
     period: z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("instant"), instant: nonEmptyString }).strict(),

@@ -1,0 +1,34 @@
+<!doctype html>
+<html>
+  <head>
+    <title>Example filing</title>
+    <style>.hidden { display: none; }</style>
+    <script>window.untrusted = true;</script>
+  </head>
+  <body>
+    <nav>Navigation must not become an artifact.</nav>
+    <h1>Operating update</h1>
+    <p>Demand   remains <strong>steady</strong> across regions.</p>
+    <h2>Selected metrics</h2>
+    <p>Whitespace
+ is normalized without changing 1,500.</p>
+    <table data-label="Selected metrics">
+      <tr><th>Period</th><th>Revenue</th><th>Margin</th></tr>
+      <tr><td>2025-Q1</td><td>1,500</td><td>72.5%</td></tr>
+    </table>
+    <ix:header>
+      <xbrli:context id="ctx_duration">
+        <xbrli:period><xbrli:startDate>2025-01-01</xbrli:startDate><xbrli:endDate>2025-03-31</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="ctx_instant">
+        <xbrli:period><xbrli:instant>2025-03-31</xbrli:instant></xbrli:period>
+      </xbrli:context>
+      <xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+    </ix:header>
+    <ix:nonFraction name="ex:Revenue" contextRef="ctx_duration" unitRef="usd" scale="3" decimals="-3">1.5</ix:nonFraction>
+    <ix:nonFraction name="ex:Revenue" contextRef="ctx_duration" unitRef="usd" scale="3" decimals="-3">1.5</ix:nonFraction>
+    <ix:nonFraction name="ex:Liability" contextRef="ctx_instant" unitRef="usd" sign="-" scale="0" decimals="INF">2</ix:nonFraction>
+    <ix:nonFraction name="ex:Malformed" contextRef="ctx_instant" unitRef="usd">not-a-number</ix:nonFraction>
+    <ix:nonNumeric name="ex:UnsupportedText" contextRef="ctx_instant">qualitative</ix:nonNumeric>
+  </body>
+</html>
