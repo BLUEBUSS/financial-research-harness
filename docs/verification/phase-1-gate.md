@@ -10,11 +10,11 @@ Scope: Codex-native local company research core, filesystem source of truth, reb
 | --- | --- | --- |
 | `corepack pnpm install --frozen-lockfile` | PASS | pnpm 10.23.0; lockfile unchanged |
 | `corepack pnpm typecheck` | PASS | TypeScript exit 0 |
-| `corepack pnpm test` | PASS | 25 test files, 78 tests |
+| `corepack pnpm test` | PASS | 31 test files, 113 tests |
 | `corepack pnpm build` | PASS | TypeScript build exit 0 |
 | CLI clean-project command check | PASS | init/status/import/index rebuild completed in a temporary project |
-| Generic company E2E | PASS | init/import/scan, one accept, one reject, SQLite rebuild, bounded context restore |
-| Minimal change fixture | PASS | grouped events, duplicate lineage, conflict uncertainty, gap closure, no-impact exclusion |
+| Generic company E2E | PASS | prepare, deterministic Watchpoint/EvidenceLink match, bounded assessment, unresolved delta, Change commit, Proposal accept and baseline pointer |
+| Minimal change fixture | PASS | unlabelled facts, grouped events, conflict retention, stable delta hashes, unresolved diagnostics |
 | Historical reference fixture metadata integrity | PASS | official URL metadata, FactSchema, source locators, as-of dates, lineage fields; not a raw-source scan E2E |
 
 ## Acceptance story evidence
@@ -28,14 +28,15 @@ Scope: Codex-native local company research core, filesystem source of truth, reb
 - A rejected proposal leaves the active Claim content and version unchanged.
 - Deleting `.research/index.sqlite` and rebuilding restores indexed documents and Claims without changing source files.
 - The Codex Skill requires status-first, bounded context, evidence separation, citation preservation, and confirmation-gated Claim writes.
+- The MCP surface exposes prepare, commit, and B-only compatibility scan; the Skill requires prepare before assessment and prohibits fixture answer injection.
 
 ## Metric snapshot
 
 These are bounded fixture results, not live-provider performance claims:
 
 - Fact validation: 8/8 historical expected facts parse and reference a declared source; critical validation errors: 0.
-- Minimal change classification: 4/4 expected inbox changes matched classification, materiality, affected Claim ids, and evidence ids.
-- Minimal inbox false positives: 0/4 visible changes; one unrelated record was excluded with diagnostics.
+- Generic bounded scanner E2E: one deterministic Watchpoint/EvidenceLink path committed, one unmatched delta retained as unresolved, and one bounded `uncertain` assessment committed.
+- Fixture answer-field boundary: minimal and E2E production Fact inputs contain no `affectedClaimIds`, `classificationHint`, `materialityHint`, or `evidenceLinkIds` fields.
 - Citation metric implementation: unit coverage verifies the required-item denominator and invalid citation detection; no live full-document citation score is claimed.
 - Key event misses in the minimal fixture: 0; historical fixture remains metadata/structured-excerpt based until an explicit local download run.
 
