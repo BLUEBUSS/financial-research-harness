@@ -8,6 +8,7 @@ export type {
   InstrumentIdentity,
   ImpactAssessment,
   PreparedDelta,
+  ParsedArtifact,
   Relationship,
   ResearchChange,
   ResearchEvent,

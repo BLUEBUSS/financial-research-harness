@@ -190,6 +190,83 @@ export const SourceDocumentSchema = z.object({
   parseStatus: ParseStatusSchema
 });
 
+const ArtifactCommonSchema = {
+  id: safeId,
+  sourceDocumentId: safeId,
+  sourceHash: sha256Hash,
+  parserName: nonEmptyString,
+  parserVersion: safeId,
+  warnings: z.array(nonEmptyString)
+};
+
+const TextBlockLocatorSchema = z.object({
+  sourceHash: sha256Hash,
+  section: nonEmptyString,
+  charStart: z.number().int().nonnegative(),
+  charEnd: z.number().int().positive()
+}).strict().refine((locator) => locator.charEnd > locator.charStart, { message: "character range must be addressable" });
+
+const TableCellLocatorSchema = z.object({
+  sourceHash: sha256Hash,
+  table: nonEmptyString,
+  row: nonEmptyString,
+  column: nonEmptyString
+}).strict();
+
+const XbrlFactLocatorSchema = z.object({
+  sourceHash: sha256Hash,
+  concept: nonEmptyString,
+  contextId: nonEmptyString
+}).strict();
+
+const PdfPageLocatorSchema = z.object({
+  sourceHash: sha256Hash,
+  pageNumber: z.number().int().positive()
+}).strict();
+
+const ParsedArtifactVariantSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("text_block"),
+    ...ArtifactCommonSchema,
+    normalizedText: nonEmptyString,
+    locator: TextBlockLocatorSchema
+  }).strict(),
+  z.object({
+    kind: z.literal("table_cell"),
+    ...ArtifactCommonSchema,
+    normalizedText: nonEmptyString,
+    table: nonEmptyString,
+    rowLabel: nonEmptyString,
+    columnLabel: nonEmptyString,
+    locator: TableCellLocatorSchema
+  }).strict(),
+  z.object({
+    kind: z.literal("xbrl_fact"),
+    ...ArtifactCommonSchema,
+    concept: nonEmptyString,
+    normalizedValue: z.unknown(),
+    unit: nonEmptyString.optional(),
+    period: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("instant"), instant: nonEmptyString }).strict(),
+      z.object({ kind: z.literal("start_end"), start: nonEmptyString, end: nonEmptyString }).strict()
+    ]),
+    locator: XbrlFactLocatorSchema
+  }).strict(),
+  z.object({
+    kind: z.literal("pdf_page_text"),
+    ...ArtifactCommonSchema,
+    normalizedText: nonEmptyString,
+    pageNumber: z.number().int().positive(),
+    locator: PdfPageLocatorSchema
+  }).strict()
+]);
+
+export const ParsedArtifactSchema = ParsedArtifactVariantSchema.superRefine((artifact, context) => {
+  if (artifact.sourceHash !== artifact.locator.sourceHash) {
+    context.addIssue({ code: "custom", path: ["locator", "sourceHash"], message: "locator source hash must match artifact source hash" });
+  }
+});
+
 export const FactSchema = z.object({
   id: nonEmptyString,
   subjectEntityId: nonEmptyString,
@@ -401,6 +478,7 @@ export type ResearchProject = z.infer<typeof ResearchProjectSchema>;
 export type Entity = z.infer<typeof EntitySchema>;
 export type InstrumentIdentity = z.infer<typeof InstrumentIdentitySchema>;
 export type SourceDocument = z.infer<typeof SourceDocumentSchema>;
+export type ParsedArtifact = z.infer<typeof ParsedArtifactSchema>;
 export type Fact = z.infer<typeof FactSchema>;
 export type Claim = z.infer<typeof ClaimSchema>;
 export type EvidenceLink = z.infer<typeof EvidenceLinkSchema>;
