@@ -13,7 +13,8 @@ import {
   PreparedDeltaSchema,
   ImpactAssessmentSchema,
   ValidatedImpactSchema,
-  WatchpointSchema
+  WatchpointSchema,
+  EventIdSchema
 } from "./schemas.js";
 
 describe("research domain schemas", () => {
@@ -276,5 +277,10 @@ describe("research domain schemas", () => {
       relatedClaimIds: [],
       status: "active"
     }).match).toBeUndefined();
+  });
+
+  it("validates event ids before they can become grouping keys", () => {
+    expect(EventIdSchema.parse("event_guidance_1")).toBe("event_guidance_1");
+    expect(() => EventIdSchema.parse("../outside")).toThrow();
   });
 });

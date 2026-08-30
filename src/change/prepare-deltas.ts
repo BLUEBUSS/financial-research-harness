@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   BaselineSchema,
+  EventIdSchema,
   FactSchema,
   PreparedDeltaSchema,
   SourceDocumentSchema,
@@ -18,21 +19,34 @@ type PreparedFact = Fact & { eventId?: string };
 
 interface DocumentReadResult {
   documents: Map<string, SourceDocument>;
-  issues: Array<{ sourceDocumentId: string; reason: string }>;
+  issues: RunUnresolvedDiagnostic[];
+}
+
+export interface RunUnresolvedDiagnostic {
+  deltaId?: string;
+  stage: "metadata" | "facts";
+  sourceDocumentId?: string;
+  path: string;
+  line?: number;
+  reason: string;
 }
 
 async function readAcceptedBaseline(projectRoot: string, baselineId?: string) {
   const manifest = parseManifest(await readFile(join(projectRoot, "research-project.yaml"), "utf8"));
   const id = baselineId ?? manifest.acceptedBaselineId;
   if (!id) throw new Error("no accepted baseline pointer found in project manifest");
-  return BaselineSchema.parse(JSON.parse(await readFile(join(projectRoot, ".research", "baselines", `${assertSafeObjectId(id)}.json`), "utf8")));
+  const baseline = BaselineSchema.parse(JSON.parse(await readFile(join(projectRoot, ".research", "baselines", `${assertSafeObjectId(id)}.json`), "utf8")));
+  if (baseline.projectId !== manifest.id) {
+    throw new Error(`baseline project ${baseline.projectId} does not match manifest project ${manifest.id}`);
+  }
+  return baseline;
 }
 
 async function readDocuments(projectRoot: string): Promise<DocumentReadResult> {
   const root = join(projectRoot, "extracted", "documents");
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   const documents = new Map<string, SourceDocument>();
-  const issues: Array<{ sourceDocumentId: string; reason: string }> = [];
+  const issues: RunUnresolvedDiagnostic[] = [];
   for (const entry of entries.filter((item) => item.isDirectory())) {
     const metadataPath = join(root, entry.name, "metadata.json");
     try {
@@ -41,17 +55,22 @@ async function readDocuments(projectRoot: string): Promise<DocumentReadResult> {
       const reason = (error as NodeJS.ErrnoException).code === "ENOENT"
         ? "source metadata is missing"
         : "source metadata is malformed";
-      issues.push({ sourceDocumentId: entry.name, reason });
+      issues.push({
+        stage: "metadata",
+        sourceDocumentId: entry.name,
+        path: join("extracted", "documents", entry.name, "metadata.json"),
+        reason
+      });
     }
   }
   return { documents, issues };
 }
 
-async function readFacts(projectRoot: string): Promise<{ facts: PreparedFact[]; issues: Array<{ sourceDocumentId: string; reason: string }> }> {
+async function readFacts(projectRoot: string): Promise<{ facts: PreparedFact[]; issues: RunUnresolvedDiagnostic[] }> {
   const root = join(projectRoot, "extracted", "documents");
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   const facts: PreparedFact[] = [];
-  const issues: Array<{ sourceDocumentId: string; reason: string }> = [];
+  const issues: RunUnresolvedDiagnostic[] = [];
   for (const entry of entries.filter((item) => item.isDirectory())) {
     const path = join(root, entry.name, "facts.jsonl");
     const content = await readFile(path, "utf8").catch(() => "");
@@ -60,12 +79,28 @@ async function readFacts(projectRoot: string): Promise<{ facts: PreparedFact[]; 
       try {
         const raw = JSON.parse(line) as Record<string, unknown>;
         const parsed = FactSchema.parse(raw);
+        const eventResult = raw.eventId === undefined ? undefined : EventIdSchema.safeParse(raw.eventId);
+        if (raw.eventId !== undefined && !eventResult?.success) {
+          issues.push({
+            stage: "facts",
+            sourceDocumentId: entry.name,
+            path: join("extracted", "documents", entry.name, "facts.jsonl"),
+            line: lineNumber + 1,
+            reason: "eventId is not a safe identifier"
+          });
+        }
         facts.push({
           ...parsed,
-          eventId: typeof raw.eventId === "string" ? raw.eventId : undefined
+          eventId: eventResult?.success ? eventResult.data : undefined
         });
       } catch {
-        issues.push({ sourceDocumentId: entry.name, reason: `fact record at line ${lineNumber + 1} is malformed` });
+        issues.push({
+          stage: "facts",
+          sourceDocumentId: entry.name,
+          path: join("extracted", "documents", entry.name, "facts.jsonl"),
+          line: lineNumber + 1,
+          reason: "fact record is malformed"
+        });
       }
     }
   }
@@ -83,7 +118,7 @@ function safeEventId(eventKey: string): string {
 export interface PreparedChangeRun {
   baselineId: string;
   deltas: PreparedDelta[];
-  unresolved: Array<{ deltaId: string; factIds: string[]; reason: string }>;
+  unresolved: RunUnresolvedDiagnostic[];
   diagnosticsPath: string;
 }
 
@@ -126,15 +161,13 @@ export async function prepareChangeRun(input: {
       inputHash: stableHash({ baselineId: baseline.id, records: records.map(({ eventId: _eventId, ...fact }) => fact).sort((left, right) => left.id.localeCompare(right.id)) })
     });
     deltas.push(delta);
-    for (const reason of unresolvedReasons) unresolved.push({ deltaId: delta.id, factIds: delta.factIds, reason });
   }
 
   for (const issue of [...documentResult.issues, ...factResult.issues]) {
-    const related = deltas.find((delta) => delta.sourceDocumentIds.includes(issue.sourceDocumentId));
-    const sameCategory = (reason: string) => reason.toLowerCase().includes("source metadata") && issue.reason.toLowerCase().includes("source metadata");
-    if (related && !unresolved.some((item) => item.deltaId === related.id && sameCategory(item.reason))) {
-      unresolved.push({ deltaId: related.id, factIds: related.factIds, reason: issue.reason });
-    }
+    const related = issue.sourceDocumentId
+      ? deltas.find((delta) => delta.sourceDocumentIds.includes(issue.sourceDocumentId as string))
+      : undefined;
+    unresolved.push({ ...issue, deltaId: related?.id });
   }
 
   const diagnosticsPath = join("changes", "runs", `${assertSafeObjectId(input.runId)}.prepare.json`);

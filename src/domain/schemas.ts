@@ -120,6 +120,7 @@ export const DeterministicMatchKindSchema = z.enum([
   "project_rule"
 ]);
 export const AssessorKindSchema = z.enum(["deterministic", "codex_agent", "human_review"]);
+export const EventIdSchema = safeId;
 
 export const InstrumentIdentitySchema = z.object({
   assetClass: InstrumentAssetClassSchema,

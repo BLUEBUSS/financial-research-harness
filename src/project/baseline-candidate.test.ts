@@ -6,6 +6,7 @@ import { ClaimSchema } from "../domain/schemas.js";
 import { initializeProject } from "./initialize.js";
 import { buildBaselineCandidate, promoteBaselineCandidate } from "./baseline-candidate.js";
 import { parseManifest } from "./manifest.js";
+import { writeFile } from "node:fs/promises";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 
 describe("baseline candidate builder", () => {
@@ -103,6 +104,32 @@ describe("baseline candidate builder", () => {
       expect(accepted.id).toBe("candidate_acme");
       expect(parseManifest(await readFile(join(root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe("candidate_acme");
       await expect(access(join(root, ".research", "baselines", "candidate_acme.json"))).resolves.toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a candidate whose project id differs from the manifest", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-promote-consistency-"));
+    try {
+      await initializeProject({
+        root,
+        id: "project_acme",
+        name: "Acme Research",
+        primaryEntity: {
+          id: "entity_acme",
+          type: "company",
+          name: "Acme Corporation",
+          aliases: [],
+          identifiers: { registry: "acme" }
+        },
+        now: "2026-08-30T00:00:00Z"
+      });
+      const candidate = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_other" });
+      const candidatePath = join(root, candidate.candidatePath);
+      await writeFile(candidatePath, JSON.stringify({ ...candidate, projectId: "project_other" }));
+
+      await expect(promoteBaselineCandidate({ projectRoot: root, candidateId: "candidate_other" })).rejects.toThrow(/project/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

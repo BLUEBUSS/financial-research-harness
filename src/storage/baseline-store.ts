@@ -52,9 +52,13 @@ export class BaselineStore {
   }
 
   async writeAccepted(baseline: Baseline, summary: string): Promise<StoredBaseline> {
-    const stored = await this.write(baseline, summary);
     const manifestPath = join(this.root, "research-project.yaml");
     const manifest = parseManifest(await readFile(manifestPath, "utf8"));
+    const validated = this.schema.parse(baseline);
+    if (validated.projectId !== manifest.id) {
+      throw new Error(`baseline project ${validated.projectId} does not match manifest project ${manifest.id}`);
+    }
+    const stored = await this.write(validated, summary);
     const updatedManifest = {
       ...manifest,
       acceptedBaselineId: stored.object.id,

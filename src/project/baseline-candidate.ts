@@ -91,6 +91,9 @@ export async function promoteBaselineCandidate(input: {
   }
   const manifestPath = join(input.projectRoot, "research-project.yaml");
   const manifest = parseManifest(await readFile(manifestPath, "utf8"));
+  if (candidate.projectId !== manifest.id) {
+    throw new Error(`baseline candidate project ${candidate.projectId} does not match manifest project ${manifest.id}`);
+  }
   const acceptedAt = input.now ?? new Date().toISOString();
   await new BaselineStore({ root: input.projectRoot }).writeAccepted(
     {

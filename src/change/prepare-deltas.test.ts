@@ -53,7 +53,8 @@ describe("deterministic delta preparation", () => {
         { id: "doc_a", upstreamSourceId: "upstream_shared" },
         { id: "doc_b", upstreamSourceId: "upstream_shared" },
         { id: "doc_conflict" },
-        { id: "doc_missing" }
+        { id: "doc_missing" },
+        { id: "doc_orphan" }
       ];
       for (const document of sourceDocuments) {
         const documentRoot = join(root, "extracted", "documents", document.id);
@@ -93,6 +94,7 @@ describe("deterministic delta preparation", () => {
         sourceDocumentId: "doc_missing",
         eventId: "event_missing"
       }))}\n`);
+      await writeFile(join(root, "extracted", "documents", "doc_orphan", "facts.jsonl"), "{not valid json}\n");
 
       const first = await prepareChangeRun({ projectRoot: root, runId: "run_prepare" });
       const second = await prepareChangeRun({ projectRoot: root, runId: "run_prepare" });
@@ -108,7 +110,51 @@ describe("deterministic delta preparation", () => {
         "classification" in delta || "materiality" in delta || "evidenceLinkIds" in delta
       ))).toBe(true);
       expect(first.deltas.map((delta) => delta.inputHash)).toEqual(second.deltas.map((delta) => delta.inputHash));
-      expect(JSON.parse(await readFile(join(root, first.diagnosticsPath), "utf8")).unresolved).toHaveLength(1);
+      expect(JSON.parse(await readFile(join(root, first.diagnosticsPath), "utf8")).unresolved).toHaveLength(2);
+      expect(first.unresolved.some((item) =>
+        item.deltaId === undefined &&
+        item.stage === "facts" &&
+        item.sourceDocumentId === "doc_orphan" &&
+        item.path.endsWith("facts.jsonl") &&
+        item.line === 1 &&
+        /malformed/i.test(item.reason)
+      )).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a baseline whose project id differs from the manifest project", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-delta-consistency-"));
+    try {
+      await initializeProject({
+        root,
+        id: "project_acme",
+        name: "Acme Research",
+        primaryEntity: {
+          id: "entity_acme",
+          type: "company",
+          name: "Acme Corporation",
+          aliases: [],
+          identifiers: { registry: "acme" }
+        },
+        now: "2026-08-30T00:00:00Z"
+      });
+      await mkdir(join(root, ".research", "baselines"), { recursive: true });
+      await writeFile(join(root, ".research", "baselines", "baseline_bad.json"), JSON.stringify({
+        id: "baseline_bad",
+        projectId: "project_other",
+        acceptedAt: "2026-08-30T00:00:00Z",
+        claimVersions: {},
+        factIds: [],
+        relationshipIds: [],
+        watchpointIds: []
+      }));
+      const manifestPath = join(root, "research-project.yaml");
+      const manifest = await readFile(manifestPath, "utf8");
+      await writeFile(manifestPath, `${manifest}acceptedBaselineId: baseline_bad\n`);
+
+      await expect(prepareChangeRun({ projectRoot: root, runId: "run_bad_baseline" })).rejects.toThrow(/project/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
