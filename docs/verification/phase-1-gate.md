@@ -20,7 +20,7 @@ Scope: Codex-native local company research core, filesystem source of truth, reb
 ## Acceptance story evidence
 
 - Original source bytes are stored under a class-specific `sources/` path and are never overwritten when bytes change.
-- Baselines record exact Claim versions; accepted updates create a new candidate baseline.
+- Baselines record exact Claim versions; accepted/modified proposals create a complete accepted baseline and advance `acceptedBaselineId`.
 - Same-upstream records are grouped into one event and are not treated as independent verification.
 - Conflicted evidence remains `uncertain`.
 - An unrelated price/event record is excluded from the Changes Inbox and retained in run diagnostics.
