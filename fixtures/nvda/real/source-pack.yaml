@@ -47,6 +47,7 @@ sources:
     publisher: Taiwan Semiconductor Manufacturing Company
     sourceClass: primary
     sourceUrl: https://investor.tsmc.com/english/encrypt/files/encrypt_file/reports/2024-08/5122725a56670882d777a8e8bfe0ed247cc55330/TSMC%202Q24%20Transcript.pdf
-    format: transcript
+    format: pdf
+    documentKind: transcript
     window: update
     expectedPeriod: 2024-Q2

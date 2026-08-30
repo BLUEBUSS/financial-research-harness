@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -46,7 +46,7 @@ describe("immutable source downloader", () => {
       expect(result.contentHash).toBe(expectedHash);
       expect(result.requestedUrl).toBe("https://example.com/filing.html");
       expect(result.finalUrl).toBe("https://example.com/final.html");
-      expect(result.originalPath).toMatch(/^sources\/originals\/source_example\.html$/);
+      expect(result.originalPath).toBe(`sources/originals/sha256/${expectedHash.slice(0, 2)}/${expectedHash}.html`);
       expect(await readFile(join(root, result.originalPath), "utf8")).toBe(body);
       expect(result.byteSize).toBe(Buffer.byteLength(body));
       expect(result.etag).toBe("etag-1");
@@ -72,8 +72,66 @@ describe("immutable source downloader", () => {
       expect(await readFile(join(root, first.originalPath), "utf8")).toBe("version one");
 
       body = "version two";
-      await expect(downloadSource({ projectRoot: root, source: source(), fetcher, now: "2026-09-01T00:00:00Z", env: {} })).rejects.toThrow(/changed|version/i);
+      await expect(downloadSource({ projectRoot: root, source: source(), fetcher, now: "2026-09-01T00:00:00Z", env: {} })).rejects.toThrow(/immutable|changed|version/i);
       expect(await readFile(join(root, first.originalPath), "utf8")).toBe("version one");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers a missing original but refuses a tampered original", async () => {
+    const root = await mkdtemp(join(tmpdir(), "source-download-integrity-"));
+    const body = "recoverable bytes";
+    const fetcher = async () => response(body, "https://example.com/filing.html");
+    try {
+      const first = await downloadSource({ projectRoot: root, source: source(), fetcher, env: {} });
+      await rm(join(root, first.originalPath));
+      await expect(downloadSource({ projectRoot: root, source: source(), fetcher, env: {} })).resolves.toMatchObject({ idempotent: true });
+      expect(await readFile(join(root, first.originalPath), "utf8")).toBe(body);
+
+      await writeFile(join(root, first.originalPath), "tampered", "utf8");
+      await expect(downloadSource({ projectRoot: root, source: source(), fetcher, env: {} })).rejects.toThrow(/integrity|hash|tamper/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("never overwrites a pre-existing hash path with conflicting bytes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "source-download-collision-"));
+    const body = "expected bytes";
+    const hash = createHash("sha256").update(body).digest("hex");
+    const originalPath = `sources/originals/sha256/${hash.slice(0, 2)}/${hash}.html`;
+    try {
+      await mkdir(join(root, "sources", "originals", "sha256", hash.slice(0, 2)), { recursive: true });
+      await writeFile(join(root, originalPath), "conflicting bytes", "utf8");
+      await expect(downloadSource({ projectRoot: root, source: source(), fetcher: async () => response(body, source().sourceUrl), env: {} })).rejects.toThrow(/integrity|hash/i);
+      expect(await readFile(join(root, originalPath), "utf8")).toBe("conflicting bytes");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an HTTPS source that redirects to HTTP and canonicalizes SEC trailing dots", async () => {
+    const root = await mkdtemp(join(tmpdir(), "source-download-redirect-"));
+    let userAgent = "";
+    try {
+      await expect(downloadSource({
+        projectRoot: root,
+        source: source(),
+        fetcher: async () => response("body", "http://example.com/insecure.html"),
+        env: {}
+      })).rejects.toThrow(/HTTPS/i);
+
+      await downloadSource({
+        projectRoot: root,
+        source: source({ sourceUrl: "https://www.sec.gov./Archives/example.htm", secRequestPolicy: { userAgentEnv: "FRH_SEC_USER_AGENT" } }),
+        fetcher: async (_input, init) => {
+          userAgent = new Headers(init?.headers).get("User-Agent") ?? "";
+          return response("SEC body", "https://www.sec.gov./Archives/example.htm");
+        },
+        env: { FRH_SEC_USER_AGENT: "configured-but-not-persisted" }
+      });
+      expect(userAgent).toBe("configured-but-not-persisted");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

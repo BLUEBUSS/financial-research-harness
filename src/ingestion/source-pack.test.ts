@@ -1,6 +1,6 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { SourcePackSchema, readSourcePack } from "./source-pack.js";
 
@@ -84,6 +84,18 @@ describe("source pack contract", () => {
       ...validPack,
       sources: [validPack.sources[1]]
     })).toThrow();
+    expect(() => SourcePackSchema.parse({
+      ...validPack,
+      sources: [validPack.sources[0], { ...validPack.sources[1], id: "SOURCE_BASELINE" }]
+    })).toThrow(/unique/i);
+    expect(() => SourcePackSchema.parse({
+      ...validPack,
+      sources: [{ ...validPack.sources[0], id: "CON.txt" }, validPack.sources[1]]
+    })).toThrow(/Windows|safe/i);
+    expect(() => SourcePackSchema.parse({
+      ...validPack,
+      sources: [{ ...validPack.sources[0], id: "source_baseline." }, validPack.sources[1]]
+    })).toThrow(/Windows|safe/i);
   });
 
   it("requires FRH_SEC_USER_AGENT policy metadata for SEC URLs", () => {
@@ -94,5 +106,12 @@ describe("source pack contract", () => {
         sourceUrl: "https://www.sec.gov/Archives/example.htm"
       }, validPack.sources[1]]
     })).toThrow(/SEC|User-Agent|policy/i);
+  });
+
+  it("reads the five-source NVDA reference pack without making it runtime-specific", async () => {
+    const pack = await readSourcePack(resolve("fixtures/nvda/real/source-pack.yaml"));
+    expect(pack.sources).toHaveLength(5);
+    expect(pack.sources.every((source) => source.sourceUrl.startsWith("https://"))).toBe(true);
+    expect(pack.sources.find((source) => source.id === "source_tsmc_q2_2024_transcript")).toMatchObject({ format: "pdf", documentKind: "transcript" });
   });
 });

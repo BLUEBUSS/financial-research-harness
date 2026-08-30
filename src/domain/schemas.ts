@@ -16,6 +16,23 @@ export const SafeRelativePathSchema = nonEmptyString.refine(
 
 const isoLikeTimestamp = nonEmptyString;
 
+function isJsonSafeValue(value: unknown, seen = new Set<object>()): boolean {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null && !Array.isArray(value)) return false;
+  seen.add(value);
+  const safe = Array.isArray(value)
+    ? value.every((item) => isJsonSafeValue(item, seen))
+    : Object.keys(value).every((key) => isJsonSafeValue((value as Record<string, unknown>)[key], seen));
+  seen.delete(value);
+  return safe;
+}
+
+export const JsonSafeValueSchema = z.custom<unknown>(isJsonSafeValue, "value must be JSON serializable");
+
 export const ProjectStatusSchema = z.enum(["active", "paused", "archived"]);
 export const EntityTypeSchema = z.enum([
   "company",
@@ -194,6 +211,7 @@ const ArtifactCommonSchema = {
   id: safeId,
   sourceDocumentId: safeId,
   sourceHash: sha256Hash,
+  sourceClass: SourceClassSchema,
   parserName: nonEmptyString,
   parserVersion: safeId,
   warnings: z.array(nonEmptyString)
@@ -216,7 +234,8 @@ const TableCellLocatorSchema = z.object({
 const XbrlFactLocatorSchema = z.object({
   sourceHash: sha256Hash,
   concept: nonEmptyString,
-  contextId: nonEmptyString
+  contextId: nonEmptyString,
+  occurrence: z.number().int().positive()
 }).strict();
 
 const PdfPageLocatorSchema = z.object({
@@ -244,7 +263,7 @@ const ParsedArtifactVariantSchema = z.discriminatedUnion("kind", [
     kind: z.literal("xbrl_fact"),
     ...ArtifactCommonSchema,
     concept: nonEmptyString,
-    normalizedValue: z.unknown(),
+    normalizedValue: JsonSafeValueSchema,
     unit: nonEmptyString.optional(),
     period: z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("instant"), instant: nonEmptyString }).strict(),
@@ -264,6 +283,15 @@ const ParsedArtifactVariantSchema = z.discriminatedUnion("kind", [
 export const ParsedArtifactSchema = ParsedArtifactVariantSchema.superRefine((artifact, context) => {
   if (artifact.sourceHash !== artifact.locator.sourceHash) {
     context.addIssue({ code: "custom", path: ["locator", "sourceHash"], message: "locator source hash must match artifact source hash" });
+  }
+  if (artifact.kind === "table_cell" && (artifact.table !== artifact.locator.table || artifact.rowLabel !== artifact.locator.row || artifact.columnLabel !== artifact.locator.column)) {
+    context.addIssue({ code: "custom", path: ["locator"], message: "table locator must match table, row, and column" });
+  }
+  if (artifact.kind === "xbrl_fact" && (artifact.concept !== artifact.locator.concept)) {
+    context.addIssue({ code: "custom", path: ["locator"], message: "XBRL locator must match concept" });
+  }
+  if (artifact.kind === "pdf_page_text" && artifact.pageNumber !== artifact.locator.pageNumber) {
+    context.addIssue({ code: "custom", path: ["locator"], message: "PDF locator must match page number" });
   }
 });
 

@@ -23,6 +23,7 @@ build/
 # Downloaded source-pack originals and lock state
 sources/originals/
 source-pack.lock.json
+*.mutex
 
 # OS and editor files
 .DS_Store

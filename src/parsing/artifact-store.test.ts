@@ -1,4 +1,4 @@
-import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ const artifacts: ParsedArtifact[] = [
     id: "artifact_text",
     sourceDocumentId: "doc_example",
     sourceHash,
+    sourceClass: "primary",
     normalizedText: "Demand remains strong.",
     locator: { sourceHash, section: "Management Discussion", charStart: 10, charEnd: 32 },
     parserName: "generic-html",
@@ -24,6 +25,7 @@ const artifacts: ParsedArtifact[] = [
     id: "artifact_table",
     sourceDocumentId: "doc_example",
     sourceHash,
+    sourceClass: "primary",
     normalizedText: "$100",
     table: "Revenue",
     rowLabel: "2025",
@@ -38,11 +40,12 @@ const artifacts: ParsedArtifact[] = [
     id: "artifact_xbrl",
     sourceDocumentId: "doc_example",
     sourceHash,
+    sourceClass: "primary",
     concept: "us-gaap:Revenue",
     normalizedValue: 100,
     unit: "USD",
     period: { kind: "instant", instant: "2025-01-26" },
-    locator: { sourceHash, concept: "us-gaap:Revenue", contextId: "ctx_1" },
+    locator: { sourceHash, concept: "us-gaap:Revenue", contextId: "ctx_1", occurrence: 1 },
     parserName: "inline-xbrl",
     parserVersion: "xbrl-v1",
     warnings: []
@@ -52,6 +55,7 @@ const artifacts: ParsedArtifact[] = [
     id: "artifact_pdf",
     sourceDocumentId: "doc_example",
     sourceHash,
+    sourceClass: "primary",
     normalizedText: "Outlook",
     pageNumber: 1,
     locator: { sourceHash, pageNumber: 1 },
@@ -70,6 +74,10 @@ describe("ParsedArtifact contract", () => {
     expect(() => ParsedArtifactSchema.parse({ ...artifacts[0], sourceHash: undefined })).toThrow(/hash/i);
     expect(() => ParsedArtifactSchema.parse({ ...artifacts[3], locator: { sourceHash } })).toThrow(/page|locator/i);
     expect(() => ParsedArtifactSchema.parse({ ...artifacts[3], pageNumber: 0, locator: { sourceHash, pageNumber: 0 } })).toThrow(/page/i);
+    expect(() => ParsedArtifactSchema.parse({ ...artifacts[1], locator: { sourceHash, table: "Other", row: "2025", column: "Q1" } })).toThrow(/table|locator/i);
+    expect(() => ParsedArtifactSchema.parse({ ...artifacts[2], locator: { sourceHash, concept: "us-gaap:Revenue", contextId: "ctx_1" } })).toThrow(/occurrence|locator/i);
+    expect(() => ParsedArtifactSchema.parse({ ...artifacts[2], normalizedValue: undefined })).toThrow(/value|undefined/i);
+    expect(() => ParsedArtifactSchema.parse({ ...artifacts[2], normalizedValue: BigInt(1) })).toThrow(/value|JSON|serial/i);
   });
 });
 
@@ -108,6 +116,7 @@ describe("parsed artifact store", () => {
           id: "artifact_text_2",
           sourceDocumentId: "doc_example",
           sourceHash,
+          sourceClass: "primary",
           normalizedText: "Supply remains constrained.",
           locator: { sourceHash, section: "Management Discussion", charStart: 40, charEnd: 67 },
           parserName: "generic-html",
@@ -154,6 +163,91 @@ describe("parsed artifact store", () => {
         warnings: [],
         coverage: {}
       })).rejects.toThrow(/input hash/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not adopt orphan artifacts or inconsistent manifests", async () => {
+    const root = await mkdtemp(join(tmpdir(), "artifact-store-orphan-"));
+    try {
+      const written = await writeParsedArtifacts({
+        projectRoot: root,
+        sourceDocumentId: "doc_example",
+        parserName: "generic-html",
+        parserVersion: "html-v1",
+        inputHash: sourceHash,
+        artifacts: artifacts.slice(0, 1),
+        warnings: [],
+        coverage: {}
+      });
+      const manifestPath = join(root, written.manifestPath);
+      await rm(manifestPath);
+      await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1" })).rejects.toThrow(/manifest|orphan/i);
+      await expect(writeParsedArtifacts({
+        projectRoot: root,
+        sourceDocumentId: "doc_example",
+        parserName: "generic-html",
+        parserVersion: "html-v1",
+        inputHash: "b".repeat(64),
+        artifacts: [],
+        warnings: [],
+        coverage: {}
+      })).rejects.toThrow(/manifest|hash|orphan/i);
+
+      await writeFile(manifestPath, `${JSON.stringify({
+        kind: "parsed-artifact-manifest",
+        version: 1,
+        sourceDocumentId: "doc_example",
+        parserName: "generic-html",
+        parserVersion: "html-v1",
+        inputHash: "b".repeat(64),
+        artifactCount: 1,
+        warnings: [],
+        coverage: {}
+      })}\n`);
+      await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", inputHash: "b".repeat(64) })).rejects.toThrow(/identity|hash/i);
+
+      await writeFile(manifestPath, `${JSON.stringify({
+        kind: "parsed-artifact-manifest",
+        version: 1,
+        sourceDocumentId: "doc_example",
+        parserName: "generic-html",
+        parserVersion: "html-v1",
+        inputHash: sourceHash,
+        artifactCount: 9,
+        warnings: [],
+        coverage: {}
+      })}\n`);
+      await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1" })).rejects.toThrow(/count/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes only JSON-safe values and locks concurrent appends", async () => {
+    const root = await mkdtemp(join(tmpdir(), "artifact-store-concurrent-"));
+    try {
+      await expect(writeParsedArtifacts({
+        projectRoot: root,
+        sourceDocumentId: "doc_example",
+        parserName: "generic-html",
+        parserVersion: "html-v1",
+        inputHash: sourceHash,
+        artifacts: [],
+        warnings: [],
+        coverage: { incomplete: undefined }
+      })).rejects.toThrow(/JSON|serial|coverage/i);
+      await Promise.all([
+        writeParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserName: "generic-html", parserVersion: "html-v1", inputHash: sourceHash, artifacts: [artifacts[0]], warnings: [], coverage: {} }),
+        writeParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserName: "generic-html", parserVersion: "html-v1", inputHash: sourceHash, artifacts: [artifacts[1]], warnings: [], coverage: {} })
+      ]);
+      await Promise.all([
+        writeParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserName: "generic-html", parserVersion: "html-v1", inputHash: sourceHash, artifacts: [artifacts[0]], warnings: [], coverage: {} }),
+        writeParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserName: "generic-html", parserVersion: "html-v1", inputHash: sourceHash, artifacts: [artifacts[0]], warnings: [], coverage: {} })
+      ]);
+      expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1" })).toHaveLength(2);
+      await expect(writeParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserName: "other-parser", parserVersion: "html-v1", inputHash: sourceHash, artifacts: [], warnings: [], coverage: {} })).rejects.toThrow(/identity|parser/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

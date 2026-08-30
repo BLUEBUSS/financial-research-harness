@@ -82,9 +82,10 @@ describe("local research CLI", () => {
         fetcher
       });
       expect(code).toBe(0);
-      expect(JSON.parse(output.join("")).map((entry: { sourceId: string }) => entry.sourceId)).toEqual(["baseline_filing"]);
-      await expect(access(join(root, "sources", "originals", "baseline_filing.html"))).resolves.toBeUndefined();
-      await expect(access(join(root, "sources", "originals", "update_filing.html"))).rejects.toThrow();
+      const results = JSON.parse(output.join("")) as Array<{ sourceId: string; originalPath: string }>;
+      expect(results.map((entry) => entry.sourceId)).toEqual(["baseline_filing"]);
+      expect(output.join("")).not.toContain("content for https://example.com/baseline.html");
+      await expect(access(join(root, results[0]!.originalPath))).resolves.toBeUndefined();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
