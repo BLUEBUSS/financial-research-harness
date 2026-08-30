@@ -19,6 +19,7 @@
     "@modelcontextprotocol/sdk": "^1.30.0",
     "better-sqlite3": "^13.0.3",
     "cheerio": "^1.2.0",
+    "pdfjs-dist": "^6.3.289",
     "yaml": "^2.9.0",
     "zod": "^4.5.4"
   },
