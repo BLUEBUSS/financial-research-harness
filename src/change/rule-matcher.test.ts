@@ -181,7 +181,66 @@ describe("deterministic rule matcher", () => {
     });
 
     expect(result.matches.some((match) => match.kind === "relationship" && match.objectId === "relationship_1")).toBe(true);
+    expect(result.matches.find((match) => match.kind === "relationship")?.reason).toMatch(/EvidenceLink/i);
     expect(result.candidateWatchpointIds).toEqual(["watchpoint_relationship"]);
+  });
+
+  it("keeps derived and explicit Relationship provenance reasons distinct", () => {
+    const explicitRelationship: Relationship = {
+      ...relationship,
+      id: "relationship_explicit",
+      evidenceLinks: [],
+      status: "verified_external"
+    };
+    const result = matchPreparedDelta({
+      delta: delta(),
+      facts: [fact],
+      claims: [claim],
+      evidenceLinks: [evidence],
+      relationships: [
+        { ...relationship, evidenceLinks: ["evidence_1"], status: "primary_verified" },
+        explicitRelationship
+      ],
+      relationshipIds: ["relationship_explicit"],
+      watchpoints: [],
+      documents: [document]
+    });
+
+    expect(result.matches.find((match) => match.objectId === "relationship_1")?.reason).toMatch(/EvidenceLink/i);
+    expect(result.matches.find((match) => match.objectId === "relationship_explicit")?.reason).toMatch(/explicit|project-state/i);
+  });
+
+  it("does not form a deterministic match from an explicit signal Relationship", () => {
+    const result = matchPreparedDelta({
+      delta: delta(),
+      facts: [fact],
+      claims: [claim],
+      evidenceLinks: [],
+      relationships: [{ ...relationship, status: "signal" }],
+      relationshipIds: ["relationship_1"],
+      watchpoints: [],
+      documents: [document]
+    });
+
+    expect(result.matches.some((match) => match.kind === "relationship")).toBe(false);
+    expect(result.unresolvedReasons.join(" ")).toMatch(/signal|deterministic/i);
+  });
+
+  it("keeps a disputed Relationship out of directional matching and records uncertainty", () => {
+    const result = matchPreparedDelta({
+      delta: delta(),
+      facts: [fact],
+      claims: [claim],
+      evidenceLinks: [],
+      relationships: [{ ...relationship, status: "disputed" }],
+      relationshipIds: ["relationship_1"],
+      watchpoints: [],
+      documents: [document]
+    });
+
+    expect(result.matches.some((match) => match.kind === "relationship")).toBe(false);
+    expect(result.classification).toBe("uncertain");
+    expect(result.unresolvedReasons.join(" ")).toMatch(/disputed|conflict/i);
   });
 
   it("sets a critical floor for an invalidation Watchpoint", () => {
