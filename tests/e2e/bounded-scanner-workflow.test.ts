@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { ClaimSchema, WatchpointSchema } from "../../src/domain/schemas.js";
 import type { Claim, EvidenceLink, Fact, PreparedDelta, SourceDocument } from "../../src/domain/types.js";
 import { hashImpactAssessment } from "../../src/change/assessment-hash.js";
-import { commitChangeRun } from "../../src/change/scanner.js";
+import { commitChangeRun, scanChanges } from "../../src/change/scanner.js";
 import { prepareChangeRun } from "../../src/change/prepare-deltas.js";
 import { initializeProject } from "../../src/project/initialize.js";
 import { parseManifest } from "../../src/project/manifest.js";
@@ -134,6 +134,7 @@ describe("bounded scanner generic company E2E", () => {
       const withoutHash = {
         id: "assessment_bounded",
         deltaId: demandDelta.id,
+        deltaInputHash: demandDelta.inputHash,
         assessor: {
           kind: "codex_agent" as const,
           model: "bounded-codex",
@@ -197,6 +198,119 @@ describe("bounded scanner generic company E2E", () => {
       expect(manifest.acceptedBaselineId).toBe("baseline_proposal_bounded_accept");
       expect(accepted.object.claimVersions).toEqual({ [claim.id]: 2 });
       expect(accepted.object.factIds).toEqual([demandFact.id, unmatchedFact.id]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an old assessment after the same Fact changes, then accepts a re-prepared hash", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-toctou-e2e-"));
+    const claim: Claim = {
+      id: "claim_demand",
+      title: "Demand",
+      statement: "Demand remains durable.",
+      status: "active",
+      evidenceStrength: "moderate",
+      evidenceLinks: ["evidence_demand"],
+      risks: [],
+      catalysts: [],
+      invalidationConditions: [],
+      openQuestions: [],
+      version: 1,
+      updatedAt: "2026-08-30T00:00:00Z"
+    };
+    const document: SourceDocument = {
+      id: "doc_demand",
+      title: "Demand disclosure",
+      sourceClass: "primary",
+      publisher: "Example Company",
+      observedAt: "2026-08-30T00:00:00Z",
+      originalPath: "sources/official/demand.txt",
+      contentHash: "a".repeat(64),
+      parseStatus: "parsed"
+    };
+    const fact: Fact = {
+      id: "fact_demand_new",
+      subjectEntityId: "entity_acme",
+      predicate: "demand_growth",
+      value: "increasing",
+      period: "2026-Q3",
+      sourceDocumentId: document.id,
+      sourceLocator: "page:1",
+      extractionStatus: "reviewed"
+    };
+    const evidence: EvidenceLink = {
+      id: "evidence_demand",
+      claimId: claim.id,
+      factId: fact.id,
+      sourceDocumentId: document.id,
+      stance: "supports",
+      sourceLocator: fact.sourceLocator,
+      relevanceReason: "Supports demand.",
+      freshness: "current"
+    };
+
+    try {
+      await initializeProject({
+        root,
+        id: "project_acme",
+        name: "Acme Research",
+        primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } },
+        now: "2026-08-30T00:00:00Z"
+      });
+      await new BaselineStore({ root }).writeAccepted({
+        id: "baseline_initial",
+        projectId: "project_acme",
+        acceptedAt: "2026-08-30T00:00:00Z",
+        claimVersions: { [claim.id]: 1 },
+        factIds: ["fact_old"],
+        relationshipIds: [],
+        watchpointIds: []
+      }, "# Initial\n");
+      await new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema }).write(claim, "# Demand\n");
+      await writeFile(join(root, "research", "evidence-links.jsonl"), `${JSON.stringify(evidence)}\n`);
+      const documentRoot = join(root, "extracted", "documents", document.id);
+      await mkdir(documentRoot, { recursive: true });
+      await writeFile(join(documentRoot, "metadata.json"), `${JSON.stringify(document)}\n`);
+      const factsPath = join(documentRoot, "facts.jsonl");
+      await writeFile(factsPath, `${JSON.stringify({ ...fact, eventId: "event_demand" })}\n`);
+
+      const prepared = await prepareChangeRun({ projectRoot: root, runId: "run_old" });
+      const oldDelta = prepared.deltas[0];
+      const oldAssessmentBase = {
+        id: "assessment_old",
+        deltaId: oldDelta.id,
+        deltaInputHash: oldDelta.inputHash,
+        assessor: { kind: "codex_agent" as const, model: "bounded-codex", schemaVersion: "impact-assessment.v1", promptVersion: "prompt.v1", rulesetVersion: "rules.v1" },
+        classification: "uncertain" as const,
+        affectedClaimIds: [claim.id],
+        evidenceLinkIds: [evidence.id],
+        proposedMateriality: "medium" as const,
+        rationale: "Old bounded assessment.",
+        followUpQuestions: []
+      };
+      const oldAssessment = { ...oldAssessmentBase, outputHash: hashImpactAssessment(oldAssessmentBase) };
+
+      await writeFile(factsPath, `${JSON.stringify({ ...fact, value: "decreasing", eventId: "event_demand" })}\n`);
+      const staleCommit = await scanChanges({ projectRoot: root, runId: "run_stale", assessments: [oldAssessment] });
+      expect(staleCommit.changes).toHaveLength(0);
+      expect(staleCommit.unresolved.some((item) => item.stage === "assessment" && /deltaInputHash|prepared delta input/i.test(item.reason))).toBe(true);
+
+      const refreshed = await prepareChangeRun({ projectRoot: root, runId: "run_fresh" });
+      const freshDelta = refreshed.deltas[0];
+      const freshAssessmentBase = { ...oldAssessmentBase, id: "assessment_fresh", deltaId: freshDelta.id, deltaInputHash: freshDelta.inputHash, rationale: "Fresh bounded assessment." };
+      const freshCommit = await commitChangeRun({
+        projectRoot: root,
+        preparedRun: refreshed,
+        facts: [{ ...fact, value: "decreasing" }],
+        claims: [claim],
+        evidenceLinks: [evidence],
+        relationships: [],
+        watchpoints: [],
+        documents: [document],
+        assessments: [{ ...freshAssessmentBase, outputHash: hashImpactAssessment(freshAssessmentBase) }]
+      });
+      expect(freshCommit.changes).toHaveLength(1);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

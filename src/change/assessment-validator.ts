@@ -87,6 +87,12 @@ export function validateImpactAssessment(input: ImpactAssessmentValidationInput)
   if (assessment.deltaId !== input.delta.id) fail("delta-reference", "assessment references an unknown delta");
   else pass("delta-reference", "assessment delta is bounded to the prepared delta");
 
+  if (assessment.deltaInputHash !== input.delta.inputHash) {
+    fail("delta-input-hash", "assessment deltaInputHash does not match the current prepared delta input");
+  } else {
+    pass("delta-input-hash", "assessment is bound to the current prepared delta input");
+  }
+
   const claimsById = new Map(input.claims.map((claim) => [claim.id, claim]));
   const allowedClaimIds = new Set([
     ...input.delta.candidateClaimIds,

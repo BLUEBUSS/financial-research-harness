@@ -101,6 +101,7 @@ function deterministicAssessment(delta: PreparedDelta, matcher: RuleMatcherResul
   const withoutHash: Omit<ImpactAssessment, "outputHash"> = {
     id: `assessment_${delta.id}`,
     deltaId: delta.id,
+    deltaInputHash: delta.inputHash,
     assessor: {
       kind: "deterministic",
       schemaVersion: "impact-assessment.v1",

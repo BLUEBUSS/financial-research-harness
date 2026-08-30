@@ -176,6 +176,7 @@ describe("research domain schemas", () => {
     const assessment = ImpactAssessmentSchema.parse({
       id: "assessment_1",
       deltaId: "delta_1",
+      deltaInputHash: "a".repeat(64),
       assessor: {
         kind: "codex_agent",
         model: "bounded-codex",

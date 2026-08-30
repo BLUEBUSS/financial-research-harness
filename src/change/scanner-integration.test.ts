@@ -165,6 +165,7 @@ describe("scanner prepare and commit integration", () => {
         assessments: [assessmentWithHash({
           id: "assessment_uncertain",
           deltaId: preparedDelta.id,
+          deltaInputHash: preparedDelta.inputHash,
           assessor: { kind: "codex_agent", model: "bounded-codex", schemaVersion: "impact-assessment.v1", promptVersion: "prompt.v1", rulesetVersion: "rules.v1" },
           classification: "uncertain",
           affectedClaimIds: ["claim_demand"],
@@ -182,6 +183,7 @@ describe("scanner prepare and commit integration", () => {
         assessments: [assessmentWithHash({
           id: "assessment_invalid",
           deltaId: "delta_invalid",
+          deltaInputHash: "d".repeat(64),
           assessor: { kind: "codex_agent", model: "bounded-codex", schemaVersion: "impact-assessment.v1", promptVersion: "prompt.v1", rulesetVersion: "rules.v1" },
           classification: "strengthen",
           affectedClaimIds: ["claim_demand"],

@@ -80,6 +80,7 @@ const assessment = (overrides: Record<string, unknown> = {}) => {
   const base = {
   id: "assessment_1",
   deltaId: "delta_1",
+  deltaInputHash: "a".repeat(64),
   assessor: {
     kind: "codex_agent",
     model: "bounded-codex",
@@ -138,6 +139,15 @@ describe("bounded impact assessment validator", () => {
 
     expect(result.accepted).toBe(false);
     expect(result.rejectionReasons.join(" ")).toMatch(/hash/i);
+  });
+
+  it("rejects an assessment bound to a previous delta input hash", () => {
+    const result = validateImpactAssessment(input({
+      assessment: assessment({ deltaInputHash: "d".repeat(64) })
+    }));
+
+    expect(result.accepted).toBe(false);
+    expect(result.rejectionReasons.join(" ")).toMatch(/input hash|delta.*hash|stale/i);
   });
 
   it("requires each directional affected Claim to have its own bounded EvidenceLink", () => {

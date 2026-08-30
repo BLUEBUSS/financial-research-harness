@@ -369,6 +369,7 @@ export const NewClaimCandidateSchema = z.object({
 export const ImpactAssessmentSchema = z.object({
   id: safeId,
   deltaId: safeId,
+  deltaInputHash: sha256Hash,
   assessor: AssessorProvenanceSchema,
   classification: ChangeClassificationSchema,
   affectedClaimIds: z.array(safeId),
