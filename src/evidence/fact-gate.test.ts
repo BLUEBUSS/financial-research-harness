@@ -47,6 +47,16 @@ describe("fact quality gate", () => {
     expect(result.errors.join(" ")).toMatch(/period|unit/i);
   });
 
+  it("treats canonical decimal strings as numerical facts", () => {
+    const result = validateFact({
+      fact: { ...validFact, value: "123", period: undefined, unit: undefined },
+      sourceDocument: source("primary")
+    });
+
+    expect(result.accepted).toBe(false);
+    expect(result.errors.join(" ")).toMatch(/period|unit/i);
+  });
+
   it("rejects stale facts when they are presented as current", () => {
     const result = validateFact({
       fact: { ...validFact, asOf: "2024-06-30T00:00:00Z" },

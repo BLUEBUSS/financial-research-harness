@@ -11,7 +11,7 @@ const profile = ExtractionProfileSchema.parse({
   name: "Example profile",
   maxExcerptChars: 600,
   rules: [
-    { id: "rule_revenue", artifactKind: "xbrl_fact", entityIds: ["entity_example"], concepts: ["ex:Revenue"], expectedUnits: ["USD"], periodPolicy: "exact", expectedPeriods: ["2025-01-01"], predicate: "revenue", riskTier: "high" },
+    { id: "rule_revenue", artifactKind: "xbrl_fact", entityIds: ["entity_example"], sourceDocumentIds: ["doc_example"], concepts: ["ex:Revenue"], expectedUnits: ["USD"], periodPolicy: "exact", expectedPeriods: ["2025-01-01"], predicate: "revenue", riskTier: "high" },
     { id: "rule_demand", artifactKind: "text_block", entityIds: ["entity_example"], entityAliases: ["Example Company"], sections: ["Outlook"], keywords: ["demand"], predicate: "demand_signal", riskTier: "medium", maxExcerptChars: 40 },
     { id: "rule_table", artifactKind: "table_cell", entityIds: ["entity_example"], tables: ["Metrics"], columns: ["Revenue"], predicate: "table_revenue", riskTier: "low" }
   ]
@@ -24,6 +24,8 @@ const artifacts: ParsedArtifact[] = [
   artifact({ kind: "table_cell", id: "artifact_table_1", sourceDocumentId: "doc_example", sourceHash, sourceClass: "primary", normalizedText: "9007199254740993", table: "Metrics", rowLabel: "2025", columnLabel: "Revenue", locator: { sourceHash, table: "Metrics", row: "2025", column: "Revenue" }, parserName: "generic-html", parserVersion: "html-v1", warnings: [] })
 ];
 const xbrlArtifact = artifacts.find((item): item is Extract<ParsedArtifact, { kind: "xbrl_fact" }> => item.kind === "xbrl_fact")!;
+const textArtifact = artifacts.find((item): item is Extract<ParsedArtifact, { kind: "text_block" }> => item.kind === "text_block")!;
+const tableArtifact = artifacts.find((item): item is Extract<ParsedArtifact, { kind: "table_cell" }> => item.kind === "table_cell")!;
 
 describe("deterministic fact candidate generation", () => {
   it("generates structured and bounded narrative candidates with provenance", () => {
@@ -34,6 +36,8 @@ describe("deterministic fact candidate generation", () => {
     expect(xbrl.provenance[0]).toMatchObject({ artifactId: "artifact_xbrl_1", sourceHash, locator: { occurrence: 1 }, parserName: "inline-xbrl" });
     const narrative = result.candidates.find((candidate) => candidate.ruleId === "rule_demand")!;
     expect(narrative.excerpt!.length).toBeLessThanOrEqual(40);
+    expect(narrative.excerpt).toContain("demand");
+    expect(narrative).toMatchObject({ matchedKeyword: "demand", matchedOffset: expect.any(Number) });
     expect(narrative).toMatchObject({ predicate: "demand_signal", subjectEntityId: "entity_example" });
     expect(Object.keys(narrative)).not.toEqual(expect.arrayContaining(["claimImpact", "materiality", "direction", "supports", "opposes"]));
   });
@@ -52,6 +56,41 @@ describe("deterministic fact candidate generation", () => {
 
   it("does not silently emit candidates for wrong periods or missing literal matches", () => {
     const result = generateCandidates({ artifacts: [artifact({ ...xbrlArtifact, period: { kind: "instant", instant: "2026-01-01" } })], profile, inputHash: sourceHash });
+    expect(result.candidates).toEqual([]);
+    expect(result.diagnostics.join(" ")).toMatch(/period/i);
+  });
+
+  it("does not assign a scoped rule to another source document", () => {
+    const microsoftArtifact = artifact({ ...xbrlArtifact, id: "artifact_microsoft", sourceDocumentId: "doc_microsoft" });
+    const result = generateCandidates({ artifacts: [microsoftArtifact], profile, inputHash: sourceHash });
+    expect(result.candidates).toEqual([]);
+    expect(result.diagnostics.join(" ")).toMatch(/source|scope/i);
+  });
+
+  it("changes candidate identity when the profile or rule content changes", () => {
+    const changedProfile = ExtractionProfileSchema.parse({ ...profile, rules: profile.rules.map((rule) => rule.id === "rule_revenue" ? { ...rule, riskTier: "medium" } : rule) });
+    const first = generateCandidates({ artifacts, profile, inputHash: sourceHash }).candidates.find((candidate) => candidate.ruleId === "rule_revenue")!;
+    const second = generateCandidates({ artifacts, profile: changedProfile, inputHash: sourceHash }).candidates.find((candidate) => candidate.ruleId === "rule_revenue")!;
+    expect(second.id).not.toBe(first.id);
+    expect(second.profileHash).not.toBe(first.profileHash);
+    expect(second.ruleHash).not.toBe(first.ruleHash);
+  });
+
+  it("anchors a late keyword inside the bounded narrative excerpt", () => {
+    const text = `Example Company ${"context ".repeat(150)} demand appears here.`;
+    const late = artifact({ ...textArtifact, normalizedText: text, locator: { sourceHash, section: "Outlook", charStart: 0, charEnd: text.length } });
+    const result = generateCandidates({ artifacts: [late], profile, inputHash: sourceHash });
+    const narrative = result.candidates.find((candidate) => candidate.ruleId === "rule_demand")!;
+    expect(narrative.excerpt).toContain("demand");
+    expect(narrative.excerpt!.length).toBeLessThanOrEqual(40);
+  });
+
+  it("derives and validates table periods and units from literal configuration", () => {
+    const tableProfile = ExtractionProfileSchema.parse({ ...profile, rules: [{ id: "rule_table_exact", artifactKind: "table_cell", entityIds: ["entity_example"], sourceDocumentIds: ["doc_example"], tables: ["Metrics"], columns: ["Revenue"], expectedUnits: ["USD"], periodPolicy: "exact", periodSource: { kind: "row" }, expectedPeriods: ["2025"], predicate: "table_revenue", riskTier: "high" }] });
+    const table = artifact({ ...tableArtifact, unit: "USD", period: "2025" }) as Extract<ParsedArtifact, { kind: "table_cell" }>;
+    expect(generateCandidates({ artifacts: [table], profile: tableProfile, inputHash: sourceHash }).candidates).toHaveLength(1);
+    const wrong = artifact({ ...table, id: "artifact_table_wrong", period: "2026" });
+    const result = generateCandidates({ artifacts: [wrong], profile: tableProfile, inputHash: sourceHash });
     expect(result.candidates).toEqual([]);
     expect(result.diagnostics.join(" ")).toMatch(/period/i);
   });

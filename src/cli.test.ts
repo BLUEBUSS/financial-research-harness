@@ -98,7 +98,7 @@ describe("local research CLI", () => {
     const sourceHash = "1".repeat(64);
     const source = SourceDocumentSchema.parse({ id: "doc_cli", title: "CLI source", sourceClass: "primary", publisher: "Example", observedAt: "2025-01-01T00:00:00Z", originalPath: "sources/cli.html", contentHash: sourceHash, parseStatus: "parsed" });
     const created = FactCandidateSchema.parse({
-      kind: "fact_candidate", id: "candidate_cli", version: 1, candidateType: "structured", riskTier: "high", status: "pending_review", subjectEntityId: "entity_cli", predicate: "revenue", value: "123", unit: "USD", period: "2025-01-01", excerpt: "bounded excerpt", sourceClass: "primary", sourceArtifactIds: ["artifact_cli"], provenance: [{ artifactId: "artifact_cli", sourceDocumentId: source.id, sourceHash, sourceClass: "primary", locator: { sourceHash, pageNumber: 1 }, parserName: "pdfjs", parserVersion: "pdf-v1" }], ruleId: "rule_cli", inputHash: sourceHash
+      kind: "fact_candidate", id: "candidate_cli", version: 1, candidateType: "structured", riskTier: "high", status: "pending_review", subjectEntityId: "entity_cli", predicate: "revenue", value: "123", unit: "USD", period: "2025-01-01", excerpt: "bounded excerpt", sourceClass: "primary", sourceArtifactIds: ["artifact_cli"], provenance: [{ artifactId: "artifact_cli", sourceDocumentId: source.id, sourceHash, sourceClass: "primary", locator: { sourceHash, pageNumber: 1 }, parserName: "pdfjs", parserVersion: "pdf-v1" }], ruleId: "rule_cli", inputHash: sourceHash, profileId: "profile_cli", profileHash: "2".repeat(64), ruleHash: "3".repeat(64)
     });
     try {
       await mkdir(join(root, "extracted", "documents", source.id), { recursive: true });

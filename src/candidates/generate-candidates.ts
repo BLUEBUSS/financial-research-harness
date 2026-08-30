@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalJson } from "../change/assessment-hash.js";
 import { FactCandidateSchema, ParsedArtifactSchema, type FactCandidate, type ParsedArtifact } from "../domain/schemas.js";
-import type { ExtractionProfile, ExtractionRule } from "./extraction-profile.js";
+import { ExtractionProfileSchema, type ExtractionProfile, type ExtractionRule } from "./extraction-profile.js";
 
 const MAX_EXCERPT_CHARS = 600;
 
@@ -39,14 +39,18 @@ function candidateFrom(input: {
   rule: ExtractionRule;
   profile: ExtractionProfile;
   inputHash: string;
+  profileHash: string;
+  ruleHash: string;
   value: string;
   period?: string;
   excerpt?: string;
+  matchedKeyword?: string;
+  matchedOffset?: number;
 }): FactCandidate | undefined {
   const { artifact, rule } = input;
   const candidate = {
     kind: "fact_candidate" as const,
-    id: candidateId({ profile: input.profile.id, profileVersion: input.profile.version, rule: rule.id, inputHash: input.inputHash, artifactId: artifact.id, value: input.value, period: input.period, locator: artifact.locator }),
+    id: candidateId({ profile: input.profile, profileHash: input.profileHash, rule, ruleHash: input.ruleHash, inputHash: input.inputHash, artifactId: artifact.id, value: input.value, period: input.period, locator: artifact.locator }),
     version: 1,
     candidateType: rule.artifactKind === "text_block" ? "narrative" as const : "structured" as const,
     riskTier: rule.riskTier,
@@ -54,14 +58,19 @@ function candidateFrom(input: {
     ...(rule.entityIds?.[0] ? { subjectEntityId: rule.entityIds[0] } : {}),
     predicate: rule.predicate,
     value: input.value,
-    ...(artifact.kind === "xbrl_fact" && artifact.unit ? { unit: artifact.unit } : {}),
+    ...((artifact.kind === "xbrl_fact" || artifact.kind === "table_cell") && artifact.unit ? { unit: artifact.unit } : {}),
     ...(input.period ? { period: input.period } : {}),
     ...(input.excerpt ? { excerpt: input.excerpt } : {}),
+    ...(input.matchedKeyword ? { matchedKeyword: input.matchedKeyword } : {}),
+    ...(input.matchedOffset !== undefined ? { matchedOffset: input.matchedOffset } : {}),
     sourceClass: artifact.sourceClass,
     sourceArtifactIds: [artifact.id],
     provenance: [{ artifactId: artifact.id, sourceDocumentId: artifact.sourceDocumentId, sourceHash: artifact.sourceHash, sourceClass: artifact.sourceClass, locator: artifact.locator, parserName: artifact.parserName, parserVersion: artifact.parserVersion }],
     ruleId: rule.id,
-    inputHash: input.inputHash
+    inputHash: input.inputHash,
+    profileId: input.profile.id,
+    profileHash: input.profileHash,
+    ruleHash: input.ruleHash
   };
   const parsed = FactCandidateSchema.safeParse(candidate);
   return parsed.success ? parsed.data : undefined;
@@ -70,6 +79,10 @@ function candidateFrom(input: {
 function xbrlCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "xbrl_fact" }>; rule: Extract<ExtractionRule, { artifactKind: "xbrl_fact" }>; profile: ExtractionProfile; inputHash: string }, diagnostics: string[]): FactCandidate | undefined {
   const { artifact, rule, profile, inputHash } = input;
   if (!rule.concepts.includes(artifact.concept) && !(artifact.label && rule.labels?.includes(artifact.label))) return undefined;
+  if (rule.sourceDocumentIds && !rule.sourceDocumentIds.includes(artifact.sourceDocumentId)) {
+    diagnostics.push(`source scope mismatch for ${artifact.id} under ${rule.id}`);
+    return undefined;
+  }
   if (rule.expectedUnits && !rule.expectedUnits.includes(artifact.unit ?? "")) {
     diagnostics.push(`unit mismatch for ${artifact.id} under ${rule.id}`);
     return undefined;
@@ -79,7 +92,7 @@ function xbrlCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "xbrl_
     diagnostics.push(`period mismatch for ${artifact.id} under ${rule.id}`);
     return undefined;
   }
-  const candidate = candidateFrom({ artifact, rule, profile, inputHash, value: artifact.normalizedValue, period });
+  const candidate = candidateFrom({ artifact, rule, profile, inputHash, profileHash: hashProfile(profile), ruleHash: hashRule(rule), value: artifact.normalizedValue, period });
   if (!candidate) diagnostics.push(`candidate validation failed for ${artifact.id}`);
   return candidate;
 }
@@ -87,33 +100,68 @@ function xbrlCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "xbrl_
 function tableCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "table_cell" }>; rule: Extract<ExtractionRule, { artifactKind: "table_cell" }>; profile: ExtractionProfile; inputHash: string }, diagnostics: string[]): FactCandidate | undefined {
   const { artifact, rule, profile, inputHash } = input;
   if (!includesLiteral(rule.tables, artifact.table) || !includesLiteral(rule.rows, artifact.rowLabel) || !includesLiteral(rule.columns, artifact.columnLabel)) return undefined;
-  if (rule.periodPolicy === "required") {
+  if (rule.sourceDocumentIds && !rule.sourceDocumentIds.includes(artifact.sourceDocumentId)) {
+    diagnostics.push(`source scope mismatch for ${artifact.id} under ${rule.id}`);
+    return undefined;
+  }
+  if (rule.expectedUnits && !rule.expectedUnits.includes(artifact.unit ?? "")) {
+    diagnostics.push(`unit mismatch for ${artifact.id} under ${rule.id}`);
+    return undefined;
+  }
+  const derivedPeriod = rule.periodSource?.kind === "row" ? artifact.rowLabel : rule.periodSource?.kind === "column" ? artifact.columnLabel : rule.periodSource?.value;
+  if (artifact.period && derivedPeriod && artifact.period !== derivedPeriod) {
+    diagnostics.push(`period mismatch for ${artifact.id} under ${rule.id}`);
+    return undefined;
+  }
+  const period = derivedPeriod ?? artifact.period;
+  if (rule.periodPolicy === "required" && !period) {
     diagnostics.push(`period missing for ${artifact.id} under ${rule.id}`);
     return undefined;
   }
-  const candidate = candidateFrom({ artifact, rule, profile, inputHash, value: artifact.normalizedText });
+  if (rule.periodPolicy === "exact" && (!period || !rule.expectedPeriods?.includes(period))) {
+    diagnostics.push(`period mismatch for ${artifact.id} under ${rule.id}`);
+    return undefined;
+  }
+  const candidate = candidateFrom({ artifact, rule, profile, inputHash, profileHash: hashProfile(profile), ruleHash: hashRule(rule), value: artifact.normalizedText, period });
   if (!candidate) diagnostics.push(`candidate validation failed for ${artifact.id}`);
   return candidate;
 }
 
 function narrativeCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "text_block" }>; rule: Extract<ExtractionRule, { artifactKind: "text_block" }>; profile: ExtractionProfile; inputHash: string }): FactCandidate | undefined {
   const { artifact, rule, profile, inputHash } = input;
-  if (!rule.sections.includes(artifact.locator.section) || !includesText(artifact.normalizedText, rule.keywords) || !includesText(artifact.normalizedText, rule.entityAliases)) return undefined;
+  if (rule.sourceDocumentIds && !rule.sourceDocumentIds.includes(artifact.sourceDocumentId)) return undefined;
+  if (!rule.sections.includes(artifact.locator.section) || !includesText(artifact.normalizedText, rule.entityAliases)) return undefined;
+  const lowered = artifact.normalizedText.toLocaleLowerCase();
+  const matchedKeyword = rule.keywords.find((keyword) => lowered.includes(keyword.toLocaleLowerCase()));
+  if (!matchedKeyword) return undefined;
+  const matchedOffset = lowered.indexOf(matchedKeyword.toLocaleLowerCase());
   const maxChars = Math.min(rule.maxExcerptChars ?? profile.maxExcerptChars, MAX_EXCERPT_CHARS);
-  const excerpt = artifact.normalizedText.slice(0, maxChars);
-  return candidateFrom({ artifact, rule, profile, inputHash, value: excerpt, excerpt });
+  if (matchedKeyword.length > maxChars) return undefined;
+  const preferredStart = matchedOffset - Math.floor((maxChars - matchedKeyword.length) / 2);
+  const start = Math.max(0, Math.min(preferredStart, Math.max(0, artifact.normalizedText.length - maxChars)));
+  const excerpt = artifact.normalizedText.slice(start, start + maxChars);
+  return candidateFrom({ artifact, rule, profile, inputHash, profileHash: hashProfile(profile), ruleHash: hashRule(rule), value: excerpt, excerpt, matchedKeyword, matchedOffset });
+}
+
+function hashProfile(profile: ExtractionProfile): string {
+  return createHash("sha256").update(canonicalJson(profile), "utf8").digest("hex");
+}
+
+function hashRule(rule: ExtractionRule): string {
+  return createHash("sha256").update(canonicalJson(rule), "utf8").digest("hex");
 }
 
 export function generateCandidates(input: GenerateCandidatesInput): GenerateCandidatesResult {
+  const profile = ExtractionProfileSchema.parse(input.profile);
   const diagnostics: string[] = [];
   const candidates: FactCandidate[] = [];
   for (const rawArtifact of input.artifacts) {
     const artifact = ParsedArtifactSchema.parse(rawArtifact);
-    for (const rule of input.profile.rules) {
+    for (const rule of profile.rules) {
       let candidate: FactCandidate | undefined;
-      if (rule.artifactKind === "xbrl_fact" && artifact.kind === "xbrl_fact") candidate = xbrlCandidate({ artifact, rule, profile: input.profile, inputHash: input.inputHash }, diagnostics);
-      if (rule.artifactKind === "table_cell" && artifact.kind === "table_cell") candidate = tableCandidate({ artifact, rule, profile: input.profile, inputHash: input.inputHash }, diagnostics);
-      if (rule.artifactKind === "text_block" && artifact.kind === "text_block") candidate = narrativeCandidate({ artifact, rule, profile: input.profile, inputHash: input.inputHash });
+      if (rule.artifactKind === "xbrl_fact" && artifact.kind === "xbrl_fact") candidate = xbrlCandidate({ artifact, rule, profile, inputHash: input.inputHash }, diagnostics);
+      if (rule.artifactKind === "table_cell" && artifact.kind === "table_cell") candidate = tableCandidate({ artifact, rule, profile, inputHash: input.inputHash }, diagnostics);
+      if (rule.artifactKind === "text_block" && artifact.kind === "text_block") candidate = narrativeCandidate({ artifact, rule, profile, inputHash: input.inputHash });
       if (candidate) candidates.push(candidate);
     }
   }
@@ -129,5 +177,5 @@ export function generateCandidates(input: GenerateCandidatesInput): GenerateCand
     for (const candidate of group) candidate.conflictGroupId = conflictGroupId;
     diagnostics.push(`conflicting candidate values in ${conflictGroupId}`);
   }
-  return { candidates, diagnostics, coverage: { artifacts: input.artifacts.length, candidates: candidates.length, rules: input.profile.rules.length } };
+  return { candidates, diagnostics, coverage: { artifacts: input.artifacts.length, candidates: candidates.length, rules: profile.rules.length } };
 }

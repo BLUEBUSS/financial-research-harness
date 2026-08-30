@@ -24,6 +24,9 @@ const candidate = (overrides: Partial<FactCandidate> = {}): FactCandidate => Fac
   provenance: [{ artifactId: "artifact_xbrl_1", sourceDocumentId: "doc_candidate", sourceHash, sourceClass: "primary", locator: { sourceHash, concept: "ex:Revenue", contextId: "ctx_1", occurrence: 1 }, parserName: "inline-xbrl", parserVersion: "xbrl-v1" }],
   ruleId: "rule_revenue",
   inputHash: sourceHash,
+  profileId: "profile_example",
+  profileHash: "1".repeat(64),
+  ruleHash: "2".repeat(64),
   ...overrides
 });
 

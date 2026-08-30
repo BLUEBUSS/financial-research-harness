@@ -3,6 +3,7 @@ import { z } from "zod";
 const nonEmptyString = z.string().min(1);
 const safeId = nonEmptyString.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "must be a safe identifier");
 const sha256Hash = z.string().regex(/^[0-9a-f]{64}$/i, "must be a SHA-256 hex digest");
+export const CanonicalDecimalStringSchema = z.string().regex(/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/, "must be a canonical decimal string");
 export const SafeIdentifierSchema = safeId;
 
 export const SafeRelativePathSchema = nonEmptyString.refine(
@@ -257,6 +258,8 @@ const ParsedArtifactVariantSchema = z.discriminatedUnion("kind", [
     table: nonEmptyString,
     rowLabel: nonEmptyString,
     columnLabel: nonEmptyString,
+    unit: nonEmptyString.optional(),
+    period: nonEmptyString.optional(),
     locator: TableCellLocatorSchema
   }).strict(),
   z.object({
@@ -345,6 +348,11 @@ export const FactCandidateSchema = z.object({
   ruleId: safeId,
   inputHash: sha256Hash,
   conflictGroupId: safeId.optional(),
+  profileId: safeId,
+  profileHash: sha256Hash,
+  ruleHash: sha256Hash,
+  matchedKeyword: nonEmptyString.optional(),
+  matchedOffset: z.number().int().nonnegative().optional(),
   promotedFactId: safeId.optional()
 }).strict();
 

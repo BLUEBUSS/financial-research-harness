@@ -18,6 +18,7 @@ const profile = {
       concepts: ["ex:Revenue"],
       labels: ["Revenue"],
       expectedUnits: ["USD"],
+      sourceDocumentIds: ["doc_example"],
       periodPolicy: "required",
       predicate: "revenue",
       riskTier: "high"
@@ -58,11 +59,15 @@ describe("declarative extraction profile", () => {
     expect(() => ExtractionProfileSchema.parse({ ...profile, rules: [{ ...profile.rules[1], expression: "process.env.SECRET" }] })).toThrow();
     expect(() => ExtractionProfileSchema.parse({ ...profile, rules: [{ ...profile.rules[1], sourcePath: "../../secret" }] })).toThrow();
     expect(() => ExtractionProfileSchema.parse({ ...profile, maxExcerptChars: 601 })).toThrow();
+    expect(() => ExtractionProfileSchema.parse({ ...profile, rules: [profile.rules[0], { ...profile.rules[1], id: profile.rules[0].id }] })).toThrow(/unique/i);
+    expect(() => ExtractionProfileSchema.parse({ ...profile, rules: [{ ...profile.rules[0], entityIds: ["entity_a", "entity_b"] }, profile.rules[1]] })).toThrow(/one|entity/i);
+    expect(() => ExtractionProfileSchema.parse({ ...profile, rules: [{ ...profile.rules[0], periodPolicy: "exact" }, profile.rules[1]] })).toThrow(/expectedPeriods/i);
+    expect(() => ExtractionProfileSchema.parse({ ...profile, rules: [{ ...profile.rules[0], sourceDocumentIds: undefined }, profile.rules[1]] })).toThrow(/source/i);
   });
 
   it("loads the NVDA rules as data while keeping runtime profile handling generic", async () => {
     const parsed = await readExtractionProfile(resolve("fixtures/nvda/real/extraction-profile.yaml"));
-    expect(parsed.rules).toHaveLength(2);
-    expect(parsed.rules.map((rule) => rule.id)).toEqual(["rule_nvda_demand", "rule_nvda_supply"]);
+    expect(parsed.rules).toHaveLength(6);
+    expect(parsed.rules.map((rule) => rule.id)).toEqual(expect.arrayContaining(["rule_nvda_demand", "rule_nvda_supply", "rule_nvda_revenue", "rule_microsoft_ai_capex", "rule_tsmc_packaging"]));
   });
 });

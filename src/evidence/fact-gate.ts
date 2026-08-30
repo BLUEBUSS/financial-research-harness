@@ -1,4 +1,4 @@
-import { FactSchema } from "../domain/schemas.js";
+import { CanonicalDecimalStringSchema, FactSchema } from "../domain/schemas.js";
 import type { SourceDocument } from "../domain/types.js";
 
 export interface FactGateResult {
@@ -43,7 +43,8 @@ export function validateFact(input: {
     errors.push("fact subject identity does not match the requested entity");
   }
 
-  if (typeof fact.value === "number" && (!fact.period || !fact.unit)) {
+  const isCanonicalDecimal = typeof fact.value === "number" || CanonicalDecimalStringSchema.safeParse(fact.value).success;
+  if (isCanonicalDecimal && (!fact.period || !fact.unit)) {
     errors.push("numerical fact requires an unambiguous period and unit");
   }
 

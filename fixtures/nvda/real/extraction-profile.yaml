@@ -22,3 +22,41 @@ rules:
     predicate: supply_signal
     riskTier: high
     maxExcerptChars: 400
+  - id: rule_nvda_revenue
+    artifactKind: xbrl_fact
+    entityIds: [entity_nvidia]
+    sourceDocumentIds: [source_nvda_fy2024_10k, source_nvda_fy2025_q1_10q]
+    concepts: [us-gaap:Revenue]
+    expectedUnits: [USD]
+    periodPolicy: required
+    predicate: revenue
+    riskTier: high
+  - id: rule_nvda_gross_profit
+    artifactKind: xbrl_fact
+    entityIds: [entity_nvidia]
+    sourceDocumentIds: [source_nvda_fy2024_10k, source_nvda_fy2025_q1_10q]
+    concepts: [us-gaap:GrossProfit]
+    expectedUnits: [USD]
+    periodPolicy: required
+    predicate: gross_profit
+    riskTier: high
+  - id: rule_microsoft_ai_capex
+    artifactKind: text_block
+    entityIds: [entity_microsoft]
+    sourceDocumentIds: [source_microsoft_fy2024_annual]
+    entityAliases: [Microsoft, Microsoft Corporation]
+    sections: [Management Discussion, Outlook]
+    keywords: [AI, cloud, capital expenditures]
+    predicate: customer_capex_signal
+    riskTier: high
+    maxExcerptChars: 400
+  - id: rule_tsmc_packaging
+    artifactKind: text_block
+    entityIds: [entity_tsmc]
+    sourceDocumentIds: [source_tsmc_q2_2024_transcript]
+    entityAliases: [TSMC, Taiwan Semiconductor Manufacturing Company]
+    sections: [Management Discussion, Outlook]
+    keywords: [CoWoS, advanced packaging, capacity]
+    predicate: advanced_packaging_signal
+    riskTier: high
+    maxExcerptChars: 400
