@@ -334,6 +334,13 @@ interface Watchpoint {
   description: string;
   relatedClaimIds: string[];
   triggerRule?: string;
+  kind?: "monitor" | "risk" | "catalyst" | "invalidation" | "data_gap";
+  match?: {
+    entityIds?: string[];
+    predicates?: string[];
+    eventTypes?: ResearchEvent["type"][];
+    relationshipIds?: string[];
+  };
   status: "active" | "triggered" | "resolved" | "archived";
 }
 ```
@@ -450,4 +457,3 @@ updatedAt: 2026-08-29T00:00:00Z
 6. 用户本轮明确选择的文件。
 
 不得默认递归读取全部 `sources/`。完整原件通过 pointer 按需读取。上下文选择需要返回入选项、排除原因和预算占用。
-

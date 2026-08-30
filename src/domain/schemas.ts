@@ -85,6 +85,7 @@ export const EventTypeSchema = z.enum([
 ]);
 export const EventStatusSchema = z.enum(["signal", "verified", "conflicted"]);
 export const WatchpointStatusSchema = z.enum(["active", "triggered", "resolved", "archived"]);
+export const WatchpointKindSchema = z.enum(["monitor", "risk", "catalyst", "invalidation", "data_gap"]);
 export const ChangeClassificationSchema = z.enum([
   "strengthen",
   "weaken",
@@ -238,6 +239,19 @@ export const WatchpointSchema = z.object({
   description: nonEmptyString,
   relatedClaimIds: z.array(nonEmptyString),
   triggerRule: nonEmptyString.optional(),
+  kind: WatchpointKindSchema.optional(),
+  match: z
+    .object({
+      entityIds: z.array(safeId).min(1).optional(),
+      predicates: z.array(nonEmptyString).min(1).optional(),
+      eventTypes: z.array(EventTypeSchema).min(1).optional(),
+      relationshipIds: z.array(safeId).min(1).optional()
+    })
+    .strict()
+    .refine((match) => Object.values(match).some((values) => values !== undefined && values.length > 0), {
+      message: "watchpoint match must contain at least one criterion"
+    })
+    .optional(),
   status: WatchpointStatusSchema
 });
 

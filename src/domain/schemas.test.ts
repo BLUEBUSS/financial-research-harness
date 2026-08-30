@@ -12,7 +12,8 @@ import {
   UpdateProposalSchema,
   PreparedDeltaSchema,
   ImpactAssessmentSchema,
-  ValidatedImpactSchema
+  ValidatedImpactSchema,
+  WatchpointSchema
 } from "./schemas.js";
 
 describe("research domain schemas", () => {
@@ -225,5 +226,55 @@ describe("research domain schemas", () => {
       unresolvedReasons: [],
       inputHash: "not-a-sha256"
     })).toThrow();
+  });
+
+  it("supports structured generic Watchpoint criteria while preserving legacy Watchpoints", () => {
+    const watchpoint = WatchpointSchema.parse({
+      id: "watchpoint_demand",
+      title: "Demand slowdown",
+      description: "Monitor demand evidence.",
+      relatedClaimIds: ["claim_1"],
+      kind: "monitor",
+      match: {
+        entityIds: ["entity_acme"],
+        predicates: ["demand_growth"],
+        eventTypes: ["guidance"],
+        relationshipIds: ["relationship_1"]
+      },
+      status: "active"
+    });
+
+    expect(watchpoint.match?.predicates).toEqual(["demand_growth"]);
+    expect(() => WatchpointSchema.parse({
+      id: "watchpoint_empty",
+      title: "Empty",
+      description: "Invalid.",
+      relatedClaimIds: [],
+      match: {},
+      status: "active"
+    })).toThrow();
+    expect(() => WatchpointSchema.parse({
+      id: "watchpoint_expression",
+      title: "Expression",
+      description: "Invalid.",
+      relatedClaimIds: [],
+      match: { expression: "run('unsafe')" },
+      status: "active"
+    })).toThrow();
+    expect(() => WatchpointSchema.parse({
+      id: "watchpoint_path",
+      title: "Path",
+      description: "Invalid.",
+      relatedClaimIds: [],
+      match: { entityIds: ["../outside"] },
+      status: "active"
+    })).toThrow();
+    expect(WatchpointSchema.parse({
+      id: "watchpoint_legacy",
+      title: "Legacy",
+      description: "Still valid.",
+      relatedClaimIds: [],
+      status: "active"
+    }).match).toBeUndefined();
   });
 });
