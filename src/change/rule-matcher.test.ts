@@ -7,6 +7,7 @@ const delta = (overrides: Partial<PreparedDelta> = {}): PreparedDelta => ({
   projectId: "project_acme",
   runId: "run_1",
   baselineId: "baseline_1",
+  eventIds: ["event_1"],
   factIds: ["fact_1"],
   sourceDocumentIds: ["doc_1"],
   entityIds: ["entity_acme"],
