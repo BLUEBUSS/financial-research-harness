@@ -1,83 +1,79 @@
+import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { link, mkdir, open, readFile, rm, unlink } from "node:fs/promises";
-import { dirname } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { mkdir } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { z } from "zod";
 
-const MutexRecordSchema = z.object({
+const MutexOwnerSchema = z.object({
   token: z.string().uuid(),
   pid: z.number().int().positive(),
   createdAt: z.string().min(1)
 }).strict();
 
-export type MutexRecord = z.infer<typeof MutexRecordSchema>;
+export type MutexOwner = z.infer<typeof MutexOwnerSchema>;
 
 export interface FileMutexOptions {
   timeoutMs?: number;
-  pollMs?: number;
 }
 
-async function readMutex(path: string): Promise<MutexRecord | undefined> {
-  try {
-    return MutexRecordSchema.parse(JSON.parse(await readFile(path, "utf8")));
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-    return undefined;
-  }
+const localQueues = new Map<string, Promise<void>>();
+
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
 }
 
-function ownerIsAlive(pid: number): boolean {
-  if (pid === process.pid) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return !(error instanceof Error && "code" in error && ["ESRCH", "EINVAL", "ENOENT"].includes(String(error.code)));
-  }
+function isBusy(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "SQLITE_BUSY";
 }
 
-async function releaseMutex(path: string, token: string): Promise<void> {
-  const current = await readMutex(path);
-  if (current?.token === token) await rm(path, { force: true });
+function enqueue<T>(path: string, operation: () => Promise<T>): Promise<T> {
+  const key = canonicalPath(path);
+  const previous = localQueues.get(key) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(operation);
+  const marker = current.then(() => undefined, () => undefined);
+  localQueues.set(key, marker);
+  return current.finally(() => {
+    if (localQueues.get(key) === marker) localQueues.delete(key);
+  });
 }
 
-export async function withFileMutex<T>(path: string, operation: () => Promise<T>, options: FileMutexOptions = {}): Promise<T> {
-  const timeoutMs = options.timeoutMs ?? 10_000;
-  const pollMs = options.pollMs ?? 10;
+async function withSqliteMutex<T>(path: string, operation: () => Promise<T>, timeoutMs: number): Promise<T> {
   await mkdir(dirname(path), { recursive: true });
-  const deadline = Date.now() + timeoutMs;
-  let token = "";
-  let acquired = false;
-  while (!acquired) {
-    token = randomUUID();
-    const temporaryPath = `${path}.${token}.tmp`;
-    let temporaryHandle: Awaited<ReturnType<typeof open>> | undefined;
-    try {
-      temporaryHandle = await open(temporaryPath, "wx");
-      const record: MutexRecord = { token, pid: process.pid, createdAt: new Date().toISOString() };
-      await temporaryHandle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
-      await temporaryHandle.close();
-      temporaryHandle = undefined;
-      await link(temporaryPath, path);
-      await unlink(temporaryPath);
-      acquired = true;
-    } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-      const current = await readMutex(path);
-      if (current && !ownerIsAlive(current.pid)) {
-        const confirmed = await readMutex(path);
-        if (confirmed?.token === current.token) await rm(path, { force: true });
-      }
-      if (Date.now() >= deadline) throw new Error(`file mutex timeout for ${path}`);
-      await delay(pollMs);
-    } finally {
-      await temporaryHandle?.close();
-      await rm(temporaryPath, { force: true });
-    }
-  }
+  const db = new Database(path);
+  db.pragma(`busy_timeout = ${Math.max(1, Math.floor(timeoutMs))}`);
   try {
+    db.exec("CREATE TABLE IF NOT EXISTS mutex_owner (id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL, pid INTEGER NOT NULL, created_at TEXT NOT NULL)");
+  } catch (error) {
+    db.close();
+    if (isBusy(error)) throw new Error("file mutex timeout");
+    throw error;
+  }
+  let transactionStarted = false;
+  try {
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      transactionStarted = true;
+    } catch (error) {
+      if (isBusy(error)) throw new Error("file mutex timeout");
+      throw error;
+    }
+    const owner: MutexOwner = { token: randomUUID(), pid: process.pid, createdAt: new Date().toISOString() };
+    MutexOwnerSchema.parse(owner);
+    db.prepare("INSERT OR REPLACE INTO mutex_owner (id, token, pid, created_at) VALUES (1, @token, @pid, @createdAt)").run(owner);
     return await operation();
   } finally {
-    await releaseMutex(path, token);
+    if (transactionStarted) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // The SQLite connection closes below; a failed rollback cannot retain the process lock.
+      }
+    }
+    db.close();
   }
+}
+
+export function withFileMutex<T>(path: string, operation: () => Promise<T>, options: FileMutexOptions = {}): Promise<T> {
+  return enqueue(path, () => withSqliteMutex(path, operation, options.timeoutMs ?? 10_000));
 }
