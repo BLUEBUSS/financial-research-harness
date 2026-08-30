@@ -1,0 +1,29 @@
+kind: financial-research-claims
+version: 1
+claims:
+  - id: claim_demand
+    title: Data center demand remains durable
+    statement: Cloud infrastructure investment can continue to support data center demand.
+    status: draft
+    evidenceStrength: insufficient
+    evidenceLinks: []
+    risks: []
+    catalysts: []
+    invalidationConditions: []
+    openQuestions:
+      - Is cloud capital expenditure still accelerating?
+    version: 1
+    updatedAt: 2026-08-31T00:00:00Z
+  - id: claim_supply
+    title: Supply conversion remains constrained
+    statement: Advanced packaging and key supply capacity can determine how demand converts to revenue.
+    status: draft
+    evidenceStrength: insufficient
+    evidenceLinks: []
+    risks: []
+    catalysts: []
+    invalidationConditions: []
+    openQuestions:
+      - Which capacity constraints affect delivery timing?
+    version: 1
+    updatedAt: 2026-08-31T00:00:00Z

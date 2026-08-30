@@ -11,6 +11,7 @@ import { downloadSource } from "./ingestion/download-source.js";
 import { readSourcePack } from "./ingestion/source-pack.js";
 import { CandidateStore } from "./candidates/candidate-store.js";
 import { CandidateReviewActionSchema, CandidateStatusSchema, SourceDocumentSchema } from "./domain/schemas.js";
+import { bootstrapProject } from "./dogfood/bootstrap.js";
 
 export interface CliIO {
   stdout: (value: string) => void;
@@ -70,6 +71,15 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
       if (!first) throw new Error("missing project path");
       const manifest = parseManifest(await readFile(resolve(first, "research-project.yaml"), "utf8"));
       write(io, { id: manifest.id, name: manifest.name, profile: manifest.profile, status: manifest.status, primaryEntityId: manifest.primaryEntityId });
+      return 0;
+    }
+
+    if (command === "dogfood" && first === "init") {
+      const projectRoot = args[2];
+      const caseName = requiredOption(args, "--case");
+      if (!projectRoot) throw new Error("usage: dogfood init <project-root> --case <template-case>");
+      const result = await bootstrapProject({ projectRoot: resolve(projectRoot), templateRoot: resolve("fixtures", caseName, "real") });
+      write(io, { projectRoot: result.projectRoot, projectId: result.projectId, createdPaths: result.createdPaths });
       return 0;
     }
 

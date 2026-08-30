@@ -94,6 +94,20 @@ describe("local research CLI", () => {
     }
   });
 
+  it("bootstraps a user-selected dogfood path without downloading sources", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-cli-dogfood-"));
+    try {
+      const result = await run(["dogfood", "init", root, "--case", "nvda"]);
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.output)).toMatchObject({ projectId: "project_nvda" });
+      await expect(access(join(root, "source-pack.yaml"))).resolves.toBeUndefined();
+      await expect(access(join(root, "source-pack.lock.json"))).rejects.toThrow();
+      await expect(access(join(root, "sources", "originals"))).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("lists, explicitly modifies, and promotes a candidate without printing full source text", async () => {
     const root = await mkdtemp(join(tmpdir(), "research-cli-candidate-"));
     const sourceHash = "1".repeat(64);

@@ -1,0 +1,31 @@
+kind: financial-research-watchpoints
+version: 1
+watchpoints:
+  - id: watchpoint_nvda_demand
+    title: NVIDIA data center demand
+    description: Monitor data center revenue, cloud investment and demand language.
+    relatedClaimIds: [claim_demand]
+    triggerRule: data center demand changes materially
+    kind: monitor
+    status: active
+  - id: watchpoint_nvda_margin_supply
+    title: NVIDIA margin and supply risk
+    description: Monitor margin, guidance, supply and lead-time signals.
+    relatedClaimIds: [claim_supply]
+    triggerRule: margin or supply outlook changes materially
+    kind: risk
+    status: active
+  - id: watchpoint_microsoft_capex
+    title: Microsoft AI infrastructure investment
+    description: Monitor Microsoft AI and cloud infrastructure capital expenditure.
+    relatedClaimIds: [claim_demand]
+    triggerRule: customer infrastructure investment changes materially
+    kind: monitor
+    status: active
+  - id: watchpoint_tsmc_packaging
+    title: TSMC advanced packaging capacity
+    description: Monitor CoWoS, advanced packaging capacity and delivery constraints.
+    relatedClaimIds: [claim_supply]
+    triggerRule: packaging capacity changes materially
+    kind: risk
+    status: active

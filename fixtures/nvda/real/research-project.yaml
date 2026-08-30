@@ -1,0 +1,30 @@
+kind: financial-research-project
+version: 1
+id: project_nvda
+name: NVIDIA Company Research
+profile: company
+language: zh-CN
+createdAt: 2026-08-31T00:00:00Z
+updatedAt: 2026-08-31T00:00:00Z
+status: active
+primaryEntityId: entity_nvidia
+entities:
+  - entity_nvidia
+  - entity_microsoft
+  - entity_tsmc
+sourcePolicy:
+  primaryPreferred: true
+  externalIndependentSourcesRequired: 2
+  preserveExternalVerificationLabel: true
+automation:
+  scanMode: manual
+  factWrites: automatic
+  thesisWrites: requireConfirmation
+context:
+  maxDocuments: 12
+  maxCharacters: 48000
+  defaultStatePaths:
+    - research/coverage.md
+    - research/open-questions.md
+    - research/claims
+    - research/watchpoints

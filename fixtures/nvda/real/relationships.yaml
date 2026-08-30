@@ -1,0 +1,21 @@
+kind: financial-research-relationships
+version: 1
+relationships:
+  - id: relationship_microsoft_nvidia
+    fromEntityId: entity_microsoft
+    toEntityId: entity_nvidia
+    type: customer
+    status: signal
+    evidenceLinks: []
+  - id: relationship_tsmc_nvidia
+    fromEntityId: entity_tsmc
+    toEntityId: entity_nvidia
+    type: supplier
+    status: signal
+    evidenceLinks: []
+  - id: relationship_tsmc_packaging
+    fromEntityId: entity_tsmc
+    toEntityId: entity_nvidia
+    type: depends_on
+    status: signal
+    evidenceLinks: []
