@@ -1,8 +1,10 @@
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCli } from "./cli.js";
+import { CandidateStore } from "./candidates/candidate-store.js";
+import { FactCandidateSchema, SourceDocumentSchema } from "./domain/schemas.js";
 
 async function run(args: string[]) {
   const output: string[] = [];
@@ -86,6 +88,34 @@ describe("local research CLI", () => {
       expect(results.map((entry) => entry.sourceId)).toEqual(["baseline_filing"]);
       expect(output.join("")).not.toContain("content for https://example.com/baseline.html");
       await expect(access(join(root, results[0]!.originalPath))).resolves.toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("lists, explicitly modifies, and promotes a candidate without printing full source text", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-cli-candidate-"));
+    const sourceHash = "1".repeat(64);
+    const source = SourceDocumentSchema.parse({ id: "doc_cli", title: "CLI source", sourceClass: "primary", publisher: "Example", observedAt: "2025-01-01T00:00:00Z", originalPath: "sources/cli.html", contentHash: sourceHash, parseStatus: "parsed" });
+    const created = FactCandidateSchema.parse({
+      kind: "fact_candidate", id: "candidate_cli", version: 1, candidateType: "structured", riskTier: "high", status: "pending_review", subjectEntityId: "entity_cli", predicate: "revenue", value: "123", unit: "USD", period: "2025-01-01", excerpt: "bounded excerpt", sourceClass: "primary", sourceArtifactIds: ["artifact_cli"], provenance: [{ artifactId: "artifact_cli", sourceDocumentId: source.id, sourceHash, sourceClass: "primary", locator: { sourceHash, pageNumber: 1 }, parserName: "pdfjs", parserVersion: "pdf-v1" }], ruleId: "rule_cli", inputHash: sourceHash
+    });
+    try {
+      await mkdir(join(root, "extracted", "documents", source.id), { recursive: true });
+      await writeFile(join(root, "extracted", "documents", source.id, "metadata.json"), `${JSON.stringify(source)}\n`);
+      const store = new CandidateStore({ root });
+      await store.create(created);
+      const listed = await run(["candidate", "list", root, "--status", "pending_review"]);
+      expect(listed.code).toBe(0);
+      expect(JSON.parse(listed.output)).toHaveLength(1);
+      expect(listed.output).not.toContain("full source sentinel");
+      const replacementPath = join(root, "replacement.json");
+      await writeFile(replacementPath, JSON.stringify({ value: "124" }));
+      const reviewed = await run(["candidate", "review", root, created.id, "--action", "modify", "--reviewer", "user_cli", "--reason", "Corrected value", "--expected-version", "1", "--expected-hash", store.hash(created), "--replacement-file", replacementPath]);
+      expect(reviewed.code).toBe(0);
+      const promoted = await run(["candidate", "promote", root, created.id]);
+      expect(promoted.code).toBe(0);
+      expect(JSON.parse(promoted.output)).toMatchObject({ value: "124", sourceDocumentId: source.id });
     } finally {
       await rm(root, { recursive: true, force: true });
     }

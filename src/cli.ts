@@ -9,6 +9,8 @@ import { scanChanges } from "./change/scanner.js";
 import { ProposalStore } from "./proposal/proposal-store.js";
 import { downloadSource } from "./ingestion/download-source.js";
 import { readSourcePack } from "./ingestion/source-pack.js";
+import { CandidateStore } from "./candidates/candidate-store.js";
+import { CandidateStatusSchema, SourceDocumentSchema } from "./domain/schemas.js";
 
 export interface CliIO {
   stdout: (value: string) => void;
@@ -86,6 +88,69 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
         }));
       }
       write(io, results);
+      return 0;
+    }
+
+    if (command === "candidate" && first === "list") {
+      if (!second) throw new Error("missing project path");
+      const statusText = option(args, "--status");
+      const status = statusText ? CandidateStatusSchema.parse(statusText) : undefined;
+      const candidates = await new CandidateStore({ root: resolve(second) }).list(status);
+      write(io, candidates.map((candidate) => ({
+        id: candidate.id,
+        version: candidate.version,
+        status: candidate.status,
+        candidateType: candidate.candidateType,
+        riskTier: candidate.riskTier,
+        predicate: candidate.predicate,
+        value: candidate.value,
+        unit: candidate.unit,
+        period: candidate.period,
+        excerpt: candidate.excerpt,
+        sourceClass: candidate.sourceClass,
+        sourceArtifactIds: candidate.sourceArtifactIds,
+        provenance: candidate.provenance,
+        ruleId: candidate.ruleId
+      })));
+      return 0;
+    }
+
+    if (command === "candidate" && first === "review") {
+      const projectRoot = second;
+      const candidateId = args[3];
+      if (!projectRoot || !candidateId) throw new Error("usage: candidate review <project> <candidate-id> --action <action> --reviewer <id> --reason <reason> --expected-version <n> --expected-hash <hash> [--replacement-file <path>]");
+      const expectedVersion = Number(requiredOption(args, "--expected-version"));
+      if (!Number.isInteger(expectedVersion) || expectedVersion < 1) throw new Error("expected version must be a positive integer");
+      const replacementPath = option(args, "--replacement-file");
+      let replacement: Record<string, unknown> | undefined;
+      if (replacementPath) {
+        const parsed = JSON.parse(await readFile(resolve(replacementPath), "utf8")) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("replacement file must contain a JSON object");
+        replacement = parsed as Record<string, unknown>;
+      }
+      const reviewed = await new CandidateStore({ root: resolve(projectRoot) }).review(candidateId, {
+        action: requiredOption(args, "--action") as "accept" | "modify" | "reject" | "defer",
+        reviewer: requiredOption(args, "--reviewer"),
+        reason: requiredOption(args, "--reason"),
+        expectedVersion,
+        expectedHash: requiredOption(args, "--expected-hash"),
+        ...(replacement ? { replacement } : {})
+      });
+      write(io, { candidateId: reviewed.object.id, status: reviewed.object.status, version: reviewed.object.version, reviewEventId: reviewed.event.id });
+      return 0;
+    }
+
+    if (command === "candidate" && first === "promote") {
+      const projectRoot = second;
+      const candidateId = args[3];
+      if (!projectRoot || !candidateId) throw new Error("usage: candidate promote <project> <candidate-id>");
+      const store = new CandidateStore({ root: resolve(projectRoot) });
+      const candidate = await store.read(candidateId);
+      const sourceDocumentId = candidate.provenance[0]?.sourceDocumentId;
+      if (!sourceDocumentId) throw new Error("candidate has no source document provenance");
+      const sourceDocument = SourceDocumentSchema.parse(JSON.parse(await readFile(resolve(projectRoot, "extracted", "documents", sourceDocumentId, "metadata.json"), "utf8")));
+      const fact = await store.promote(candidateId, { sourceDocument, expectedSubjectEntityId: candidate.subjectEntityId ?? "" });
+      write(io, { id: fact.id, subjectEntityId: fact.subjectEntityId, predicate: fact.predicate, value: fact.value, unit: fact.unit, period: fact.period, sourceDocumentId: fact.sourceDocumentId, sourceLocator: fact.sourceLocator, extractionStatus: fact.extractionStatus });
       return 0;
     }
 

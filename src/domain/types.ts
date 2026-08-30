@@ -3,6 +3,8 @@ export type {
   ChangeClassification,
   Claim,
   CandidateRiskTier,
+  CandidateReviewAction,
+  CandidateReviewEvent,
   CandidateStatus,
   CandidateType,
   Entity,

@@ -1,0 +1,141 @@
+import { mkdir, readFile, rm, writeFile, mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { CandidateStore } from "./candidate-store.js";
+import { FactCandidateSchema, SourceDocumentSchema, type FactCandidate } from "../domain/schemas.js";
+
+const sourceHash = "f".repeat(64);
+
+const candidate = (overrides: Partial<FactCandidate> = {}): FactCandidate => FactCandidateSchema.parse({
+  kind: "fact_candidate",
+  id: "candidate_example",
+  version: 1,
+  candidateType: "structured",
+  riskTier: "high",
+  status: "pending_review",
+  subjectEntityId: "entity_example",
+  predicate: "revenue",
+  value: "9007199254740993",
+  unit: "USD",
+  period: "2025-01-01",
+  sourceClass: "primary",
+  sourceArtifactIds: ["artifact_xbrl_1"],
+  provenance: [{ artifactId: "artifact_xbrl_1", sourceDocumentId: "doc_candidate", sourceHash, sourceClass: "primary", locator: { sourceHash, concept: "ex:Revenue", contextId: "ctx_1", occurrence: 1 }, parserName: "inline-xbrl", parserVersion: "xbrl-v1" }],
+  ruleId: "rule_revenue",
+  inputHash: sourceHash,
+  ...overrides
+});
+
+async function setup(root: string): Promise<void> {
+  const source = SourceDocumentSchema.parse({ id: "doc_candidate", title: "Synthetic source", sourceClass: "primary", publisher: "Example", observedAt: "2025-01-01T00:00:00Z", originalPath: "sources/example.html", contentHash: sourceHash, parseStatus: "parsed" });
+  await mkdir(join(root, "extracted", "documents", source.id), { recursive: true });
+  await writeFile(join(root, "extracted", "documents", source.id, "metadata.json"), `${JSON.stringify(source)}\n`);
+}
+
+describe("candidate state and promotion store", () => {
+  it("records review events and enforces the pending/deferred state machine", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-"));
+    try {
+      const store = new CandidateStore({ root });
+      const created = await store.create(candidate());
+      const hash = store.hash(created);
+      const reviewed = await store.review("candidate_example", { action: "defer", reviewer: "user_1", reason: "Need another source.", expectedVersion: 1, expectedHash: hash, reviewedAt: "2025-01-02T00:00:00Z" });
+      expect(reviewed.object.status).toBe("deferred");
+      await expect(store.review("candidate_example", { action: "defer", reviewer: "user_1", reason: "again", expectedVersion: 1, expectedHash: store.hash(reviewed.object) })).rejects.toThrow(/transition|state/i);
+      const accepted = await store.review("candidate_example", { action: "accept", reviewer: "user_1", reason: "Confirmed.", expectedVersion: 1, expectedHash: store.hash(reviewed.object), reviewedAt: "2025-01-03T00:00:00Z" });
+      expect(accepted.object.status).toBe("accepted");
+      expect((await store.reviews("candidate_example"))).toHaveLength(2);
+      expect((await store.reviews("candidate_example"))[0]).toMatchObject({ candidateVersion: 1, action: "defer", reviewer: "user_1", reason: "Need another source." });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("requires fresh version/hash and explicit safe replacement fields for modify", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-modify-"));
+    try {
+      const store = new CandidateStore({ root });
+      const created = await store.create(candidate());
+      await expect(store.review("candidate_example", { action: "accept", reviewer: "user_1", reason: "stale", expectedVersion: 0, expectedHash: "0".repeat(64) })).rejects.toThrow(/stale|version|hash/i);
+      const modified = await store.review("candidate_example", { action: "modify", reviewer: "user_1", reason: "Corrected value.", expectedVersion: 1, expectedHash: store.hash(created), replacement: { value: "9007199254740994" }, reviewedAt: "2025-01-02T00:00:00Z" });
+      expect(modified.object).toMatchObject({ status: "modified", version: 2, value: "9007199254740994" });
+      const provenanceCandidate = await store.create(candidate({ id: "candidate_provenance" }));
+      await expect(store.review("candidate_provenance", { action: "modify", reviewer: "user_1", reason: "Attempt provenance edit.", expectedVersion: 1, expectedHash: store.hash(provenanceCandidate), replacement: { provenance: [] } as never })).rejects.toThrow(/provenance|locator|immutable/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("promotes only reviewed non-low-risk candidates to the existing facts.jsonl source of truth", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-promote-"));
+    try {
+      await setup(root);
+      const store = new CandidateStore({ root });
+      await store.create(candidate());
+      await expect(store.promote("candidate_example")).rejects.toThrow(/review|accepted|modified/i);
+      const reviewed = await store.review("candidate_example", { action: "accept", reviewer: "user_1", reason: "Confirmed.", expectedVersion: 1, expectedHash: store.hash(await store.read("candidate_example")), reviewedAt: "2025-01-02T00:00:00Z" });
+      const fact = await store.promote("candidate_example", { sourceDocument: SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8"))), expectedSubjectEntityId: "entity_example" });
+      expect(fact).toMatchObject({ value: "9007199254740993", unit: "USD", period: "2025-01-01", sourceDocumentId: "doc_candidate", extractionStatus: "reviewed" });
+      await expect(store.promote("candidate_example", { sourceDocument: fact.sourceDocumentId ? SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8"))) : undefined as never, expectedSubjectEntityId: "entity_example" })).rejects.toThrow(/already|promot/i);
+      expect((await readFile(join(root, "extracted", "documents", "doc_candidate", "facts.jsonl"), "utf8")).split(/\r?\n/).filter(Boolean)).toHaveLength(1);
+      expect(reviewed.object.status).toBe("accepted");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps low-risk candidates out of Facts", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-low-"));
+    try {
+      await setup(root);
+      const store = new CandidateStore({ root });
+      await store.create(candidate({ id: "candidate_metadata", riskTier: "low" }));
+      await store.review("candidate_metadata", { action: "accept", reviewer: "user_1", reason: "Metadata only.", expectedVersion: 1, expectedHash: store.hash(await store.read("candidate_metadata")) });
+      await expect(store.promote("candidate_metadata", { sourceDocument: SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8"))), expectedSubjectEntityId: "entity_example" })).rejects.toThrow(/low|metadata|fact/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent promotions and never creates duplicate Facts", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-promote-race-"));
+    try {
+      await setup(root);
+      const store = new CandidateStore({ root });
+      const created = await store.create(candidate({ id: "candidate_promote_race" }));
+      await store.review("candidate_promote_race", { action: "accept", reviewer: "user_1", reason: "Confirmed.", expectedVersion: 1, expectedHash: store.hash(created) });
+      const source = SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8")));
+      const results = await Promise.allSettled([
+        store.promote("candidate_promote_race", { sourceDocument: source, expectedSubjectEntityId: "entity_example" }),
+        store.promote("candidate_promote_race", { sourceDocument: source, expectedSubjectEntityId: "entity_example" })
+      ]);
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      expect(results.filter((result) => result.status === "rejected")[0]).toMatchObject({ reason: expect.objectContaining({ message: expect.stringMatching(/already|promot/i) }) });
+      expect((await readFile(join(root, "extracted", "documents", "doc_candidate", "facts.jsonl"), "utf8")).split(/\r?\n/).filter(Boolean)).toHaveLength(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent reviews and rejects tampered canonical state", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-integrity-"));
+    try {
+      const store = new CandidateStore({ root });
+      const created = await store.create(candidate({ id: "candidate_race" }));
+      const expectedHash = store.hash(created);
+      const results = await Promise.allSettled([
+        store.review("candidate_race", { action: "accept", reviewer: "user_1", reason: "First review.", expectedVersion: 1, expectedHash }),
+        store.review("candidate_race", { action: "reject", reviewer: "user_2", reason: "Concurrent review.", expectedVersion: 1, expectedHash })
+      ]);
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      expect(results.filter((result) => result.status === "rejected")[0]).toMatchObject({ reason: expect.objectContaining({ message: expect.stringMatching(/stale|transition/i) }) });
+      const statePath = join(root, "candidates", "state.json");
+      const tampered = (await readFile(statePath, "utf8")).replace("9007199254740993", "9007199254740994");
+      await writeFile(statePath, tampered, "utf8");
+      await expect(store.read("candidate_race")).rejects.toThrow(/integrity|hash/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,0 +1,258 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import { canonicalJson } from "../change/assessment-hash.js";
+import { FactSchema, CandidateReviewEventSchema, FactCandidateSchema, SourceDocumentSchema, type CandidateReviewAction, type CandidateReviewEvent, type Fact, type FactCandidate, type SourceDocument } from "../domain/schemas.js";
+import { validateFact } from "../evidence/fact-gate.js";
+import { withFileMutex } from "../storage/file-mutex.js";
+import { actionStatus, candidateTransition } from "./review.js";
+
+const CandidateStateSchema = z.object({
+  kind: z.literal("candidate-state"),
+  version: z.literal(1),
+  candidates: z.array(FactCandidateSchema),
+  reviewEvents: z.array(CandidateReviewEventSchema)
+}).strict();
+
+const CandidateManifestSchema = z.object({
+  kind: z.literal("candidate-state-manifest"),
+  version: z.literal(1),
+  candidateCount: z.number().int().nonnegative(),
+  reviewEventCount: z.number().int().nonnegative(),
+  stateHash: z.string().regex(/^[0-9a-f]{64}$/),
+  projectId: z.string().min(1).optional()
+}).strict();
+
+export interface CandidateReviewInput {
+  action: CandidateReviewAction;
+  reviewer: string;
+  reason: string;
+  expectedVersion: number;
+  expectedHash: string;
+  reviewedAt?: string;
+  replacement?: Record<string, unknown>;
+}
+
+export interface CandidatePromotionInput {
+  sourceDocument: SourceDocument;
+  expectedSubjectEntityId: string;
+}
+
+function statePaths(root: string) {
+  return {
+    directory: join(root, "candidates"),
+    state: join(root, "candidates", "state.json"),
+    manifest: join(root, "candidates", "manifest.json"),
+    view: join(root, "candidates", "review.md"),
+    mutex: join(root, "candidates", "state.mutex")
+  };
+}
+
+function emptyState() {
+  return CandidateStateSchema.parse({ kind: "candidate-state", version: 1, candidates: [], reviewEvents: [] });
+}
+
+async function atomicWrite(path: string, content: string): Promise<void> {
+  const temp = `${path}.${randomUUID()}.tmp`;
+  await writeFile(temp, content, "utf8");
+  try {
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+function stateHash(state: z.infer<typeof CandidateStateSchema>): string {
+  return createHash("sha256").update(canonicalJson(state), "utf8").digest("hex");
+}
+
+async function readStateUnlocked(root: string, projectId?: string): Promise<z.infer<typeof CandidateStateSchema>> {
+  const paths = statePaths(root);
+  let stateText: string;
+  let manifestText: string;
+  try {
+    stateText = await readFile(paths.state, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      try {
+        await readFile(paths.manifest, "utf8");
+        throw new Error("candidate manifest exists without state; refusing incomplete state");
+      } catch (manifestError) {
+        if ((manifestError as NodeJS.ErrnoException).code === "ENOENT") return emptyState();
+        throw manifestError;
+      }
+    }
+    throw error;
+  }
+  try {
+    manifestText = await readFile(paths.manifest, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("candidate state exists without manifest; refusing incomplete state");
+    throw error;
+  }
+  const state = CandidateStateSchema.parse(JSON.parse(stateText));
+  const manifest = CandidateManifestSchema.parse(JSON.parse(manifestText));
+  if (projectId !== undefined && manifest.projectId !== projectId) throw new Error("candidate state project identity mismatch");
+  if (manifest.candidateCount !== state.candidates.length || manifest.reviewEventCount !== state.reviewEvents.length || manifest.stateHash !== stateHash(state)) {
+    throw new Error("candidate state integrity check failed");
+  }
+  const ids = new Set<string>();
+  for (const candidate of state.candidates) {
+    if (ids.has(candidate.id)) throw new Error("duplicate candidate id in state");
+    ids.add(candidate.id);
+  }
+  return state;
+}
+
+async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateStateSchema>, projectId?: string): Promise<void> {
+  const paths = statePaths(root);
+  const parsed = CandidateStateSchema.parse(state);
+  const manifest = CandidateManifestSchema.parse({
+    kind: "candidate-state-manifest",
+    version: 1,
+    candidateCount: parsed.candidates.length,
+    reviewEventCount: parsed.reviewEvents.length,
+    stateHash: stateHash(parsed),
+    ...(projectId ? { projectId } : {})
+  });
+  await mkdir(paths.directory, { recursive: true });
+  await atomicWrite(paths.state, `${JSON.stringify(parsed, null, 2)}\n`);
+  await atomicWrite(paths.manifest, `${JSON.stringify(manifest, null, 2)}\n`);
+  const view = ["# Candidate review", "", ...parsed.candidates.map((candidate) => [
+    `## ${candidate.id} (${candidate.status})`,
+    `- predicate: ${candidate.predicate}`,
+    `- risk tier: ${candidate.riskTier}`,
+    `- source locator: ${JSON.stringify(candidate.provenance[0]?.locator)}`,
+    ...(candidate.excerpt ? [`- excerpt: ${candidate.excerpt}`] : [])
+  ].join("\n")), ""].join("\n");
+  await atomicWrite(paths.view, view);
+}
+
+async function readFacts(path: string): Promise<Fact[]> {
+  try {
+    const text = await readFile(path, "utf8");
+    return text.split(/\r?\n/).filter(Boolean).map((line) => FactSchema.parse(JSON.parse(line)));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+export class CandidateStore {
+  constructor(private readonly input: { root: string; projectId?: string }) {}
+
+  hash(candidate: FactCandidate): string {
+    return createHash("sha256").update(canonicalJson(FactCandidateSchema.parse(candidate)), "utf8").digest("hex");
+  }
+
+  async read(id: string): Promise<FactCandidate> {
+    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+      const candidate = (await readStateUnlocked(this.input.root, this.input.projectId)).candidates.find((item) => item.id === id);
+      if (!candidate) throw new Error(`candidate not found: ${id}`);
+      return candidate;
+    });
+  }
+
+  async list(status?: FactCandidate["status"]): Promise<FactCandidate[]> {
+    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+      const candidates = (await readStateUnlocked(this.input.root, this.input.projectId)).candidates;
+      return status ? candidates.filter((candidate) => candidate.status === status) : candidates;
+    });
+  }
+
+  async reviews(candidateId: string): Promise<CandidateReviewEvent[]> {
+    return withFileMutex(statePaths(this.input.root).mutex, async () => (await readStateUnlocked(this.input.root, this.input.projectId)).reviewEvents.filter((event) => event.candidateId === candidateId));
+  }
+
+  async create(candidate: FactCandidate): Promise<FactCandidate> {
+    const parsed = FactCandidateSchema.parse(candidate);
+    if (parsed.status !== "pending_review") throw new Error("new candidates must start pending_review");
+    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+      const state = await readStateUnlocked(this.input.root, this.input.projectId);
+      if (state.candidates.some((item) => item.id === parsed.id)) throw new Error(`candidate already exists: ${parsed.id}`);
+      const next = [...state.candidates, parsed];
+      await writeStateUnlocked(this.input.root, { ...state, candidates: next }, this.input.projectId);
+      return parsed;
+    });
+  }
+
+  async review(id: string, input: CandidateReviewInput): Promise<{ object: FactCandidate; event: CandidateReviewEvent }> {
+    if (!input.reviewer.trim() || !input.reason.trim()) throw new Error("reviewer and reason are required");
+    if (!Number.isInteger(input.expectedVersion) || !/^[0-9a-f]{64}$/i.test(input.expectedHash)) throw new Error("expected candidate version and hash are required");
+    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+      const state = await readStateUnlocked(this.input.root, this.input.projectId);
+      const current = state.candidates.find((candidate) => candidate.id === id);
+      if (!current) throw new Error(`candidate not found: ${id}`);
+      if (current.version !== input.expectedVersion || this.hash(current) !== input.expectedHash) throw new Error("stale candidate version or hash");
+      if (current.promotedFactId) throw new Error("promoted candidate cannot be reviewed");
+      const nextStatus = actionStatus(input.action);
+      if (!candidateTransition(current.status, nextStatus)) throw new Error(`invalid candidate state transition: ${current.status} -> ${nextStatus}`);
+      let next: FactCandidate;
+      if (input.action === "modify") {
+        const replacement = input.replacement;
+        if (!replacement || Object.keys(replacement).length === 0) throw new Error("modify requires explicit replacement fields");
+        const allowed = new Set(["subjectEntityId", "predicate", "value", "unit", "period", "excerpt"]);
+        if (Object.keys(replacement).some((key) => !allowed.has(key))) throw new Error("candidate provenance and locator are immutable");
+        next = FactCandidateSchema.parse({ ...current, ...replacement, status: "modified", version: current.version + 1 });
+      } else {
+        next = FactCandidateSchema.parse({ ...current, status: nextStatus });
+      }
+      const event = CandidateReviewEventSchema.parse({
+        kind: "candidate_review_event",
+        id: `review_${id}_${state.reviewEvents.length + 1}`,
+        candidateId: id,
+        candidateVersion: current.version,
+        candidateHash: this.hash(current),
+        action: input.action,
+        reviewer: input.reviewer,
+        reason: input.reason,
+        reviewedAt: input.reviewedAt ?? new Date().toISOString(),
+        before: current,
+        after: next
+      });
+      await writeStateUnlocked(this.input.root, { ...state, candidates: state.candidates.map((candidate) => candidate.id === id ? next : candidate), reviewEvents: [...state.reviewEvents, event] }, this.input.projectId);
+      return { object: next, event };
+    });
+  }
+
+  async promote(id: string, input?: CandidatePromotionInput): Promise<Fact> {
+    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+      const state = await readStateUnlocked(this.input.root, this.input.projectId);
+      const candidate = state.candidates.find((item) => item.id === id);
+      if (!candidate) throw new Error(`candidate not found: ${id}`);
+      if (candidate.status !== "accepted" && candidate.status !== "modified") throw new Error("candidate requires accepted or modified review before promotion");
+      if (candidate.riskTier === "low") throw new Error("low-risk metadata candidates do not become Facts");
+      if (candidate.promotedFactId) throw new Error(`candidate already promoted: ${candidate.promotedFactId}`);
+      const review = state.reviewEvents.find((event) => event.candidateId === id && event.after.id === candidate.id && event.after.version === candidate.version && event.after.status === candidate.status && this.hash(event.after) === this.hash(candidate));
+      if (!review) throw new Error("candidate has no matching review event");
+      if (!input) throw new Error("source document is required for promotion");
+      const sourceDocument = SourceDocumentSchema.parse(input.sourceDocument);
+      const provenance = candidate.provenance[0];
+      if (!provenance || provenance.sourceDocumentId !== sourceDocument.id || provenance.sourceHash !== sourceDocument.contentHash || provenance.sourceClass !== sourceDocument.sourceClass) throw new Error("candidate source identity does not match promotion source");
+      if (!candidate.subjectEntityId || candidate.subjectEntityId !== input.expectedSubjectEntityId) throw new Error("candidate subject identity does not match promotion request");
+      const fact = FactSchema.parse({
+        id: `fact_${candidate.id}`,
+        subjectEntityId: candidate.subjectEntityId,
+        predicate: candidate.predicate,
+        value: candidate.value,
+        ...(candidate.unit ? { unit: candidate.unit } : {}),
+        ...(candidate.period ? { period: candidate.period } : {}),
+        sourceDocumentId: sourceDocument.id,
+        sourceLocator: canonicalJson(provenance.locator),
+        extractionStatus: "reviewed"
+      });
+      const gate = validateFact({ fact, sourceDocument, expectedSubjectEntityId: input.expectedSubjectEntityId });
+      if (!gate.accepted) throw new Error(`fact gate rejected candidate: ${gate.errors.join("; ")}`);
+      const factsPath = join(this.input.root, "extracted", "documents", sourceDocument.id, "facts.jsonl");
+      const existingFacts = await readFacts(factsPath);
+      const existing = existingFacts.find((item) => item.id === fact.id);
+      if (existing) throw new Error("fact already exists but candidate promotion state is incomplete");
+      await mkdir(join(this.input.root, "extracted", "documents", sourceDocument.id), { recursive: true });
+      await atomicWrite(factsPath, `${[...existingFacts, fact].sort((left, right) => left.id.localeCompare(right.id)).map((item) => JSON.stringify(item)).join("\n")}\n`);
+      const promoted = FactCandidateSchema.parse({ ...candidate, promotedFactId: fact.id });
+      await writeStateUnlocked(this.input.root, { ...state, candidates: state.candidates.map((item) => item.id === id ? promoted : item) }, this.input.projectId);
+      return fact;
+    });
+  }
+}

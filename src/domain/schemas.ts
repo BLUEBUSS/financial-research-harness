@@ -344,7 +344,23 @@ export const FactCandidateSchema = z.object({
   }).strict()).min(1),
   ruleId: safeId,
   inputHash: sha256Hash,
-  conflictGroupId: safeId.optional()
+  conflictGroupId: safeId.optional(),
+  promotedFactId: safeId.optional()
+}).strict();
+
+export const CandidateReviewActionSchema = z.enum(["accept", "modify", "reject", "defer"]);
+export const CandidateReviewEventSchema = z.object({
+  kind: z.literal("candidate_review_event"),
+  id: safeId,
+  candidateId: safeId,
+  candidateVersion: z.number().int().positive(),
+  candidateHash: sha256Hash,
+  action: CandidateReviewActionSchema,
+  reviewer: nonEmptyString,
+  reason: nonEmptyString,
+  reviewedAt: isoLikeTimestamp,
+  before: FactCandidateSchema,
+  after: FactCandidateSchema
 }).strict();
 
 export const ClaimSchema = z.object({
@@ -550,6 +566,8 @@ export type CandidateRiskTier = z.infer<typeof CandidateRiskTierSchema>;
 export type CandidateStatus = z.infer<typeof CandidateStatusSchema>;
 export type CandidateType = z.infer<typeof CandidateTypeSchema>;
 export type FactCandidate = z.infer<typeof FactCandidateSchema>;
+export type CandidateReviewAction = z.infer<typeof CandidateReviewActionSchema>;
+export type CandidateReviewEvent = z.infer<typeof CandidateReviewEventSchema>;
 export type Claim = z.infer<typeof ClaimSchema>;
 export type EvidenceLink = z.infer<typeof EvidenceLinkSchema>;
 export type Relationship = z.infer<typeof RelationshipSchema>;
