@@ -7,10 +7,13 @@ import { parseManifest } from "./project/manifest.js";
 import { rebuildIndex } from "./index-db/rebuild.js";
 import { scanChanges } from "./change/scanner.js";
 import { ProposalStore } from "./proposal/proposal-store.js";
+import { downloadSource } from "./ingestion/download-source.js";
+import { readSourcePack } from "./ingestion/source-pack.js";
 
 export interface CliIO {
   stdout: (value: string) => void;
   stderr?: (value: string) => void;
+  fetcher?: typeof fetch;
 }
 
 export function isCliEntry(argvPath: string, moduleUrl: string): boolean {
@@ -61,6 +64,28 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
       if (!first) throw new Error("missing project path");
       const manifest = parseManifest(await readFile(resolve(first, "research-project.yaml"), "utf8"));
       write(io, { id: manifest.id, name: manifest.name, profile: manifest.profile, status: manifest.status, primaryEntityId: manifest.primaryEntityId });
+      return 0;
+    }
+
+    if (command === "source-pack" && first === "download") {
+      const projectRoot = second;
+      const packPath = args[3];
+      if (!projectRoot || !packPath) throw new Error("usage: source-pack download <project> <source-pack.yaml> [--window baseline|update]");
+      const pack = await readSourcePack(resolve(packPath));
+      const selectedWindow = option(args, "--window");
+      if (selectedWindow && selectedWindow !== "baseline" && selectedWindow !== "update") {
+        throw new Error("--window must be baseline or update");
+      }
+      const sources = selectedWindow ? pack.sources.filter((source) => source.window === selectedWindow) : pack.sources;
+      const results = [];
+      for (const source of sources) {
+        results.push(await downloadSource({
+          projectRoot: resolve(projectRoot),
+          source,
+          fetcher: io.fetcher
+        }));
+      }
+      write(io, results);
       return 0;
     }
 

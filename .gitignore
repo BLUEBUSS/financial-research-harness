@@ -20,9 +20,12 @@ build/
 *.wal
 *.shm
 
+# Downloaded source-pack originals and lock state
+sources/originals/
+source-pack.lock.json
+
 # OS and editor files
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
-

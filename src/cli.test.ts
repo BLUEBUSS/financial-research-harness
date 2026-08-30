@@ -44,4 +44,49 @@ describe("local research CLI", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("downloads a source pack window through the research CLI", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-cli-source-pack-"));
+    const packPath = join(root, "source-pack.yaml");
+    const output: string[] = [];
+    const fetcher = async (url: RequestInfo | URL) => new Response(`content for ${url}`, {
+      status: 200,
+      headers: { "content-type": "text/html" }
+    });
+    try {
+      await writeFile(packPath, [
+        "kind: financial-research-source-pack",
+        "version: 1",
+        "id: pack_example",
+        "name: Example source pack",
+        "profile: company",
+        "sources:",
+        "  - id: baseline_filing",
+        "    title: Baseline filing",
+        "    publisher: Example Company",
+        "    sourceClass: primary",
+        "    sourceUrl: https://example.com/baseline.html",
+        "    format: html",
+        "    window: baseline",
+        "  - id: update_filing",
+        "    title: Update filing",
+        "    publisher: Example Company",
+        "    sourceClass: primary",
+        "    sourceUrl: https://example.com/update.html",
+        "    format: html",
+        "    window: update",
+        ""
+      ].join("\n"), "utf8");
+      const code = await runCli(["source-pack", "download", root, packPath, "--window", "baseline"], {
+        stdout: (value) => output.push(value),
+        fetcher
+      });
+      expect(code).toBe(0);
+      expect(JSON.parse(output.join("")).map((entry: { sourceId: string }) => entry.sourceId)).toEqual(["baseline_filing"]);
+      await expect(access(join(root, "sources", "originals", "baseline_filing.html"))).resolves.toBeUndefined();
+      await expect(access(join(root, "sources", "originals", "update_filing.html"))).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
