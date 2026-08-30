@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { Claim, EvidenceLink, Fact, PreparedDelta, SourceDocument } from "../domain/types.js";
 import { validateImpactAssessment } from "./assessment-validator.js";
+import { hashImpactAssessment } from "./assessment-hash.js";
 
 const delta = (overrides: Partial<PreparedDelta> = {}): PreparedDelta => ({
   id: "delta_1",
   projectId: "project_acme",
   runId: "run_1",
   baselineId: "baseline_1",
+  eventIds: ["event_1"],
   factIds: ["fact_1"],
   sourceDocumentIds: ["doc_1"],
   entityIds: ["entity_acme"],
@@ -74,7 +76,8 @@ const document: SourceDocument = {
   parseStatus: "parsed"
 };
 
-const assessment = (overrides: Record<string, unknown> = {}) => ({
+const assessment = (overrides: Record<string, unknown> = {}) => {
+  const base = {
   id: "assessment_1",
   deltaId: "delta_1",
   assessor: {
@@ -90,9 +93,13 @@ const assessment = (overrides: Record<string, unknown> = {}) => ({
   proposedMateriality: "medium",
   rationale: "The bounded primary source supports the existing Claim.",
   followUpQuestions: [],
-  outputHash: "c".repeat(64),
   ...overrides
-});
+  };
+  return {
+    ...base,
+    outputHash: typeof overrides.outputHash === "string" ? overrides.outputHash : hashImpactAssessment(base)
+  };
+};
 
 const input = (overrides: Record<string, unknown> = {}) => ({
   assessment: assessment(),
@@ -122,6 +129,27 @@ describe("bounded impact assessment validator", () => {
     expect(unknownDelta.rejectionReasons.join(" ")).toMatch(/delta/i);
     expect(unknownClaim.accepted).toBe(false);
     expect(unknownClaim.rejectionReasons.join(" ")).toMatch(/claim/i);
+  });
+
+  it("rejects a forged output hash even when its format is valid", () => {
+    const result = validateImpactAssessment(input({
+      assessment: assessment({ rationale: "The rationale was changed after hashing.", outputHash: "c".repeat(64) })
+    }));
+
+    expect(result.accepted).toBe(false);
+    expect(result.rejectionReasons.join(" ")).toMatch(/hash/i);
+  });
+
+  it("requires each directional affected Claim to have its own bounded EvidenceLink", () => {
+    const otherClaim: Claim = { ...claim, id: "claim_other", title: "Other", evidenceLinks: [] };
+    const result = validateImpactAssessment(input({
+      delta: delta({ candidateClaimIds: ["claim_demand", "claim_other"] }),
+      claims: [claim, otherClaim],
+      assessment: assessment({ affectedClaimIds: ["claim_other"] })
+    }));
+
+    expect(result.accepted).toBe(false);
+    expect(result.rejectionReasons.join(" ")).toMatch(/citation|EvidenceLink|Claim/i);
   });
 
   it("rejects evidence outside the bounded delta and invalid source locators", () => {
@@ -166,14 +194,19 @@ describe("bounded impact assessment validator", () => {
       delta: delta({ conflictGroupIds: ["conflict_1"] })
     }));
     const external = validateImpactAssessment(input({
-      delta: delta({ unresolvedReasons: ["lineage unresolved"] }),
+      delta: delta({ unresolvedReasons: [] }),
       documents: [{ ...document, sourceClass: "external_signal" }]
+    }));
+    const stale = validateImpactAssessment(input({
+      evidenceLinks: [{ ...evidence, freshness: "stale" }]
     }));
 
     expect(conflict.accepted).toBe(false);
     expect(conflict.rejectionReasons.join(" ")).toMatch(/conflict|direction/i);
     expect(external.accepted).toBe(false);
     expect(external.rejectionReasons.join(" ")).toMatch(/external|unresolved|direction/i);
+    expect(stale.accepted).toBe(false);
+    expect(stale.rejectionReasons.join(" ")).toMatch(/stale|direction/i);
   });
 
   it("rejects direct active Claim mutation but accepts bounded uncertain and new-claim assessments", () => {

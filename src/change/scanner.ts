@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { z, type ZodType } from "zod";
+import { type ZodType } from "zod";
 import {
   ClaimSchema,
   EvidenceLinkSchema,
@@ -25,6 +24,7 @@ import { UnresolvedStore } from "./unresolved-store.js";
 import { deriveMateriality } from "./materiality.js";
 import { matchPreparedDelta, type RuleMatcherResult } from "./rule-matcher.js";
 import { validateImpactAssessment } from "./assessment-validator.js";
+import { hashImpactAssessment } from "./assessment-hash.js";
 import {
   prepareChangeRun,
   readPreparedDocuments,
@@ -85,10 +85,6 @@ async function readProjectState(projectRoot: string): Promise<ProjectState & { p
   };
 }
 
-function hashAssessment(assessment: Omit<ImpactAssessment, "outputHash">): string {
-  return createHash("sha256").update(JSON.stringify(assessment)).digest("hex");
-}
-
 function materialityMax(left: ResearchChange["materiality"], right: ResearchChange["materiality"]): ResearchChange["materiality"] {
   const rank: Record<ResearchChange["materiality"], number> = { low: 0, medium: 1, high: 2, critical: 3 };
   return rank[left] >= rank[right] ? left : right;
@@ -118,7 +114,7 @@ function deterministicAssessment(delta: PreparedDelta, matcher: RuleMatcherResul
     rationale: `Deterministic B-first rules matched ${matcher.matches.length} trusted project relationship(s).`,
     followUpQuestions: matcher.unresolvedReasons
   };
-  return ImpactAssessmentSchema.parse({ ...withoutHash, outputHash: hashAssessment(withoutHash) });
+  return ImpactAssessmentSchema.parse({ ...withoutHash, outputHash: hashImpactAssessment(withoutHash) });
 }
 
 async function persistUnresolved(
@@ -222,7 +218,7 @@ export async function commitChangeRun(input: CommitChangeRunInput): Promise<{
     const change = ResearchChangeSchema.parse({
       id: `change_${delta.id}`,
       baselineId: delta.baselineId,
-      eventIds: [delta.id.replace(/^delta_/, "event_")],
+      eventIds: delta.eventIds,
       affectedClaimIds: parsedAssessment.affectedClaimIds,
       classification: parsedAssessment.classification,
       materiality: validated.finalMateriality,

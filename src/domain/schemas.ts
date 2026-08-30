@@ -347,6 +347,7 @@ export const PreparedDeltaSchema = z.object({
   projectId: safeId,
   runId: safeId,
   baselineId: safeId,
+  eventIds: z.array(EventIdSchema),
   factIds: z.array(safeId),
   sourceDocumentIds: z.array(safeId),
   entityIds: z.array(safeId),

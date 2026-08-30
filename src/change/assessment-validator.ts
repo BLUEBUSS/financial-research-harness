@@ -13,6 +13,7 @@ import {
   type SourceDocument,
   type ValidatedImpact
 } from "../domain/schemas.js";
+import { hashImpactAssessment } from "./assessment-hash.js";
 
 type Materiality = ValidatedImpact["finalMateriality"];
 
@@ -77,6 +78,12 @@ export function validateImpactAssessment(input: ImpactAssessmentValidationInput)
     rejectionReasons.push(reason);
   };
 
+  if (assessment.outputHash !== hashImpactAssessment(assessment)) {
+    fail("output-hash", "assessment outputHash does not match the canonical structured assessment");
+  } else {
+    pass("output-hash", "assessment outputHash matches the canonical structured assessment");
+  }
+
   if (assessment.deltaId !== input.delta.id) fail("delta-reference", "assessment references an unknown delta");
   else pass("delta-reference", "assessment delta is bounded to the prepared delta");
 
@@ -131,6 +138,23 @@ export function validateImpactAssessment(input: ImpactAssessmentValidationInput)
   if (malformedEvidence) fail("citation-locator", "one or more bounded EvidenceLinks has an invalid or missing source locator");
   else if (assessment.evidenceLinkIds.length > 0) pass("citation-locator", "bounded EvidenceLinks have resolvable source locators");
 
+  if (assessment.affectedClaimIds.length > 0) {
+    for (const claimId of assessment.affectedClaimIds) {
+      const claim = claimsById.get(claimId);
+      const boundEvidence = assessment.evidenceLinkIds.some((evidenceId) => {
+        const link = linksById.get(evidenceId);
+        return Boolean(link && link.claimId === claimId && claim?.evidenceLinks.includes(evidenceId) &&
+          input.delta.factIds.includes(link.factId ?? "") && input.delta.sourceDocumentIds.includes(link.sourceDocumentId));
+      });
+      if (!boundEvidence) fail("claim-citation-binding", `Claim ${claimId} has no bounded EvidenceLink belonging to that Claim`);
+    }
+    if (!rejectionReasons.some((reason) => reason.includes("no bounded EvidenceLink"))) {
+      pass("claim-citation-binding", "each affected Claim has its own bounded EvidenceLink");
+    }
+  } else {
+    pass("claim-citation-binding", "no existing Claim is affected; uncertain/new-claim path is explicit");
+  }
+
   const finalMateriality = materialityRank[assessment.proposedMateriality] >= materialityRank[input.materialityFloor]
     ? assessment.proposedMateriality
     : input.materialityFloor;
@@ -146,13 +170,20 @@ export function validateImpactAssessment(input: ImpactAssessmentValidationInput)
     pass("conflict-gate", "assessment does not bypass the conflict direction gate");
   }
 
-  const unresolvedExternal = input.delta.unresolvedReasons.length > 0 && input.delta.sourceDocumentIds
+  const hasExternalSignal = input.delta.sourceDocumentIds
     .map((id) => documentsById.get(id))
     .some((document) => document?.sourceClass === "external_signal");
-  if (unresolvedExternal && directionalClassifications.has(assessment.classification)) {
-    fail("external-signal-gate", "unresolved external signals cannot become directional conclusions");
+  if (hasExternalSignal && directionalClassifications.has(assessment.classification)) {
+    fail("external-signal-gate", "external signals that have not passed source policy cannot become directional conclusions");
   } else {
     pass("external-signal-gate", "assessment respects unresolved external signal limits");
+  }
+
+  const hasStaleEvidence = assessment.evidenceLinkIds.some((id) => linksById.get(id)?.freshness === "stale");
+  if (hasStaleEvidence && directionalClassifications.has(assessment.classification)) {
+    fail("stale-evidence-gate", "stale EvidenceLink cannot support a directional conclusion");
+  } else {
+    pass("stale-evidence-gate", "assessment does not use stale evidence directionally");
   }
 
   const mutationRequested = ["mutatesActiveClaim", "activeClaimMutation", "targetObjectType", "targetObjectId"]

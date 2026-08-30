@@ -149,6 +149,7 @@ export async function prepareChangeRun(input: {
       projectId: baseline.projectId,
       runId: input.runId,
       baselineId: baseline.id,
+      eventIds: [EventIdSchema.parse(safeEventId(eventKey))],
       factIds: records.map((record) => record.id).sort(),
       sourceDocumentIds,
       entityIds,

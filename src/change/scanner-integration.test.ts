@@ -8,6 +8,12 @@ import { initializeProject } from "../project/initialize.js";
 import { BaselineStore } from "../storage/baseline-store.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 import { commitChangeRun, scanChanges } from "./scanner.js";
+import { hashImpactAssessment } from "./assessment-hash.js";
+
+const assessmentWithHash = (assessment: Record<string, unknown>) => ({
+  ...assessment,
+  outputHash: hashImpactAssessment(assessment)
+});
 
 async function setupProject(includeUnmatched = true) {
   const root = await mkdtemp(join(tmpdir(), "research-scanner-integration-"));
@@ -105,6 +111,7 @@ describe("scanner prepare and commit integration", () => {
       });
       expect(result.changes[0]?.materialityReasons.join(" ")).toMatch(/active claim|deterministic/i);
       expect(result.changes[0]?.provenance?.assessor.kind).toBe("deterministic");
+      expect(result.changes[0]?.eventIds).toEqual(["event_matched"]);
       expect(result.unresolved.some((item) => item.deltaId?.includes("event_unmatched"))).toBe(true);
       await expect(access(join(root, "changes", "unresolved", "unresolved_delta_event_unmatched.md"))).resolves.toBeUndefined();
       expect((await new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema }).read(claim.id)).object).toEqual(before.object);
@@ -122,6 +129,7 @@ describe("scanner prepare and commit integration", () => {
         projectId: "project_acme",
         runId: "run_assessment",
         baselineId: "baseline_accepted",
+        eventIds: ["event_matched"],
         factIds: [fact.id],
         sourceDocumentIds: [document.id],
         entityIds: [fact.subjectEntityId],
@@ -154,7 +162,7 @@ describe("scanner prepare and commit integration", () => {
       };
       const valid = await commitChangeRun({
         ...common,
-        assessments: [{
+        assessments: [assessmentWithHash({
           id: "assessment_uncertain",
           deltaId: preparedDelta.id,
           assessor: { kind: "codex_agent", model: "bounded-codex", schemaVersion: "impact-assessment.v1", promptVersion: "prompt.v1", rulesetVersion: "rules.v1" },
@@ -163,16 +171,15 @@ describe("scanner prepare and commit integration", () => {
           evidenceLinkIds: ["evidence_1"],
           proposedMateriality: "medium",
           rationale: "The bounded evidence does not establish direction.",
-          followUpQuestions: ["What evidence is missing?"],
-          outputHash: "c".repeat(64)
-        }]
+          followUpQuestions: ["What evidence is missing?"]
+        })]
       });
       expect(valid.changes).toHaveLength(1);
 
       const invalid = await commitChangeRun({
         ...common,
         preparedRun: { ...common.preparedRun, deltas: [{ ...preparedDelta, id: "delta_invalid", factIds: ["fact_invalid"], inputHash: "d".repeat(64) }] },
-        assessments: [{
+        assessments: [assessmentWithHash({
           id: "assessment_invalid",
           deltaId: "delta_invalid",
           assessor: { kind: "codex_agent", model: "bounded-codex", schemaVersion: "impact-assessment.v1", promptVersion: "prompt.v1", rulesetVersion: "rules.v1" },
@@ -181,9 +188,8 @@ describe("scanner prepare and commit integration", () => {
           evidenceLinkIds: ["evidence_1"],
           proposedMateriality: "medium",
           rationale: "Invalid bounded evidence.",
-          followUpQuestions: [],
-          outputHash: "e".repeat(64)
-        }]
+          followUpQuestions: []
+        })]
       });
       expect(invalid.changes).toHaveLength(0);
       expect(invalid.unresolved.some((item) => item.deltaId === "delta_invalid")).toBe(true);
