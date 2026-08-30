@@ -100,6 +100,9 @@ describe("local research CLI", () => {
       const result = await run(["dogfood", "init", root, "--case", "nvda"]);
       expect(result.code).toBe(0);
       expect(JSON.parse(result.output)).toMatchObject({ projectId: "project_nvda" });
+      const status = await run(["dogfood", "status", root]);
+      expect(status.code).toBe(0);
+      expect(JSON.parse(status.output)).toMatchObject({ projectId: "project_nvda", baselineStage: "not_started", updateStage: "not_started" });
       await expect(access(join(root, "source-pack.yaml"))).resolves.toBeUndefined();
       await expect(access(join(root, "source-pack.lock.json"))).rejects.toThrow();
       await expect(access(join(root, "sources", "originals"))).rejects.toThrow();

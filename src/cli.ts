@@ -12,6 +12,7 @@ import { readSourcePack } from "./ingestion/source-pack.js";
 import { CandidateStore } from "./candidates/candidate-store.js";
 import { CandidateReviewActionSchema, CandidateStatusSchema, SourceDocumentSchema } from "./domain/schemas.js";
 import { bootstrapProject } from "./dogfood/bootstrap.js";
+import { dogfoodStatus, runDogfood } from "./dogfood/run.js";
 
 export interface CliIO {
   stdout: (value: string) => void;
@@ -80,6 +81,21 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
       if (!projectRoot) throw new Error("usage: dogfood init <project-root> --case <template-case>");
       const result = await bootstrapProject({ projectRoot: resolve(projectRoot), templateRoot: resolve("fixtures", caseName, "real") });
       write(io, { projectRoot: result.projectRoot, projectId: result.projectId, createdPaths: result.createdPaths });
+      return 0;
+    }
+
+    if (command === "dogfood" && first === "status") {
+      if (!second) throw new Error("missing project path");
+      write(io, await dogfoodStatus(resolve(second)));
+      return 0;
+    }
+
+    if (command === "dogfood" && first === "run") {
+      if (!second) throw new Error("missing project path");
+      const window = option(args, "--window");
+      if (window !== "baseline" && window !== "update") throw new Error("--window must be baseline or update");
+      const result = await runDogfood({ projectRoot: resolve(second), window });
+      write(io, JSON.parse(result.summaryText));
       return 0;
     }
 

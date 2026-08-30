@@ -50,7 +50,7 @@ function candidateFrom(input: {
   const { artifact, rule } = input;
   const candidate = {
     kind: "fact_candidate" as const,
-    id: candidateId({ profile: input.profile, profileHash: input.profileHash, rule, ruleHash: input.ruleHash, inputHash: input.inputHash, artifactId: artifact.id, value: input.value, period: input.period, locator: artifact.locator }),
+    id: candidateId({ profile: input.profile, profileHash: input.profileHash, rule, ruleHash: input.ruleHash, inputHash: input.inputHash, artifactId: artifact.id, sourceDocumentId: artifact.sourceDocumentId, sourceHash: artifact.sourceHash, value: input.value, period: input.period, locator: artifact.locator }),
     version: 1,
     candidateType: rule.artifactKind === "text_block" ? "narrative" as const : "structured" as const,
     riskTier: rule.riskTier,
