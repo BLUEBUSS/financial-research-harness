@@ -44,6 +44,7 @@ describe("immutable source downloader", () => {
       const expectedHash = createHash("sha256").update(body).digest("hex");
 
       expect(result.contentHash).toBe(expectedHash);
+      expect(result.originalRestored).toBeUndefined();
       expect(result.requestedUrl).toBe("https://example.com/filing.html");
       expect(result.finalUrl).toBe("https://example.com/final.html");
       expect(result.originalPath).toBe(`sources/originals/sha256/${expectedHash.slice(0, 2)}/${expectedHash}.html`);
@@ -86,7 +87,7 @@ describe("immutable source downloader", () => {
     try {
       const first = await downloadSource({ projectRoot: root, source: source(), fetcher, env: {} });
       await rm(join(root, first.originalPath));
-      await expect(downloadSource({ projectRoot: root, source: source(), fetcher, env: {} })).resolves.toMatchObject({ idempotent: true });
+      await expect(downloadSource({ projectRoot: root, source: source(), fetcher, env: {} })).resolves.toMatchObject({ idempotent: true, originalRestored: true });
       expect(await readFile(join(root, first.originalPath), "utf8")).toBe(body);
 
       await writeFile(join(root, first.originalPath), "tampered", "utf8");
@@ -111,16 +112,49 @@ describe("immutable source downloader", () => {
     }
   });
 
+  it("publishes one complete original when two source ids download identical bytes concurrently", async () => {
+    const root = await mkdtemp(join(tmpdir(), "source-download-concurrent-"));
+    const body = "shared bytes";
+    const fetcher = async () => response(body, "https://example.com/shared.html");
+    try {
+      const results = await Promise.all([
+        downloadSource({ projectRoot: root, source: source({ id: "source_a" }), fetcher, env: {} }),
+        downloadSource({ projectRoot: root, source: source({ id: "source_b" }), fetcher, env: {} })
+      ]);
+      expect(new Set(results.map((result) => result.originalPath)).size).toBe(1);
+      expect(await readFile(join(root, results[0]!.originalPath), "utf8")).toBe(body);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not publish or overwrite a partial final hash path", async () => {
+    const root = await mkdtemp(join(tmpdir(), "source-download-partial-"));
+    const body = "complete bytes";
+    const hash = createHash("sha256").update(body).digest("hex");
+    const originalPath = `sources/originals/sha256/${hash.slice(0, 2)}/${hash}.html`;
+    try {
+      await mkdir(join(root, "sources", "originals", "sha256", hash.slice(0, 2)), { recursive: true });
+      await writeFile(join(root, originalPath), "partial", "utf8");
+      await expect(downloadSource({ projectRoot: root, source: source(), fetcher: async () => response(body, source().sourceUrl), env: {} })).rejects.toThrow(/integrity|hash/i);
+      expect(await readFile(join(root, originalPath), "utf8")).toBe("partial");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("rejects an HTTPS source that redirects to HTTP and canonicalizes SEC trailing dots", async () => {
     const root = await mkdtemp(join(tmpdir(), "source-download-redirect-"));
     let userAgent = "";
     try {
-      await expect(downloadSource({
+      const error = await downloadSource({
         projectRoot: root,
         source: source(),
         fetcher: async () => response("body", "http://example.com/insecure.html"),
         env: {}
-      })).rejects.toThrow(/HTTPS/i);
+      }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/HTTPS/i);
 
       await downloadSource({
         projectRoot: root,
@@ -132,6 +166,28 @@ describe("immutable source downloader", () => {
         env: { FRH_SEC_USER_AGENT: "configured-but-not-persisted" }
       });
       expect(userAgent).toBe("configured-but-not-persisted");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("uses fixed public error text even when the fetch error name is secret", async () => {
+    const root = await mkdtemp(join(tmpdir(), "source-download-secret-name-"));
+    const secret = "secret-error-name";
+    try {
+      const error = await downloadSource({
+        projectRoot: root,
+        source: source(),
+        fetcher: async () => {
+          const error = new Error("private message");
+          Object.defineProperty(error, "name", { value: secret });
+          throw error;
+        },
+        env: {}
+      }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe("source download failed [request_failed]");
+      expect((error as Error).message).not.toContain(secret);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

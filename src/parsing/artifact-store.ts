@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { JsonSafeValueSchema, ParsedArtifactSchema, SafeIdentifierSchema, type ParsedArtifact } from "../domain/schemas.js";
+import { withFileMutex } from "../storage/file-mutex.js";
 import { z } from "zod";
 
 const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/i);
@@ -16,6 +16,7 @@ export const ParsedArtifactManifestSchema = z.object({
   parserName: z.string().min(1),
   parserVersion: SafeIdentifierSchema,
   inputHash: Sha256Schema,
+  artifactsHash: Sha256Schema,
   artifactCount: z.number().int().nonnegative(),
   warnings: z.array(z.string().min(1)),
   coverage: JsonSafeRecordSchema
@@ -43,7 +44,7 @@ export interface ParsedArtifactStoreResult {
 function paths(input: Pick<WriteParsedArtifactsInput, "projectRoot" | "sourceDocumentId" | "parserVersion">) {
   SafeIdentifierSchema.parse(input.sourceDocumentId);
   SafeIdentifierSchema.parse(input.parserVersion);
-  const relativeDirectory = `extracted/${input.sourceDocumentId}/${input.parserVersion}`;
+  const relativeDirectory = `extracted/${pathSegmentFor(input.sourceDocumentId)}/${pathSegmentFor(input.parserVersion)}`;
   return {
     directory: join(input.projectRoot, ...relativeDirectory.split("/")),
     artifacts: join(input.projectRoot, ...relativeDirectory.split("/"), "artifacts.jsonl"),
@@ -54,24 +55,8 @@ function paths(input: Pick<WriteParsedArtifactsInput, "projectRoot" | "sourceDoc
   };
 }
 
-async function withArtifactLock<T>(mutexPath: string, operation: () => Promise<T>): Promise<T> {
-  await mkdir(dirname(mutexPath), { recursive: true });
-  const deadline = Date.now() + 10_000;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  while (!handle) {
-    try {
-      handle = await open(mutexPath, "wx");
-    } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "EEXIST") || Date.now() >= deadline) throw error;
-      await delay(10);
-    }
-  }
-  try {
-    return await operation();
-  } finally {
-    await handle.close();
-    await rm(mutexPath, { force: true });
-  }
+function pathSegmentFor(value: string): string {
+  return `id_${createHash("sha256").update(value, "utf8").digest("hex")}`;
 }
 
 async function readManifest(path: string): Promise<ParsedArtifactManifest | undefined> {
@@ -86,7 +71,7 @@ async function readManifest(path: string): Promise<ParsedArtifactManifest | unde
 async function readArtifactFile(path: string): Promise<{ exists: boolean; artifacts: ParsedArtifact[] }> {
   try {
     const text = await readFile(path, "utf8");
-    return { exists: true, artifacts: text.trim() ? text.trim().split("\n").map((line) => ParsedArtifactSchema.parse(JSON.parse(line))) : [] };
+    return { exists: true, artifacts: text.trim() ? text.trim().split(/\r?\n/).map((line) => ParsedArtifactSchema.parse(JSON.parse(line))) : [] };
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return { exists: false, artifacts: [] };
     throw error;
@@ -98,6 +83,7 @@ function validateBatch(input: WriteParsedArtifactsInput): void {
   SafeIdentifierSchema.parse(input.parserVersion);
   Sha256Schema.parse(input.inputHash);
   JsonSafeRecordSchema.parse(input.coverage);
+  z.array(z.string().min(1)).parse(input.warnings);
   const ids = new Set<string>();
   for (const artifact of input.artifacts) {
     const parsed = ParsedArtifactSchema.parse(artifact);
@@ -112,8 +98,31 @@ function validateBatch(input: WriteParsedArtifactsInput): void {
   }
 }
 
+function canonicalArtifactsJsonl(artifacts: ParsedArtifact[]): string {
+  return artifacts
+    .slice()
+    .sort((left, right) => left.id.localeCompare(right.id))
+    .map((artifact) => canonicalJson(artifact))
+    .join("\n") + (artifacts.length > 0 ? "\n" : "");
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
+  }
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) throw new Error("value must be JSON serializable");
+  return serialized;
+}
+
+function artifactsHash(artifacts: ParsedArtifact[]): string {
+  return createHash("sha256").update(canonicalArtifactsJsonl(artifacts), "utf8").digest("hex");
+}
+
 function validateExisting(manifest: ParsedArtifactManifest, artifacts: ParsedArtifact[]): void {
   if (manifest.artifactCount !== artifacts.length) throw new Error("parsed artifact manifest count mismatch");
+  if (manifest.artifactsHash !== artifactsHash(artifacts)) throw new Error("parsed artifact content hash mismatch");
   const ids = new Set<string>();
   for (const artifact of artifacts) {
     if (ids.has(artifact.id)) throw new Error(`duplicate parsed artifact id ${artifact.id}`);
@@ -137,7 +146,7 @@ async function atomicWrite(path: string, content: string): Promise<void> {
 export async function writeParsedArtifacts(input: WriteParsedArtifactsInput): Promise<ParsedArtifactStoreResult> {
   validateBatch(input);
   const target = paths(input);
-  return withArtifactLock(target.mutex, async () => {
+  return withFileMutex(target.mutex, async () => {
     const existingManifest = await readManifest(target.manifest);
     const artifactFile = await readArtifactFile(target.artifacts);
     if (!existingManifest && artifactFile.exists) throw new Error("parsed artifact JSONL exists without a manifest; refusing orphan adoption");
@@ -156,8 +165,7 @@ export async function writeParsedArtifacts(input: WriteParsedArtifactsInput): Pr
       else if (!isDeepStrictEqual(existing, artifact)) throw new Error(`parsed artifact ${artifact.id} changed after append`);
     }
 
-    await mkdir(target.directory, { recursive: true });
-    if (additions.length > 0) await appendFile(target.artifacts, additions.map((artifact) => `${JSON.stringify(artifact)}\n`).join(""), "utf8");
+    const allArtifacts = [...artifactFile.artifacts, ...additions];
     const manifest: ParsedArtifactManifest = ParsedArtifactManifestSchema.parse({
       kind: "parsed-artifact-manifest",
       version: 1,
@@ -165,10 +173,13 @@ export async function writeParsedArtifacts(input: WriteParsedArtifactsInput): Pr
       parserName: input.parserName,
       parserVersion: input.parserVersion,
       inputHash: input.inputHash,
-      artifactCount: artifactFile.artifacts.length + additions.length,
+      artifactsHash: artifactsHash(allArtifacts),
+      artifactCount: allArtifacts.length,
       warnings: [...new Set([...(existingManifest?.warnings ?? []), ...input.warnings])],
       coverage: input.coverage
     });
+    await mkdir(target.directory, { recursive: true });
+    await atomicWrite(target.artifacts, canonicalArtifactsJsonl(allArtifacts));
     await atomicWrite(target.manifest, `${JSON.stringify(manifest, null, 2)}\n`);
     return { artifactsPath: target.artifactsPath, manifestPath: target.manifestPath, artifactCount: manifest.artifactCount };
   });
@@ -176,17 +187,14 @@ export async function writeParsedArtifacts(input: WriteParsedArtifactsInput): Pr
 
 export async function readParsedArtifacts(input: { projectRoot: string; sourceDocumentId: string; parserVersion: string; parserName?: string; inputHash?: string }): Promise<ParsedArtifact[]> {
   const target = paths(input);
-  return withArtifactLock(target.mutex, async () => {
+  return withFileMutex(target.mutex, async () => {
     const manifest = await readManifest(target.manifest);
     if (!manifest) throw new Error("parsed artifact manifest is missing; refusing to expose incomplete data");
     if (manifest.sourceDocumentId !== input.sourceDocumentId || manifest.parserVersion !== input.parserVersion || (input.parserName !== undefined && manifest.parserName !== input.parserName) || (input.inputHash !== undefined && manifest.inputHash !== input.inputHash)) {
       throw new Error("parsed artifact manifest identity mismatch");
     }
     const artifactFile = await readArtifactFile(target.artifacts);
-    if (!artifactFile.exists) {
-      if (manifest.artifactCount === 0) return [];
-      throw new Error("parsed artifact JSONL is missing");
-    }
+    if (!artifactFile.exists) throw new Error("parsed artifact JSONL is missing");
     validateExisting(manifest, artifactFile.artifacts);
     return artifactFile.artifacts;
   });

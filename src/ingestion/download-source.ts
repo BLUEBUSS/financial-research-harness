@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { mkdir, open, readFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { link, mkdir, open, readFile, rm, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { SourcePackSourceSchema, type SourcePack } from "./source-pack.js";
@@ -61,7 +61,7 @@ function originalPathFor(contentHash: string, format: SourcePackSource["format"]
 }
 
 function sanitizeFetchError(error: unknown): Error {
-  return new Error(`source download failed: ${error instanceof Error ? error.name : "request error"}`);
+  return new Error("source download failed [request_failed]");
 }
 
 function withoutObservation(entry: SourceLockEntry): Omit<SourceLockEntry, "observedAt"> {
@@ -93,16 +93,26 @@ async function ensureOriginal(input: {
   }
 
   await mkdir(dirname(absolutePath), { recursive: true });
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let temporaryHandle: Awaited<ReturnType<typeof open>> | undefined;
+  const temporaryPath = `${absolutePath}.${randomUUID()}.tmp`;
   try {
-    handle = await open(absolutePath, "wx");
-    await handle.write(input.bytes);
-  } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    temporaryHandle = await open(temporaryPath, "wx");
+    await temporaryHandle.write(input.bytes);
+    await temporaryHandle.close();
+    temporaryHandle = undefined;
+    await verifyOriginal(temporaryPath, input.contentHash, input.byteSize);
+    try {
+      await link(temporaryPath, absolutePath);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+      await verifyOriginal(absolutePath, input.contentHash, input.byteSize);
+      return false;
+    }
+    await unlink(temporaryPath);
   } finally {
-    await handle?.close();
+    await temporaryHandle?.close();
+    await rm(temporaryPath, { force: true });
   }
-  await verifyOriginal(absolutePath, input.contentHash, input.byteSize);
   return true;
 }
 
@@ -169,9 +179,9 @@ export async function downloadSource(input: DownloadSourceInput): Promise<Downlo
     return { ...previous, idempotent: true, ...(restored ? { originalRestored: true } : {}) };
   }
 
-  const restored = await ensureOriginal({ projectRoot: input.projectRoot, originalPath, contentHash, byteSize: candidate.byteSize, bytes: payload.bytes });
+  await ensureOriginal({ projectRoot: input.projectRoot, originalPath, contentHash, byteSize: candidate.byteSize, bytes: payload.bytes });
   await upsertSourceLock(lockPath, candidate);
-  return { ...candidate, idempotent: false, ...(restored ? { originalRestored: true } : {}) };
+  return { ...candidate, idempotent: false };
 }
 
 function sameLockIdentity(previous: SourceLockEntry, candidate: SourceLockEntry): boolean {

@@ -1,9 +1,9 @@
-import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { SafeIdentifierSchema, SafeRelativePathSchema } from "../domain/schemas.js";
+import { withFileMutex } from "../storage/file-mutex.js";
 
 const WindowsSourceIdSchema = SafeIdentifierSchema.refine((value) => {
   if (/[. ]$/.test(value)) return false;
@@ -11,10 +11,11 @@ const WindowsSourceIdSchema = SafeIdentifierSchema.refine((value) => {
   return !/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(stem);
 }, "source id must be safe on Windows");
 
+const HttpsUrlSchema = z.string().url().refine((value) => new URL(value).protocol === "https:", "URL must use HTTPS");
 const SourceLockEntrySchema = z.object({
   sourceId: WindowsSourceIdSchema,
-  requestedUrl: z.string().url(),
-  finalUrl: z.string().url(),
+  requestedUrl: HttpsUrlSchema,
+  finalUrl: HttpsUrlSchema,
   observedAt: z.string().min(1),
   mediaType: z.string().min(1),
   byteSize: z.number().int().nonnegative(),
@@ -22,7 +23,12 @@ const SourceLockEntrySchema = z.object({
   etag: z.string().optional(),
   lastModified: z.string().optional(),
   originalPath: SafeRelativePathSchema
-}).strict();
+}).strict().superRefine((entry, context) => {
+  const pattern = new RegExp(`^sources/originals/sha256/${entry.contentHash.slice(0, 2)}/${entry.contentHash}\\.(html|pdf|xml|json|txt)$`);
+  if (!pattern.test(entry.originalPath)) {
+    context.addIssue({ code: "custom", path: ["originalPath"], message: "original path must be derived from content hash" });
+  }
+});
 
 export const SourceLockSchema = z.object({
   kind: z.literal("financial-research-source-lock"),
@@ -52,24 +58,7 @@ function canonicalEntry(entry: SourceLockEntry): Omit<SourceLockEntry, "observed
 }
 
 async function withSourceLock<T>(path: string, operation: () => Promise<T>): Promise<T> {
-  const mutexPath = `${path}.mutex`;
-  await mkdir(dirname(path), { recursive: true });
-  const deadline = Date.now() + 10_000;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  while (!handle) {
-    try {
-      handle = await open(mutexPath, "wx");
-    } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "EEXIST") || Date.now() >= deadline) throw error;
-      await delay(10);
-    }
-  }
-  try {
-    return await operation();
-  } finally {
-    await handle.close();
-    await rm(mutexPath, { force: true });
-  }
+  return withFileMutex(`${path}.mutex`, operation);
 }
 
 export async function readSourceLock(path: string): Promise<SourceLock> {

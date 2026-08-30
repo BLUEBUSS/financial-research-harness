@@ -37,6 +37,8 @@ describe("source lock concurrency and immutability", () => {
       expect((await readSourceLock(path)).sources[0]?.contentHash).toBe(original.contentHash);
       expect(await readFile(path, "utf8")).toContain(original.contentHash);
       await expect(upsertSourceLock(path, { ...original, requestedUrl: "https://example.com/changed.html" })).rejects.toThrow(/immutable|existing|changed/i);
+      await expect(upsertSourceLock(path, { ...original, requestedUrl: "http://example.com/insecure.html" })).rejects.toThrow(/HTTPS|URL/i);
+      await expect(upsertSourceLock(path, { ...original, originalPath: "sources/originals/source_a.html" })).rejects.toThrow(/hash|original/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

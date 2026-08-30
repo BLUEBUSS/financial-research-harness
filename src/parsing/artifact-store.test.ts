@@ -130,7 +130,7 @@ describe("parsed artifact store", () => {
       expect(first.artifactCount).toBe(2);
       expect(second.artifactCount).toBe(2);
       expect(appended.artifactCount).toBe(3);
-      expect(first.artifactsPath).toBe("extracted/doc_example/html-v1/artifacts.jsonl");
+      expect(first.artifactsPath).toMatch(/^extracted\/id_[0-9a-f]{64}\/id_[0-9a-f]{64}\/artifacts\.jsonl$/);
       const lines = (await readFile(join(root, first.artifactsPath), "utf8")).trim().split("\n");
       expect(lines).toHaveLength(3);
       expect(JSON.parse(await readFile(join(root, first.manifestPath), "utf8"))).toMatchObject({ artifactCount: 3, inputHash: sourceHash });
@@ -182,6 +182,7 @@ describe("parsed artifact store", () => {
         coverage: {}
       });
       const manifestPath = join(root, written.manifestPath);
+      const validManifest = JSON.parse(await readFile(manifestPath, "utf8")) as Record<string, unknown>;
       await rm(manifestPath);
       await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1" })).rejects.toThrow(/manifest|orphan/i);
       await expect(writeParsedArtifacts({
@@ -196,30 +197,58 @@ describe("parsed artifact store", () => {
       })).rejects.toThrow(/manifest|hash|orphan/i);
 
       await writeFile(manifestPath, `${JSON.stringify({
-        kind: "parsed-artifact-manifest",
-        version: 1,
-        sourceDocumentId: "doc_example",
-        parserName: "generic-html",
-        parserVersion: "html-v1",
-        inputHash: "b".repeat(64),
-        artifactCount: 1,
-        warnings: [],
-        coverage: {}
+        ...validManifest,
+        inputHash: "b".repeat(64)
       })}\n`);
       await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", inputHash: "b".repeat(64) })).rejects.toThrow(/identity|hash/i);
 
       await writeFile(manifestPath, `${JSON.stringify({
-        kind: "parsed-artifact-manifest",
-        version: 1,
+        ...validManifest,
+        artifactCount: 9
+      })}\n`);
+      await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1" })).rejects.toThrow(/count/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects direct content tampering even when object identity is unchanged", async () => {
+    const root = await mkdtemp(join(tmpdir(), "artifact-store-tamper-"));
+    try {
+      const written = await writeParsedArtifacts({
+        projectRoot: root,
         sourceDocumentId: "doc_example",
         parserName: "generic-html",
         parserVersion: "html-v1",
         inputHash: sourceHash,
-        artifactCount: 9,
+        artifacts: artifacts.slice(0, 1),
         warnings: [],
         coverage: {}
-      })}\n`);
-      await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1" })).rejects.toThrow(/count/i);
+      });
+      const artifactPath = join(root, written.artifactsPath);
+      const original = await readFile(artifactPath, "utf8");
+      await writeFile(artifactPath, original.replace("Demand remains strong.", "Tampered but same identity."), "utf8");
+      await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1" })).rejects.toThrow(/content hash/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("maps case-folding and reserved artifact ids to distinct safe directories", async () => {
+    const root = await mkdtemp(join(tmpdir(), "artifact-store-paths-"));
+    try {
+      const results = await Promise.all(["doc", "DOC", "CON", "doc."].map((sourceDocumentId) => writeParsedArtifacts({
+        projectRoot: root,
+        sourceDocumentId,
+        parserName: "generic-html",
+        parserVersion: "html-v1",
+        inputHash: sourceHash,
+        artifacts: [],
+        warnings: [],
+        coverage: {}
+      })));
+      expect(new Set(results.map((result) => result.artifactsPath)).size).toBe(4);
+      expect(results.every((result) => !result.artifactsPath.includes("CON") && !result.artifactsPath.endsWith("."))).toBe(true);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
