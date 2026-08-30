@@ -372,4 +372,3 @@ git commit -m "test: verify bounded scanner impact workflow"
 Completion means the minimal fixture no longer supplies production impact answers, deterministic matches are auditable, unresolved deltas are retained, structured Agent assessments are validated, and the accepted Baseline pointer advances after user confirmation.
 
 It does not mean the real historical NVDA source pack has completed offline extraction and scan E2E. That remains a separate product gate and implementation plan.
-

@@ -57,4 +57,3 @@
 - 不开发前端；
 - 不修改 Codex Core；
 - 不把 fixture expected labels 当生产输入。
-
