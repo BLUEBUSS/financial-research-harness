@@ -1,6 +1,6 @@
 # Financial Research Harness
 
-> 状态：Phase 1 Codex-native NVDA MVP 实施中；Research Core 与测试闭环已建立
+> 状态：Phase 1 Research Core 已合入 `main`；Phase 1.5 进入真实 NVDA parser-first dogfood
 >
 > 建立日期：2026-08-29
 >
@@ -20,7 +20,7 @@
 
 当前工作名只是描述性名称，不代表最终产品品牌。
 
-当前实现分支为 `codex/nvda-mvp`。NVDA 仅作为 Company Research Project Protocol 的首个 reference case / golden fixture；运行时代码、schema、目录初始化、MCP、Skill 和测试基础设施保持 company-generic。
+当前稳定基线位于 `main`。NVDA 仅作为 Company Research Project Protocol 的首个 reference case / golden fixture；运行时代码、schema、目录初始化、MCP、Skill 和测试基础设施保持 company-generic。Phase 1.5 将在独立分支 `codex/nvda-real-dogfood` 上实现真实资料的 parser-first 历史回放。
 
 ## 目标优先级
 
@@ -114,7 +114,11 @@ A 建立和逐步完善公司资料
 - `docs/decisions/0002-local-files-source-of-truth.md`：本地文件与 SQLite 的事实源边界。
 - `docs/decisions/0003-trust-and-write-boundaries.md`：自动写事实、人工确认判断的信任边界。
 - `docs/decisions/0004-local-first-dual-interface.md`：本地单用户和双入口架构。
+- `docs/decisions/0005-b-first-bounded-agent-scanner.md`：规则优先、受限 Agent assessment 的 scanner 架构。
+- `docs/decisions/0006-parser-first-context-isolation.md`：文档解析前置与主研究 Agent 上下文隔离。
 - `docs/plans/2026-08-29-codex-native-nvda-mvp.md`：第一阶段 Codex 原生 NVDA MVP 实施计划。
+- `docs/plans/2026-08-30-real-nvda-dogfood-design.md`：Phase 1.5 真实 Source Pack dogfood 设计。
+- `docs/plans/2026-08-30-real-nvda-dogfood.md`：Phase 1.5 parser-first 实施计划。
 - `docs/plans/README.md`：实施计划索引与 Phase 2 入口条件。
 - `docs/guides/codex-setup.md`：Codex、CLI 和本地 MCP 设置。
 - `docs/guides/nvda-dogfood.md`：NVDA reference case 的 dogfood 记录协议。
