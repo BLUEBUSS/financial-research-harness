@@ -370,7 +370,7 @@ export const ImpactAssessmentSchema = z.object({
   followUpQuestions: z.array(nonEmptyString),
   newClaimCandidate: NewClaimCandidateSchema.optional(),
   outputHash: sha256Hash
-});
+}).strict();
 
 export const ValidatorResultSchema = z.object({
   name: nonEmptyString,
