@@ -58,6 +58,16 @@ describe("generic company research acceptance workflow", () => {
       await writeFile(join(root, ".research", "baselines", "baseline_accepted.json"), `${JSON.stringify(baseline)}\n`);
       const metadataPath = join(root, "extracted", "documents", imported.documentId, "metadata.json");
       const metadata = JSON.parse(await readFile(metadataPath, "utf8"));
+      await writeFile(join(root, "research", "evidence-links.jsonl"), `${JSON.stringify({
+        id: "evidence_1",
+        claimId: "claim_demand",
+        factId: "fact_new",
+        sourceDocumentId: metadata.id,
+        stance: "supports",
+        sourceLocator: "page:1",
+        relevanceReason: "The new disclosure supports the demand Claim.",
+        freshness: "current"
+      })}\n`);
       await writeFile(
         join(root, "extracted", "documents", imported.documentId, "facts.jsonl"),
         `${JSON.stringify({
@@ -71,11 +81,7 @@ describe("generic company research acceptance workflow", () => {
           sourceDocumentId: metadata.id,
           sourceLocator: "page:1",
           extractionStatus: "reviewed",
-          eventId: "event_guidance",
-          affectedClaimIds: ["claim_demand"],
-          classificationHint: "strengthen",
-          materialityHint: "high",
-          evidenceLinkIds: ["evidence_1"]
+          eventId: "event_guidance"
         })}\n`
       );
       expect(await cli(["scan", root, "--baseline-id", "baseline_accepted", "--run-id", "run_acceptance"])).toBe(0);

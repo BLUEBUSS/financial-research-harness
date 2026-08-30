@@ -123,6 +123,29 @@ export const DeterministicMatchKindSchema = z.enum([
 export const AssessorKindSchema = z.enum(["deterministic", "codex_agent", "human_review"]);
 export const EventIdSchema = safeId;
 
+export const AssessorProvenanceSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("codex_agent"),
+    model: nonEmptyString,
+    schemaVersion: nonEmptyString,
+    promptVersion: nonEmptyString,
+    rulesetVersion: nonEmptyString
+  }),
+  z.object({
+    kind: z.literal("deterministic"),
+    schemaVersion: nonEmptyString,
+    rulesetVersion: nonEmptyString,
+    methodVersion: nonEmptyString
+  }),
+  z.object({
+    kind: z.literal("human_review"),
+    schemaVersion: nonEmptyString,
+    rulesetVersion: nonEmptyString,
+    reviewerId: nonEmptyString,
+    reviewReason: nonEmptyString
+  })
+]);
+
 export const InstrumentIdentitySchema = z.object({
   assetClass: InstrumentAssetClassSchema,
   symbol: nonEmptyString,
@@ -266,7 +289,14 @@ export const ResearchChangeSchema = z.object({
   materiality: MaterialitySchema,
   materialityReasons: z.array(nonEmptyString),
   evidenceLinks: z.array(nonEmptyString),
-  status: ChangeStatusSchema
+  status: ChangeStatusSchema,
+  provenance: z.object({
+    assessmentId: safeId,
+    deltaId: safeId,
+    assessor: AssessorProvenanceSchema,
+    ruleIds: z.array(safeId).min(1),
+    inputHash: sha256Hash
+  }).optional()
 });
 
 export const UpdateProposalSchema = z.object({
@@ -328,29 +358,6 @@ export const PreparedDeltaSchema = z.object({
   unresolvedReasons: z.array(nonEmptyString),
   inputHash: sha256Hash
 });
-
-export const AssessorProvenanceSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("codex_agent"),
-    model: nonEmptyString,
-    schemaVersion: nonEmptyString,
-    promptVersion: nonEmptyString,
-    rulesetVersion: nonEmptyString
-  }),
-  z.object({
-    kind: z.literal("deterministic"),
-    schemaVersion: nonEmptyString,
-    rulesetVersion: nonEmptyString,
-    methodVersion: nonEmptyString
-  }),
-  z.object({
-    kind: z.literal("human_review"),
-    schemaVersion: nonEmptyString,
-    rulesetVersion: nonEmptyString,
-    reviewerId: nonEmptyString,
-    reviewReason: nonEmptyString
-  })
-]);
 
 export const NewClaimCandidateSchema = z.object({
   title: nonEmptyString,

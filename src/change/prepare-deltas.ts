@@ -15,7 +15,7 @@ import { parseManifest } from "../project/manifest.js";
 import { assertSafeObjectId } from "../storage/object-store.js";
 import { groupByEvent } from "./group-events.js";
 
-type PreparedFact = Fact & { eventId?: string };
+export type PreparedFact = Fact & { eventId?: string };
 
 interface DocumentReadResult {
   documents: Map<string, SourceDocument>;
@@ -24,7 +24,7 @@ interface DocumentReadResult {
 
 export interface RunUnresolvedDiagnostic {
   deltaId?: string;
-  stage: "metadata" | "facts";
+  stage: "metadata" | "facts" | "matching" | "assessment";
   sourceDocumentId?: string;
   path: string;
   line?: number;
@@ -42,7 +42,7 @@ async function readAcceptedBaseline(projectRoot: string, baselineId?: string) {
   return baseline;
 }
 
-async function readDocuments(projectRoot: string): Promise<DocumentReadResult> {
+export async function readPreparedDocuments(projectRoot: string): Promise<DocumentReadResult> {
   const root = join(projectRoot, "extracted", "documents");
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   const documents = new Map<string, SourceDocument>();
@@ -66,7 +66,7 @@ async function readDocuments(projectRoot: string): Promise<DocumentReadResult> {
   return { documents, issues };
 }
 
-async function readFacts(projectRoot: string): Promise<{ facts: PreparedFact[]; issues: RunUnresolvedDiagnostic[] }> {
+export async function readPreparedFacts(projectRoot: string): Promise<{ facts: PreparedFact[]; issues: RunUnresolvedDiagnostic[] }> {
   const root = join(projectRoot, "extracted", "documents");
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   const facts: PreparedFact[] = [];
@@ -128,8 +128,8 @@ export async function prepareChangeRun(input: {
   baselineId?: string;
 }): Promise<PreparedChangeRun> {
   const baseline = await readAcceptedBaseline(input.projectRoot, input.baselineId);
-  const documentResult = await readDocuments(input.projectRoot);
-  const factResult = await readFacts(input.projectRoot);
+  const documentResult = await readPreparedDocuments(input.projectRoot);
+  const factResult = await readPreparedFacts(input.projectRoot);
   const newFacts = factResult.facts.filter((fact) => !baseline.factIds.includes(fact.id));
   const groups = groupByEvent(newFacts, (sourceDocumentId) => documentResult.documents.get(sourceDocumentId)?.upstreamSourceId);
   const deltas: PreparedDelta[] = [];
