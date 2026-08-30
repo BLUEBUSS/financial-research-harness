@@ -31,4 +31,34 @@ describe("unresolved change store", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("rejects unsafe project, run, delta, fact, and source identifiers", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-unresolved-ids-"));
+    const record = {
+      id: "unresolved_delta_1",
+      deltaId: "delta_1",
+      projectId: "project_acme",
+      runId: "run_1",
+      factIds: ["fact_1"],
+      sourceDocumentIds: ["doc_1"],
+      reasons: ["unresolved"],
+      status: "unresolved" as const,
+      createdAt: "2026-08-30T00:00:00Z"
+    };
+
+    try {
+      const store = new UnresolvedStore({ root });
+      for (const invalid of [
+        { projectId: "../project" },
+        { runId: "../run" },
+        { deltaId: "../delta" },
+        { factIds: ["../fact"] },
+        { sourceDocumentIds: ["../source"] }
+      ]) {
+        await expect(store.append({ ...record, ...invalid }, "# Unresolved\n")).rejects.toThrow(/identifier|safe|path/i);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -3,6 +3,7 @@ import { z } from "zod";
 const nonEmptyString = z.string().min(1);
 const safeId = nonEmptyString.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "must be a safe identifier");
 const sha256Hash = z.string().regex(/^[0-9a-f]{64}$/i, "must be a SHA-256 hex digest");
+export const SafeIdentifierSchema = safeId;
 
 export const SafeRelativePathSchema = nonEmptyString.refine(
   (value) => {

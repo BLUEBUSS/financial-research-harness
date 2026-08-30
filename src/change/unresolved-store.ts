@@ -1,17 +1,17 @@
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { SafeRelativePathSchema } from "../domain/schemas.js";
+import { SafeIdentifierSchema, SafeRelativePathSchema } from "../domain/schemas.js";
 import { parseMarkdownObject, serializeMarkdownObject } from "../storage/markdown-object.js";
 import { assertSafeObjectId } from "../storage/object-store.js";
 
 const UnresolvedChangeSchema = z.object({
-  id: z.string().min(1),
-  deltaId: z.string().min(1),
-  projectId: z.string().min(1),
-  runId: z.string().min(1),
-  factIds: z.array(z.string().min(1)),
-  sourceDocumentIds: z.array(z.string().min(1)),
+  id: SafeIdentifierSchema,
+  deltaId: SafeIdentifierSchema,
+  projectId: SafeIdentifierSchema,
+  runId: SafeIdentifierSchema,
+  factIds: z.array(SafeIdentifierSchema),
+  sourceDocumentIds: z.array(SafeIdentifierSchema),
   reasons: z.array(z.string().min(1)).min(1),
   status: z.literal("unresolved"),
   createdAt: z.string().min(1)

@@ -60,6 +60,7 @@ export function matchPreparedDelta(input: RuleMatcherInput): RuleMatcherResult {
   const factsById = new Map(input.facts.map((fact) => [fact.id, fact]));
   const claimsById = new Map(input.claims.map((claim) => [claim.id, claim]));
   const documentsById = new Map(input.documents.map((document) => [document.id, document]));
+  const matchedEvidenceLinkIds = new Set<string>();
 
   for (const evidence of input.evidenceLinks) {
     if (!evidence.factId || !factIds.has(evidence.factId) || !sourceDocumentIds.has(evidence.sourceDocumentId)) continue;
@@ -67,8 +68,10 @@ export function matchPreparedDelta(input: RuleMatcherInput): RuleMatcherResult {
     const claim = claimsById.get(evidence.claimId);
     const document = documentsById.get(evidence.sourceDocumentId);
     if (!fact || !claim || !document || !claim.evidenceLinks.includes(evidence.id)) continue;
+    if (["archived", "invalidated"].includes(claim.status)) continue;
     if (fact.sourceLocator !== evidence.sourceLocator) continue;
     candidateClaimIds.add(claim.id);
+    matchedEvidenceLinkIds.add(evidence.id);
     matches.push({
       kind: "evidence_link",
       objectId: evidence.id,
@@ -78,20 +81,44 @@ export function matchPreparedDelta(input: RuleMatcherInput): RuleMatcherResult {
     });
   }
 
-  const relationshipIds = input.relationshipIds ?? input.relationships
-    .filter((relationship) => relationship.evidenceLinks.some((id) => input.delta.deterministicMatches.some((match) => match.objectId === id)))
-    .map((relationship) => relationship.id);
+  const explicitRelationshipIds = new Set(
+    (input.relationshipIds ?? []).filter((id) => input.relationships.some((relationship) => relationship.id === id))
+  );
+  const derivedRelationships = input.relationships.filter((relationship) =>
+    relationship.evidenceLinks.some((id) => matchedEvidenceLinkIds.has(id))
+  );
+  const resolvedRelationships = [...new Map(
+    [...derivedRelationships, ...input.relationships.filter((relationship) => explicitRelationshipIds.has(relationship.id))]
+      .map((relationship) => [relationship.id, relationship])
+  ).values()];
+  const relationshipIds = resolvedRelationships.map((relationship) => relationship.id);
+  for (const relationship of resolvedRelationships) {
+    matches.push({
+      kind: "relationship",
+      objectId: relationship.id,
+      factIds: input.delta.factIds,
+      relationshipIds: [relationship.id],
+      reason: matchedEvidenceLinkIds.size > 0
+        ? `Relationship ${relationship.id} is linked through a matched EvidenceLink.`
+        : `Relationship ${relationship.id} was explicitly selected from the project state.`
+    });
+  }
   const eventTypes = input.eventTypes ?? [];
   let materialityFloor: Materiality = "low";
   for (const watchpoint of input.watchpoints) {
     if (!watchpointMatches(watchpoint, input, relationshipIds, eventTypes)) continue;
     candidateWatchpointIds.add(watchpoint.id);
+    const eligibleClaimIds = watchpoint.relatedClaimIds.filter((id) => {
+      const claim = claimsById.get(id);
+      return Boolean(claim && !["archived", "invalidated"].includes(claim.status));
+    });
+    for (const claimId of eligibleClaimIds) candidateClaimIds.add(claimId);
     if (watchpoint.kind === "invalidation") materialityFloor = "critical";
     matches.push({
       kind: "watchpoint",
       objectId: watchpoint.id,
       factIds: input.delta.factIds,
-      claimIds: watchpoint.relatedClaimIds.length > 0 ? watchpoint.relatedClaimIds : undefined,
+      claimIds: eligibleClaimIds.length > 0 ? eligibleClaimIds : undefined,
       watchpointIds: [watchpoint.id],
       reason: `Watchpoint ${watchpoint.id} matched entity, predicate, event, or relationship criteria.`,
       materialityFloor: watchpoint.kind === "invalidation" ? "critical" : undefined

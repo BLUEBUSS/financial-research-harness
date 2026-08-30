@@ -94,6 +94,40 @@ describe("deterministic rule matcher", () => {
     expect(result.unresolvedReasons).toEqual([]);
   });
 
+  it("adds eligible related Claims from a Watchpoint and excludes archived or invalidated Claims", () => {
+    const watchpoint: Watchpoint = {
+      id: "watchpoint_demand",
+      title: "Demand monitor",
+      description: "Monitor demand growth.",
+      relatedClaimIds: ["claim_demand"],
+      kind: "monitor",
+      match: { predicates: ["demand_growth"] },
+      status: "active"
+    };
+    const matched = matchPreparedDelta({
+      delta: delta(),
+      facts: [fact],
+      claims: [claim],
+      evidenceLinks: [],
+      relationships: [],
+      watchpoints: [watchpoint],
+      documents: [document]
+    });
+    expect(matched.candidateClaimIds).toEqual(["claim_demand"]);
+    for (const status of ["archived", "invalidated"] as const) {
+      const excluded = matchPreparedDelta({
+        delta: delta(),
+        facts: [fact],
+        claims: [{ ...claim, status }],
+        evidenceLinks: [],
+        relationships: [],
+        watchpoints: [watchpoint],
+        documents: [document]
+      });
+      expect(excluded.candidateClaimIds).toEqual([]);
+    }
+  });
+
   it("matches a structured Watchpoint by entity, predicate, event, and relationship", () => {
     const watchpoint: Watchpoint = {
       id: "watchpoint_demand",
@@ -124,6 +158,30 @@ describe("deterministic rule matcher", () => {
 
     expect(result.candidateWatchpointIds).toEqual(["watchpoint_demand"]);
     expect(result.matches.some((match) => match.kind === "watchpoint")).toBe(true);
+  });
+
+  it("derives a Relationship match from an EvidenceLink without prefilled relationship ids", () => {
+    const relationshipWithEvidence = { ...relationship, evidenceLinks: ["evidence_1"] };
+    const watchpoint: Watchpoint = {
+      id: "watchpoint_relationship",
+      title: "Customer signal",
+      description: "Watch customer evidence.",
+      relatedClaimIds: ["claim_demand"],
+      match: { relationshipIds: ["relationship_1"] },
+      status: "active"
+    };
+    const result = matchPreparedDelta({
+      delta: delta(),
+      facts: [fact],
+      claims: [claim],
+      evidenceLinks: [evidence],
+      relationships: [relationshipWithEvidence],
+      watchpoints: [watchpoint],
+      documents: [document]
+    });
+
+    expect(result.matches.some((match) => match.kind === "relationship" && match.objectId === "relationship_1")).toBe(true);
+    expect(result.candidateWatchpointIds).toEqual(["watchpoint_relationship"]);
   });
 
   it("sets a critical floor for an invalidation Watchpoint", () => {
