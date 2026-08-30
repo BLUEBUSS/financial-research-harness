@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { PermissionFlag } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { writeParsedArtifacts, readParsedArtifacts } from "./artifact-store.js";
 import { parsePdfDocument } from "./pdf-parser.js";
 
@@ -51,5 +52,36 @@ describe("generic deterministic PDF parser", () => {
     expect(result.artifacts).toEqual([]);
     expect(`${result.warnings.join(" ")} ${result.diagnostics.join(" ")}`).toMatch(/encrypted|restricted|malformed/i);
     expect(JSON.stringify(result.summary)).not.toContain("encrypted synthetic marker");
+  });
+
+  it("detects a valid blank page through the real PDF.js text path", async () => {
+    const bytes = await readFile(resolve("fixtures/parsing/sample-blank.pdf"));
+    const result = await parsePdfDocument({ sourceDocumentId: "doc_blank", sourceClass: "primary", sourceHash, bytes, parserVersion: "pdf-v1" });
+    expect(result.artifacts).toEqual([]);
+    expect(result.diagnostics).toContain("image-only-or-empty-pdf");
+    expect(result.summary.pages).toBe(1);
+  });
+
+  it("fails closed before page extraction when PDF permissions exclude text copy", async () => {
+    let pageCalls = 0;
+    const loader = () => ({
+      promise: Promise.resolve({
+        numPages: 1,
+        getPermissions: async () => [PermissionFlag.PRINT],
+        getPage: async () => { pageCalls += 1; throw new Error("must not read page"); }
+      }),
+      destroy: async () => undefined
+    });
+    const result = await parsePdfDocument({ sourceDocumentId: "doc_restricted", sourceClass: "primary", sourceHash, bytes: new Uint8Array(), parserVersion: "pdf-v1", loader });
+    expect(result.artifacts).toEqual([]);
+    expect(result.diagnostics).toContain("restricted-pdf");
+    expect(pageCalls).toBe(0);
+  });
+
+  it("maps password and permission loader failures to explicit diagnostics", async () => {
+    const passwordLoader = () => ({ promise: Promise.reject(Object.assign(new Error("private password"), { name: "PasswordException" })), destroy: async () => undefined });
+    const permissionLoader = () => ({ promise: Promise.resolve({ numPages: 1, getPermissions: async () => { throw new Error("permission read failed"); }, getPage: async () => { throw new Error("must not read page"); } }), destroy: async () => undefined });
+    await expect(parsePdfDocument({ sourceDocumentId: "doc_password", sourceClass: "primary", sourceHash, bytes: new Uint8Array(), parserVersion: "pdf-v1", loader: passwordLoader })).resolves.toMatchObject({ diagnostics: ["encrypted-or-restricted-pdf"], artifacts: [] });
+    await expect(parsePdfDocument({ sourceDocumentId: "doc_permission_error", sourceClass: "primary", sourceHash, bytes: new Uint8Array(), parserVersion: "pdf-v1", loader: permissionLoader })).resolves.toMatchObject({ diagnostics: ["restricted-pdf"], artifacts: [] });
   });
 });

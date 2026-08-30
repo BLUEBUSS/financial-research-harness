@@ -1,5 +1,9 @@
 import { load } from "cheerio";
+import { ParsedArtifactSchema } from "../domain/schemas.js";
 import type { ParserInput, ParserResult } from "./parser-result.js";
+
+const MAX_SCALE = 10_000;
+const MAX_DECIMAL_DIGITS = 10_000;
 
 function localName(element: unknown): string {
   const tagName = typeof element === "object" && element !== null && "tagName" in element && typeof element.tagName === "string"
@@ -24,14 +28,72 @@ function parsePeriod(document: ReturnType<typeof load>, context: Parameters<Retu
   return start && end ? { kind: "start_end", start, end } : undefined;
 }
 
-function parseNumber(raw: string, sign: string | undefined, scale: number): number | undefined {
-  const normalized = raw.replace(/,/gu, "").trim();
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/u.test(normalized)) return undefined;
-  const value = Number(normalized);
-  if (!Number.isFinite(value)) return undefined;
-  const signed = sign === "-" ? -Math.abs(value) : sign === "+" ? Math.abs(value) : value;
-  const scaled = signed * (10 ** scale);
-  return Number.isFinite(scaled) ? scaled : undefined;
+function parseBoundedInteger(value: string | undefined, label: string): number {
+  if (value === undefined) return 0;
+  if (!/^[+-]?\d+$/u.test(value)) throw new Error(`invalid ${label}`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || Math.abs(parsed) > MAX_SCALE) throw new Error(`decimal overflow in ${label}`);
+  return parsed;
+}
+
+function validateDecimals(value: string | undefined): void {
+  if (value !== undefined && value !== "INF" && !/^-?\d+$/u.test(value)) throw new Error("invalid decimals");
+}
+
+function normalizeRawNumber(raw: string, format: string | undefined): { digits: string; fractionDigits: number; negative: boolean } {
+  const trimmed = raw.trim();
+  const negative = trimmed.startsWith("-");
+  const unsigned = trimmed.replace(/^[+-]/u, "");
+  const isNumDotDecimal = format === undefined || format === "ixt:numdotdecimal" || format === "numdotdecimal";
+  if (!isNumDotDecimal) throw new Error("unsupported transformation format");
+  if (format !== undefined && !isNumDotDecimal) throw new Error("unsupported transformation format");
+  if (unsigned.includes(",")) {
+    if (format !== undefined || !/^\d{1,3}(,\d{3})*(?:\.\d+)?$/u.test(unsigned)) throw new Error("malformed decimal lexical value");
+  } else if (!/^\d+(?:\.\d+)?$/u.test(unsigned)) {
+    throw new Error("malformed decimal lexical value");
+  }
+  const withoutCommas = unsigned.replace(/,/gu, "");
+  const [integer, fraction = ""] = withoutCommas.split(".");
+  const digits = `${integer}${fraction}`.replace(/^0+(?=\d)/u, "");
+  return { digits, fractionDigits: fraction.length, negative };
+}
+
+function applyDecimalScale(raw: string, format: string | undefined, sign: string | undefined, scale: number): { value: string; sign: "positive" | "negative" } {
+  if (sign !== undefined && sign !== "-" && sign !== "+") throw new Error("invalid sign");
+  const parsed = normalizeRawNumber(raw, format);
+  const isZero = /^0+$/u.test(parsed.digits);
+  const negative = !isZero && (sign === "-" || (sign === undefined && parsed.negative));
+  const decimalPosition = parsed.digits.length - parsed.fractionDigits + scale;
+  if (Math.abs(decimalPosition) > MAX_DECIMAL_DIGITS || parsed.digits.length + Math.abs(scale) > MAX_DECIMAL_DIGITS) throw new Error("decimal overflow");
+  let integer: string;
+  let fraction: string;
+  if (decimalPosition <= 0) {
+    integer = "0";
+    fraction = `${"0".repeat(-decimalPosition)}${parsed.digits}`;
+  } else if (decimalPosition >= parsed.digits.length) {
+    integer = `${parsed.digits}${"0".repeat(decimalPosition - parsed.digits.length)}`;
+    fraction = "";
+  } else {
+    integer = parsed.digits.slice(0, decimalPosition);
+    fraction = parsed.digits.slice(decimalPosition);
+  }
+  integer = integer.replace(/^0+(?=\d)/u, "");
+  fraction = fraction.replace(/0+$/u, "");
+  const value = fraction ? `${integer}.${fraction}` : integer;
+  return { value: negative ? `-${value}` : value, sign: negative ? "negative" : "positive" };
+}
+
+function parseUnit(document: ReturnType<typeof load>, element: Parameters<ReturnType<typeof load>>[0]): string | undefined {
+  const divide = document(element).find("*").toArray().find((child) => localName(child) === "divide");
+  if (divide) {
+    const numerator = document(divide).find("*").toArray().find((child) => localName(child) === "unitnumerator");
+    const denominator = document(divide).find("*").toArray().find((child) => localName(child) === "unitdenominator");
+    const numeratorMeasure = numerator ? childText(document, numerator, "measure") : undefined;
+    const denominatorMeasure = denominator ? childText(document, denominator, "measure") : undefined;
+    return numeratorMeasure && denominatorMeasure ? `${numeratorMeasure}/${denominatorMeasure}` : undefined;
+  }
+  const measures = document(element).find("*").toArray().filter((child) => localName(child) === "measure").map((child) => document(child).text().trim()).filter(Boolean);
+  return measures.length === 1 ? measures[0] : undefined;
 }
 
 export function parseInlineXbrl(input: ParserInput & { html: string }): ParserResult {
@@ -50,12 +112,21 @@ export function parseInlineXbrl(input: ParserInput & { html: string }): ParserRe
       const id = document(element).attr("id");
       const period = parsePeriod(document, element);
       if (id && period) contexts.set(id, { period });
-      else if (id) warnings.push(`malformed context ${id}`);
+      else if (id) {
+        const message = `malformed context ${id}`;
+        warnings.push(message);
+        diagnostics.push(message);
+      }
     }
     if (name === "unit") {
       const id = document(element).attr("id");
-      const measure = childText(document, element, "measure");
+      const measure = parseUnit(document, element);
       if (id && measure) units.set(id, measure);
+      else if (id) {
+        const message = `malformed unit ${id}`;
+        warnings.push(message);
+        diagnostics.push(message);
+      }
     }
   });
 
@@ -73,47 +144,52 @@ export function parseInlineXbrl(input: ParserInput & { html: string }): ParserRe
     if (name !== "nonfraction") return;
     const concept = document(element).attr("name");
     const contextId = document(element).attr("contextref");
+    const unitRef = document(element).attr("unitref");
     const context = contextId ? contexts.get(contextId) : undefined;
-    const raw = document(element).text().trim();
-    const scaleText = document(element).attr("scale");
-    const scale = scaleText === undefined ? 0 : Number(scaleText);
-    const value = parseNumber(raw, document(element).attr("sign"), Number.isInteger(scale) ? scale : Number.NaN);
-    if (!concept || !contextId || !context || value === undefined || !Number.isInteger(scale)) {
+    try {
+      if (!concept || !contextId || !context || !unitRef || !units.has(unitRef)) throw new Error("missing or unknown unit/context");
+      const format = document(element).attr("format");
+      const scale = parseBoundedInteger(document(element).attr("scale"), "scale");
+      const decimals = document(element).attr("decimals");
+      validateDecimals(decimals);
+      const parsed = applyDecimalScale(document(element).text(), format, document(element).attr("sign"), scale);
+      const key = `${concept}|${contextId}|${JSON.stringify(context.period)}`;
+      const occurrence = (occurrences.get(key) ?? 0) + 1;
+      occurrences.set(key, occurrence);
+      if (occurrence > 1) {
+        duplicateFacts += 1;
+        const message = `duplicate Inline XBRL fact ${concept} in ${contextId}`;
+        warnings.push(message);
+        diagnostics.push(message);
+      }
+      const candidate = {
+        kind: "xbrl_fact" as const,
+        id: `artifact_xbrl_${artifacts.length + 1}`,
+        sourceDocumentId: input.sourceDocumentId,
+        sourceHash: input.sourceHash,
+        sourceClass: input.sourceClass,
+        concept,
+        normalizedValue: parsed.value,
+        sign: parsed.sign,
+        scale,
+        ...(decimals !== undefined ? { decimals } : {}),
+        contextId,
+        unit: units.get(unitRef),
+        period: context.period,
+        locator: { sourceHash: input.sourceHash, concept, contextId, occurrence },
+        parserName: "inline-xbrl",
+        parserVersion: input.parserVersion,
+        warnings: []
+      };
+      const checked = ParsedArtifactSchema.safeParse(candidate);
+      if (!checked.success) throw new Error("parsed artifact schema validation failed");
+      artifacts.push(checked.data);
+    } catch (error) {
       malformedFacts += 1;
-      const message = `malformed Inline XBRL numeric fact ${concept ?? "unknown"}`;
-      warnings.push(message);
-      diagnostics.push(message);
-      return;
-    }
-    const key = `${concept}|${contextId}|${JSON.stringify(context.period)}`;
-    const occurrence = (occurrences.get(key) ?? 0) + 1;
-    occurrences.set(key, occurrence);
-    if (occurrence > 1) {
-      duplicateFacts += 1;
-      const message = `duplicate Inline XBRL fact ${concept} in ${contextId}`;
+      const message = `malformed Inline XBRL numeric fact ${concept ?? "unknown"}: ${error instanceof Error ? error.message : "invalid value"}`;
       warnings.push(message);
       diagnostics.push(message);
     }
-    const sign = document(element).attr("sign") === "-" || value < 0 ? "negative" : "positive";
-    artifacts.push({
-      kind: "xbrl_fact",
-      id: `artifact_xbrl_${artifacts.length + 1}`,
-      sourceDocumentId: input.sourceDocumentId,
-      sourceHash: input.sourceHash,
-      sourceClass: input.sourceClass,
-      concept,
-      normalizedValue: value,
-      sign,
-      scale,
-      decimals: document(element).attr("decimals") ?? undefined,
-      contextId,
-      unit: document(element).attr("unitref") ? units.get(document(element).attr("unitref")!) : undefined,
-      period: context.period,
-      locator: { sourceHash: input.sourceHash, concept, contextId, occurrence },
-      parserName: "inline-xbrl",
-      parserVersion: input.parserVersion,
-      warnings: []
-    });
   });
 
   return {

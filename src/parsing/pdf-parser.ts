@@ -1,5 +1,27 @@
-import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { getDocument, PermissionFlag } from "pdfjs-dist/legacy/build/pdf.mjs";
 import type { ParserInput, ParserResult } from "./parser-result.js";
+
+interface PdfPageLike {
+  getTextContent: () => Promise<{ items: Array<{ str?: string }> }>;
+  cleanup?: () => void;
+}
+
+interface PdfDocumentLike {
+  numPages: number;
+  getPermissions?: () => Promise<number[] | null>;
+  getPage: (pageNumber: number) => Promise<PdfPageLike>;
+}
+
+interface PdfLoadingTaskLike {
+  promise: Promise<PdfDocumentLike>;
+  destroy: () => Promise<void>;
+}
+
+export type PdfLoader = (input: { data: Uint8Array; useSystemFonts: boolean; verbosity: number }) => PdfLoadingTaskLike;
+export interface PdfParseInput extends ParserInput {
+  bytes: Uint8Array;
+  loader?: PdfLoader;
+}
 
 export interface PdfParseSummary {
   pages: number;
@@ -38,15 +60,29 @@ function failureFor(error: unknown): { warning: string; diagnostic: string } {
   return { warning: "malformed-pdf", diagnostic: "malformed-pdf" };
 }
 
-export async function parsePdfDocument(input: ParserInput & { bytes: Uint8Array }): Promise<PdfParseResult> {
-  let document: Awaited<ReturnType<typeof getDocument>>["promise"] extends Promise<infer T> ? T : never;
-  let loadingTask: ReturnType<typeof getDocument> | undefined;
+export async function parsePdfDocument(input: PdfParseInput): Promise<PdfParseResult> {
+  let document: PdfDocumentLike;
+  let loadingTask: PdfLoadingTaskLike | undefined;
   try {
-    loadingTask = getDocument({ data: new Uint8Array(input.bytes), useSystemFonts: false, verbosity: 0 });
+    const loader = input.loader ?? getDocument as unknown as PdfLoader;
+    loadingTask = loader({ data: new Uint8Array(input.bytes), useSystemFonts: false, verbosity: 0 });
     document = await loadingTask.promise;
   } catch (error) {
     const failure = failureFor(error);
     return emptyResult(input, [failure.warning], [failure.diagnostic]);
+  }
+
+  try {
+    const permissions = await document.getPermissions?.();
+    if (permissions && !permissions.includes(PermissionFlag.COPY)) {
+      await loadingTask?.destroy();
+      loadingTask = undefined;
+      return emptyResult(input, ["restricted-pdf"], ["restricted-pdf"], document.numPages);
+    }
+  } catch {
+    await loadingTask?.destroy();
+    loadingTask = undefined;
+    return emptyResult(input, ["restricted-pdf"], ["restricted-pdf"], document.numPages);
   }
 
   const artifacts: ParserResult["artifacts"] = [];
@@ -75,7 +111,7 @@ export async function parsePdfDocument(input: ParserInput & { bytes: Uint8Array 
         parserVersion: input.parserVersion,
         warnings: []
       });
-      page.cleanup();
+      page.cleanup?.();
     }
   } catch (error) {
     const failure = failureFor(error);

@@ -263,7 +263,7 @@ const ParsedArtifactVariantSchema = z.discriminatedUnion("kind", [
     kind: z.literal("xbrl_fact"),
     ...ArtifactCommonSchema,
     concept: nonEmptyString,
-    normalizedValue: JsonSafeValueSchema,
+    normalizedValue: z.string().regex(/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/, "must be a canonical decimal string"),
     sign: z.enum(["positive", "negative"]).optional(),
     scale: z.number().int().optional(),
     decimals: nonEmptyString.optional(),

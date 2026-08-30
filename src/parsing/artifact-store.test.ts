@@ -42,7 +42,7 @@ const artifacts: ParsedArtifact[] = [
     sourceHash,
     sourceClass: "primary",
     concept: "us-gaap:Revenue",
-    normalizedValue: 100,
+    normalizedValue: "100",
     contextId: "ctx_1",
     unit: "USD",
     period: { kind: "instant", instant: "2025-01-26" },

@@ -11,9 +11,9 @@ describe("generic deterministic Inline XBRL parser", () => {
     const result = parseInlineXbrl({ sourceDocumentId: "doc_xbrl", sourceClass: "primary", sourceHash, html, parserVersion: "xbrl-v1" });
     const facts = result.artifacts.filter((artifact) => artifact.kind === "xbrl_fact");
     expect(facts).toHaveLength(3);
-    expect(facts[0]).toMatchObject({ concept: "ex:Revenue", normalizedValue: 1500, unit: "iso4217:USD", contextId: "ctx_duration", scale: 3, decimals: "-3", period: { kind: "start_end", start: "2025-01-01", end: "2025-03-31" }, locator: { occurrence: 1 } });
+    expect(facts[0]).toMatchObject({ concept: "ex:Revenue", normalizedValue: "1500", unit: "iso4217:USD", contextId: "ctx_duration", scale: 3, decimals: "-3", period: { kind: "start_end", start: "2025-01-01", end: "2025-03-31" }, locator: { occurrence: 1 } });
     expect(facts[1]).toMatchObject({ concept: "ex:Revenue", locator: { occurrence: 2 } });
-    expect(facts[2]).toMatchObject({ concept: "ex:Liability", normalizedValue: -2, sign: "negative", contextId: "ctx_instant", period: { kind: "instant", instant: "2025-03-31" } });
+    expect(facts[2]).toMatchObject({ concept: "ex:Liability", normalizedValue: "-2", sign: "negative", contextId: "ctx_instant", period: { kind: "instant", instant: "2025-03-31" } });
     expect(result.warnings.join(" ")).toMatch(/duplicate|malformed|unsupported/i);
     expect(result.coverage).toMatchObject({ facts: 3, duplicateFacts: 1, malformedFacts: 1, unsupportedFacts: 1 });
   });
@@ -24,5 +24,61 @@ describe("generic deterministic Inline XBRL parser", () => {
     const first = parseInlineXbrl(input);
     expect(parseInlineXbrl(input)).toEqual(first);
     expect(first.artifacts.some((artifact) => "claim" in artifact || "materiality" in artifact || "direction" in artifact)).toBe(false);
+  });
+
+  it("preserves arbitrary-precision decimal values and canonicalizes scale and negative zero", () => {
+    const html = `<html><body>
+      <xbrli:context id="c"><xbrli:period><xbrli:instant>2025-01-01</xbrli:instant></xbrli:period></xbrli:context>
+      <xbrli:unit id="u"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+      <ix:nonFraction name="ex:Large" contextRef="c" unitRef="u">9007199254740993</ix:nonFraction>
+      <ix:nonFraction name="ex:Scaled" contextRef="c" unitRef="u" scale="-2">123.45</ix:nonFraction>
+      <ix:nonFraction name="ex:Zero" contextRef="c" unitRef="u" sign="-">0.00</ix:nonFraction>
+    </body></html>`;
+    const result = parseInlineXbrl({ sourceDocumentId: "doc_precision", sourceClass: "primary", sourceHash, html, parserVersion: "xbrl-v1" });
+    expect(result.artifacts.map((artifact) => artifact.kind === "xbrl_fact" ? artifact.normalizedValue : undefined)).toEqual(["9007199254740993", "1.2345", "0"]);
+  });
+
+  it("rejects missing or unknown units, unsupported transformations, invalid sign/scale/decimals, and malformed values", () => {
+    const html = `<html><body>
+      <xbrli:context id="c"><xbrli:period><xbrli:instant>2025-01-01</xbrli:instant></xbrli:period></xbrli:context>
+      <xbrli:unit id="u"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+      <ix:nonFraction name="ex:MissingUnit" contextRef="c">1</ix:nonFraction>
+      <ix:nonFraction name="ex:UnknownUnit" contextRef="c" unitRef="missing">1</ix:nonFraction>
+      <ix:nonFraction name="ex:Format" contextRef="c" unitRef="u" format="ixt:unknown">1,5</ix:nonFraction>
+      <ix:nonFraction name="ex:Sign" contextRef="c" unitRef="u" sign="sideways">1</ix:nonFraction>
+      <ix:nonFraction name="ex:Scale" contextRef="c" unitRef="u" scale="">1</ix:nonFraction>
+      <ix:nonFraction name="ex:Decimals" contextRef="c" unitRef="u" decimals="abc">1</ix:nonFraction>
+      <ix:nonFraction name="ex:Malformed" contextRef="c" unitRef="u">1,5</ix:nonFraction>
+    </body></html>`;
+    const result = parseInlineXbrl({ sourceDocumentId: "doc_invalid", sourceClass: "primary", sourceHash, html, parserVersion: "xbrl-v1" });
+    expect(result.artifacts).toEqual([]);
+    expect(result.coverage).toMatchObject({ facts: 0, malformedFacts: 7 });
+    expect(result.diagnostics.join(" ")).toMatch(/unit|format|sign|scale|decimal|malformed/i);
+  });
+
+  it("canonicalizes a supported divide unit and rejects numeric overflow", () => {
+    const html = `<html><body>
+      <xbrli:context id="c"><xbrli:period><xbrli:instant>2025-01-01</xbrli:instant></xbrli:period></xbrli:context>
+      <xbrli:unit id="rate"><xbrli:divide><xbrli:unitNumerator><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unitNumerator><xbrli:unitDenominator><xbrli:measure>xbrli:shares</xbrli:measure></xbrli:unitDenominator></xbrli:divide></xbrli:unit>
+      <ix:nonFraction name="ex:Rate" contextRef="c" unitRef="rate" format="ixt:numdotdecimal">1.25</ix:nonFraction>
+      <ix:nonFraction name="ex:TooLarge" contextRef="c" unitRef="rate" scale="100000">1</ix:nonFraction>
+    </body></html>`;
+    const result = parseInlineXbrl({ sourceDocumentId: "doc_units", sourceClass: "primary", sourceHash, html, parserVersion: "xbrl-v1" });
+    expect(result.artifacts).toHaveLength(1);
+    expect(result.artifacts[0]).toMatchObject({ unit: "iso4217:USD/xbrli:shares", normalizedValue: "1.25" });
+    expect(result.diagnostics.join(" ")).toMatch(/overflow/i);
+  });
+
+  it("supports the common num-dot-decimal transformation but does not guess European decimals", () => {
+    const html = `<html><body>
+      <xbrli:context id="c"><xbrli:period><xbrli:instant>2025-01-01</xbrli:instant></xbrli:period></xbrli:context>
+      <xbrli:unit id="u"><xbrli:measure>USD</xbrli:measure></xbrli:unit>
+      <ix:nonFraction name="ex:Valid" contextRef="c" unitRef="u" format="ixt:numdotdecimal">1.50</ix:nonFraction>
+      <ix:nonFraction name="ex:European" contextRef="c" unitRef="u" format="ixt:numdotdecimal">1,50</ix:nonFraction>
+    </body></html>`;
+    const result = parseInlineXbrl({ sourceDocumentId: "doc_format", sourceClass: "primary", sourceHash, html, parserVersion: "xbrl-v1" });
+    expect(result.artifacts).toHaveLength(1);
+    expect(result.artifacts[0]).toMatchObject({ concept: "ex:Valid", normalizedValue: "1.5" });
+    expect(result.diagnostics.join(" ")).toMatch(/malformed|format/i);
   });
 });
