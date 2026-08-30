@@ -1,10 +1,12 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { stringify } from "yaml";
 import type { ZodType } from "zod";
 import type { Baseline } from "../domain/types.js";
 import { BaselineSchema } from "../domain/schemas.js";
 import { assertSafeObjectId } from "./object-store.js";
+import { parseManifest } from "../project/manifest.js";
 
 export interface StoredBaseline {
   object: Baseline;
@@ -47,6 +49,19 @@ export class BaselineStore {
     await atomicWrite(jsonPath, `${JSON.stringify(validated, null, 2)}\n`);
     await atomicWrite(summaryPath, summary);
     return { object: validated, summary };
+  }
+
+  async writeAccepted(baseline: Baseline, summary: string): Promise<StoredBaseline> {
+    const stored = await this.write(baseline, summary);
+    const manifestPath = join(this.root, "research-project.yaml");
+    const manifest = parseManifest(await readFile(manifestPath, "utf8"));
+    const updatedManifest = {
+      ...manifest,
+      acceptedBaselineId: stored.object.id,
+      updatedAt: stored.object.acceptedAt
+    };
+    await atomicWrite(manifestPath, stringify(updatedManifest));
+    return stored;
   }
 
   async read(id: string): Promise<StoredBaseline> {

@@ -139,7 +139,7 @@ export class ProposalStore {
       });
       await claims.write(updatedClaim, storedTarget.body);
       next = { ...next, after: updatedClaim };
-      await new BaselineStore({ root: this.input.root }).write(
+      await new BaselineStore({ root: this.input.root }).writeAccepted(
         await readProjectBaselineSnapshot(
           this.input.root,
           this.input.projectId,

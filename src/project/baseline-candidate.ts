@@ -92,7 +92,7 @@ export async function promoteBaselineCandidate(input: {
   const manifestPath = join(input.projectRoot, "research-project.yaml");
   const manifest = parseManifest(await readFile(manifestPath, "utf8"));
   const acceptedAt = input.now ?? new Date().toISOString();
-  await new BaselineStore({ root: input.projectRoot }).write(
+  await new BaselineStore({ root: input.projectRoot }).writeAccepted(
     {
       id: candidateId,
       projectId: manifest.id,

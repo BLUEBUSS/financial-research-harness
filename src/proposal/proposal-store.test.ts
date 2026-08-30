@@ -1,10 +1,13 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ClaimSchema, RelationshipSchema, WatchpointSchema, type Claim, type UpdateProposal } from "../domain/schemas.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 import { BaselineStore } from "../storage/baseline-store.js";
+import { buildBaselineCandidate, promoteBaselineCandidate } from "../project/baseline-candidate.js";
+import { initializeProject } from "../project/initialize.js";
+import { parseManifest } from "../project/manifest.js";
 import { ProposalStore } from "./proposal-store.js";
 
 const makeClaim = (): Claim => ({
@@ -25,6 +28,19 @@ const makeClaim = (): Claim => ({
 
 async function setup() {
   const root = await mkdtemp(join(tmpdir(), "research-proposal-"));
+  await initializeProject({
+    root,
+    id: "project_acme",
+    name: "Acme Research",
+    primaryEntity: {
+      id: "entity_acme",
+      type: "company",
+      name: "Acme Corporation",
+      aliases: [],
+      identifiers: { registry: "acme" }
+    },
+    now: "2026-08-30T00:00:00Z"
+  });
   const claims = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
   const claim = makeClaim();
   await claims.write(claim, "# Claim\n");
@@ -77,6 +93,27 @@ describe("proposal store", () => {
       });
       const baseline = await new BaselineStore({ root }).read("baseline_proposal_accept");
       expect(baseline.object.claimVersions).toEqual({ claim_acme: 2 });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("advances the accepted pointer to the complete baseline created by a confirmed proposal", async () => {
+    const { root, claims, claim } = await setup();
+
+    try {
+      await buildBaselineCandidate({ projectRoot: root, candidateId: "baseline_initial", now: "2026-08-30T00:30:00Z" });
+      await promoteBaselineCandidate({ projectRoot: root, candidateId: "baseline_initial", now: "2026-08-30T00:31:00Z" });
+      await claims.write({ ...claim, id: "claim_other", title: "Other claim" }, "# Other claim\n");
+
+      const store = new ProposalStore({ root, projectId: "project_acme" });
+      await store.create(proposal(claim, "proposal_1", "Demand is accelerating."));
+      await store.review("proposal_1", "accept", { reviewedAt: "2026-08-31T00:00:00Z" });
+
+      const manifest = parseManifest(await readFile(join(root, "research-project.yaml"), "utf8"));
+      const baseline = await new BaselineStore({ root }).read("baseline_proposal_1");
+      expect(manifest.acceptedBaselineId).toBe("baseline_proposal_1");
+      expect(baseline.object.claimVersions).toEqual({ claim_acme: 2, claim_other: 1 });
     } finally {
       await rm(root, { recursive: true, force: true });
     }
