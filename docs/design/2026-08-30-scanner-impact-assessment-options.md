@@ -1,6 +1,10 @@
 # Scanner Impact Assessment Options
 
-Status: Proposed for product review
+Status: Accepted
+
+Decision date: 2026-08-30
+
+Product decision: Use **B-first + bounded A**. Deterministic Watchpoint/rule matching controls Phase 1 inbox eligibility; a structured Codex assessor operates only on prepared, bounded deltas and cannot bypass source, citation, conflict, materiality, or user-confirmation gates.
 
 Scope: design only. This note does not change the scanner API or implement an Agent assessor.
 
@@ -76,7 +80,7 @@ Rules match a delta to Claim evidence links, related entities, active Watchpoint
 | Audit burden | Must preserve full assessor provenance | Must preserve rule-match provenance; simpler model record |
 | Best Phase 1 use | Complex or novel deltas | High-trust material-change inbox |
 
-## Recommendation for product review
+## Accepted design
 
 Use B as the Phase 1 default for high-trust inbox eligibility, with an A-shaped assessor only after a deterministic delta has been prepared and bounded. In practice:
 
@@ -84,6 +88,10 @@ Use B as the Phase 1 default for high-trust inbox eligibility, with an A-shaped 
 2. Do not discard unmatched deltas; put them in diagnostics/unresolved review with an explicit reason.
 3. Let the Codex Agent explain matched candidates and propose `uncertain`/`new_claim` follow-ups in a strict structured response.
 4. Run all outputs through deterministic validation before writing Change or UpdateProposal.
+
+The first implementation batch must also remove fixture-only answer fields from production Fact input. `affectedClaimIds`, `classificationHint`, `materialityHint`, and `evidenceLinkIds` may remain in golden expected-output files, but they cannot be accepted as the scanner's production source of truth.
+
+The Research Core does not call a model directly. The Codex Skill orchestrates the bounded structured assessment; MCP validates and persists only accepted outputs with assessor provenance.
 
 This preserves B's precision and auditability while retaining A's ability to explain Chinese or novel evidence. It also keeps a clear future extension point without changing the current API in this review step.
 
