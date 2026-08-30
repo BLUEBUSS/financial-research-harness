@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { candidateTransition } from "./review.js";
+import { actionStatus, candidateTransition } from "./review.js";
 
 describe("candidate review transitions", () => {
   it("allows only pending/deferred review transitions", () => {
@@ -9,5 +9,9 @@ describe("candidate review transitions", () => {
     expect(candidateTransition("accepted", "rejected")).toBe(false);
     expect(candidateTransition("modified", "accepted")).toBe(false);
     expect(candidateTransition("rejected", "accepted")).toBe(false);
+  });
+
+  it("rejects unknown review actions instead of defaulting to deferred", () => {
+    expect(() => actionStatus("archive" as never)).toThrow(/invalid|enum|action/i);
   });
 });

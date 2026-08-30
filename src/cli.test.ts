@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { runCli } from "./cli.js";
 import { CandidateStore } from "./candidates/candidate-store.js";
 import { FactCandidateSchema, SourceDocumentSchema } from "./domain/schemas.js";
+import { initializeProject } from "./project/initialize.js";
 
 async function run(args: string[]) {
   const output: string[] = [];
@@ -101,14 +102,17 @@ describe("local research CLI", () => {
       kind: "fact_candidate", id: "candidate_cli", version: 1, candidateType: "structured", riskTier: "high", status: "pending_review", subjectEntityId: "entity_cli", predicate: "revenue", value: "123", unit: "USD", period: "2025-01-01", excerpt: "bounded excerpt", sourceClass: "primary", sourceArtifactIds: ["artifact_cli"], provenance: [{ artifactId: "artifact_cli", sourceDocumentId: source.id, sourceHash, sourceClass: "primary", locator: { sourceHash, pageNumber: 1 }, parserName: "pdfjs", parserVersion: "pdf-v1" }], ruleId: "rule_cli", inputHash: sourceHash, profileId: "profile_cli", profileHash: "2".repeat(64), ruleHash: "3".repeat(64)
     });
     try {
+      await initializeProject({ root, id: "project_cli", name: "CLI Project", primaryEntity: { id: "entity_cli", type: "company", name: "CLI", aliases: [], identifiers: { symbol: "CLI" } } });
       await mkdir(join(root, "extracted", "documents", source.id), { recursive: true });
       await writeFile(join(root, "extracted", "documents", source.id, "metadata.json"), `${JSON.stringify(source)}\n`);
-      const store = new CandidateStore({ root });
+      const store = new CandidateStore({ root, projectId: "project_cli" });
       await store.create(created);
       const listed = await run(["candidate", "list", root, "--status", "pending_review"]);
       expect(listed.code).toBe(0);
       expect(JSON.parse(listed.output)).toHaveLength(1);
       expect(listed.output).not.toContain("full source sentinel");
+      const unknownAction = await run(["candidate", "review", root, created.id, "--action", "archive", "--reviewer", "user_cli", "--reason", "Invalid", "--expected-version", "1", "--expected-hash", store.hash(created)]);
+      expect(unknownAction.code).toBe(1);
       const replacementPath = join(root, "replacement.json");
       await writeFile(replacementPath, JSON.stringify({ value: "124" }));
       const reviewed = await run(["candidate", "review", root, created.id, "--action", "modify", "--reviewer", "user_cli", "--reason", "Corrected value", "--expected-version", "1", "--expected-hash", store.hash(created), "--replacement-file", replacementPath]);

@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { canonicalJson } from "../change/assessment-hash.js";
-import { FactSchema, CandidateReviewEventSchema, FactCandidateSchema, SourceDocumentSchema, type CandidateReviewAction, type CandidateReviewEvent, type Fact, type FactCandidate, type SourceDocument } from "../domain/schemas.js";
+import { CandidateReviewActionSchema, FactSchema, CandidateReviewEventSchema, FactCandidateSchema, SafeIdentifierSchema, SourceDocumentSchema, type CandidateReviewAction, type CandidateReviewEvent, type Fact, type FactCandidate, type SourceDocument } from "../domain/schemas.js";
 import { validateFact } from "../evidence/fact-gate.js";
 import { withFileMutex } from "../storage/file-mutex.js";
 import { actionStatus, candidateTransition } from "./review.js";
@@ -21,7 +21,7 @@ const CandidateManifestSchema = z.object({
   candidateCount: z.number().int().nonnegative(),
   reviewEventCount: z.number().int().nonnegative(),
   stateHash: z.string().regex(/^[0-9a-f]{64}$/),
-  projectId: z.string().min(1).optional()
+  projectId: SafeIdentifierSchema
 }).strict();
 
 export interface CandidateReviewInput {
@@ -67,7 +67,7 @@ function stateHash(state: z.infer<typeof CandidateStateSchema>): string {
   return createHash("sha256").update(canonicalJson(state), "utf8").digest("hex");
 }
 
-async function readStateUnlocked(root: string, projectId?: string): Promise<z.infer<typeof CandidateStateSchema>> {
+async function readStateUnlocked(root: string, projectId: string): Promise<z.infer<typeof CandidateStateSchema>> {
   const paths = statePaths(root);
   let stateText: string;
   let manifestText: string;
@@ -105,7 +105,7 @@ async function readStateUnlocked(root: string, projectId?: string): Promise<z.in
   return state;
 }
 
-async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateStateSchema>, projectId?: string): Promise<void> {
+async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateStateSchema>, projectId: string): Promise<void> {
   const paths = statePaths(root);
   const parsed = CandidateStateSchema.parse(state);
   const manifest = CandidateManifestSchema.parse({
@@ -114,7 +114,7 @@ async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateS
     candidateCount: parsed.candidates.length,
     reviewEventCount: parsed.reviewEvents.length,
     stateHash: stateHash(parsed),
-    ...(projectId ? { projectId } : {})
+    projectId
   });
   await mkdir(paths.directory, { recursive: true });
   await atomicWrite(paths.state, `${JSON.stringify(parsed, null, 2)}\n`);
@@ -140,7 +140,9 @@ async function readFacts(path: string): Promise<Fact[]> {
 }
 
 export class CandidateStore {
-  constructor(private readonly input: { root: string; projectId?: string }) {}
+  constructor(private readonly input: { root: string; projectId: string }) {
+    SafeIdentifierSchema.parse(input.projectId);
+  }
 
   hash(candidate: FactCandidate): string {
     return createHash("sha256").update(canonicalJson(FactCandidateSchema.parse(candidate)), "utf8").digest("hex");
@@ -186,10 +188,11 @@ export class CandidateStore {
       if (!current) throw new Error(`candidate not found: ${id}`);
       if (current.version !== input.expectedVersion || this.hash(current) !== input.expectedHash) throw new Error("stale candidate version or hash");
       if (current.promotedFactId) throw new Error("promoted candidate cannot be reviewed");
-      const nextStatus = actionStatus(input.action);
+      const action = CandidateReviewActionSchema.parse(input.action);
+      const nextStatus = actionStatus(action);
       if (!candidateTransition(current.status, nextStatus)) throw new Error(`invalid candidate state transition: ${current.status} -> ${nextStatus}`);
       let next: FactCandidate;
-      if (input.action === "modify") {
+      if (action === "modify") {
         const replacement = input.replacement;
         if (!replacement || Object.keys(replacement).length === 0) throw new Error("modify requires explicit replacement fields");
         const allowed = new Set(["subjectEntityId", "predicate", "value", "unit", "period", "excerpt"]);
@@ -204,7 +207,7 @@ export class CandidateStore {
         candidateId: id,
         candidateVersion: current.version,
         candidateHash: this.hash(current),
-        action: input.action,
+        action,
         reviewer: input.reviewer,
         reason: input.reason,
         reviewedAt: input.reviewedAt ?? new Date().toISOString(),
@@ -229,6 +232,7 @@ export class CandidateStore {
       if (!input) throw new Error("source document is required for promotion");
       const sourceDocument = SourceDocumentSchema.parse(input.sourceDocument);
       const provenance = candidate.provenance[0];
+      if (candidate.sourceArtifactIds.length !== 1 || !provenance || provenance.artifactId !== candidate.sourceArtifactIds[0]) throw new Error("candidate provenance is inconsistent");
       if (!provenance || provenance.sourceDocumentId !== sourceDocument.id || provenance.sourceHash !== sourceDocument.contentHash || provenance.sourceClass !== sourceDocument.sourceClass) throw new Error("candidate source identity does not match promotion source");
       if (!candidate.subjectEntityId || candidate.subjectEntityId !== input.expectedSubjectEntityId) throw new Error("candidate subject identity does not match promotion request");
       const fact = FactSchema.parse({

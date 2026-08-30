@@ -335,7 +335,7 @@ export const FactCandidateSchema = z.object({
   period: nonEmptyString.optional(),
   excerpt: z.string().min(1).max(600).optional(),
   sourceClass: SourceClassSchema,
-  sourceArtifactIds: z.array(safeId).min(1),
+  sourceArtifactIds: z.array(safeId).length(1),
   provenance: z.array(z.object({
     artifactId: safeId,
     sourceDocumentId: safeId,
@@ -344,7 +344,7 @@ export const FactCandidateSchema = z.object({
     locator: z.record(z.string(), JsonSafeValueSchema),
     parserName: nonEmptyString,
     parserVersion: safeId
-  }).strict()).min(1),
+  }).strict()).length(1),
   ruleId: safeId,
   inputHash: sha256Hash,
   conflictGroupId: safeId.optional(),

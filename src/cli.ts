@@ -10,7 +10,7 @@ import { ProposalStore } from "./proposal/proposal-store.js";
 import { downloadSource } from "./ingestion/download-source.js";
 import { readSourcePack } from "./ingestion/source-pack.js";
 import { CandidateStore } from "./candidates/candidate-store.js";
-import { CandidateStatusSchema, SourceDocumentSchema } from "./domain/schemas.js";
+import { CandidateReviewActionSchema, CandidateStatusSchema, SourceDocumentSchema } from "./domain/schemas.js";
 
 export interface CliIO {
   stdout: (value: string) => void;
@@ -35,6 +35,10 @@ function requiredOption(args: string[], name: string): string {
 
 function write(io: CliIO, value: unknown): void {
   io.stdout(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+async function projectIdFor(projectRoot: string): Promise<string> {
+  return parseManifest(await readFile(resolve(projectRoot, "research-project.yaml"), "utf8")).id;
 }
 
 export async function runCli(args: string[], io: CliIO = { stdout: (value) => process.stdout.write(value) }): Promise<number> {
@@ -95,7 +99,8 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
       if (!second) throw new Error("missing project path");
       const statusText = option(args, "--status");
       const status = statusText ? CandidateStatusSchema.parse(statusText) : undefined;
-      const candidates = await new CandidateStore({ root: resolve(second) }).list(status);
+      const projectRoot = resolve(second);
+      const candidates = await new CandidateStore({ root: projectRoot, projectId: await projectIdFor(projectRoot) }).list(status);
       write(io, candidates.map((candidate) => ({
         id: candidate.id,
         version: candidate.version,
@@ -128,8 +133,10 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("replacement file must contain a JSON object");
         replacement = parsed as Record<string, unknown>;
       }
-      const reviewed = await new CandidateStore({ root: resolve(projectRoot) }).review(candidateId, {
-        action: requiredOption(args, "--action") as "accept" | "modify" | "reject" | "defer",
+      const resolvedProjectRoot = resolve(projectRoot);
+      const action = CandidateReviewActionSchema.parse(requiredOption(args, "--action"));
+      const reviewed = await new CandidateStore({ root: resolvedProjectRoot, projectId: await projectIdFor(resolvedProjectRoot) }).review(candidateId, {
+        action,
         reviewer: requiredOption(args, "--reviewer"),
         reason: requiredOption(args, "--reason"),
         expectedVersion,
@@ -144,11 +151,12 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
       const projectRoot = second;
       const candidateId = args[3];
       if (!projectRoot || !candidateId) throw new Error("usage: candidate promote <project> <candidate-id>");
-      const store = new CandidateStore({ root: resolve(projectRoot) });
+      const resolvedProjectRoot = resolve(projectRoot);
+      const store = new CandidateStore({ root: resolvedProjectRoot, projectId: await projectIdFor(resolvedProjectRoot) });
       const candidate = await store.read(candidateId);
       const sourceDocumentId = candidate.provenance[0]?.sourceDocumentId;
       if (!sourceDocumentId) throw new Error("candidate has no source document provenance");
-      const sourceDocument = SourceDocumentSchema.parse(JSON.parse(await readFile(resolve(projectRoot, "extracted", "documents", sourceDocumentId, "metadata.json"), "utf8")));
+      const sourceDocument = SourceDocumentSchema.parse(JSON.parse(await readFile(resolve(resolvedProjectRoot, "extracted", "documents", sourceDocumentId, "metadata.json"), "utf8")));
       const fact = await store.promote(candidateId, { sourceDocument, expectedSubjectEntityId: candidate.subjectEntityId ?? "" });
       write(io, { id: fact.id, subjectEntityId: fact.subjectEntityId, predicate: fact.predicate, value: fact.value, unit: fact.unit, period: fact.period, sourceDocumentId: fact.sourceDocumentId, sourceLocator: fact.sourceLocator, extractionStatus: fact.extractionStatus });
       return 0;
