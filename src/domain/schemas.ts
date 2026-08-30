@@ -328,13 +328,28 @@ export const PreparedDeltaSchema = z.object({
   inputHash: sha256Hash
 });
 
-export const AssessorProvenanceSchema = z.object({
-  kind: AssessorKindSchema,
-  model: nonEmptyString.optional(),
-  schemaVersion: nonEmptyString,
-  promptVersion: nonEmptyString.optional(),
-  rulesetVersion: nonEmptyString
-});
+export const AssessorProvenanceSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("codex_agent"),
+    model: nonEmptyString,
+    schemaVersion: nonEmptyString,
+    promptVersion: nonEmptyString,
+    rulesetVersion: nonEmptyString
+  }),
+  z.object({
+    kind: z.literal("deterministic"),
+    schemaVersion: nonEmptyString,
+    rulesetVersion: nonEmptyString,
+    methodVersion: nonEmptyString
+  }),
+  z.object({
+    kind: z.literal("human_review"),
+    schemaVersion: nonEmptyString,
+    rulesetVersion: nonEmptyString,
+    reviewerId: nonEmptyString,
+    reviewReason: nonEmptyString
+  })
+]);
 
 export const NewClaimCandidateSchema = z.object({
   title: nonEmptyString,

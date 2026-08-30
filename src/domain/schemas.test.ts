@@ -193,7 +193,22 @@ describe("research domain schemas", () => {
 
     expect(assessment.assessor.schemaVersion).toBe("impact-assessment.v1");
     expect(() => ImpactAssessmentSchema.parse({ ...assessment, rationale: "" })).toThrow();
-    expect(() => ImpactAssessmentSchema.parse({ ...assessment, assessor: { kind: "codex_agent" } })).toThrow();
+    expect(() => ImpactAssessmentSchema.parse({
+      ...assessment,
+      assessor: { ...assessment.assessor, model: undefined }
+    })).toThrow();
+    expect(() => ImpactAssessmentSchema.parse({
+      ...assessment,
+      assessor: { ...assessment.assessor, promptVersion: undefined }
+    })).toThrow();
+    expect(() => ImpactAssessmentSchema.parse({
+      ...assessment,
+      assessor: { kind: "deterministic", schemaVersion: "impact-assessment.v1", rulesetVersion: "rules.v1" }
+    })).toThrow();
+    expect(() => ImpactAssessmentSchema.parse({
+      ...assessment,
+      assessor: { kind: "human_review", schemaVersion: "impact-assessment.v1" }
+    })).toThrow();
   });
 
   it("records validation outcomes and rejects invalid hashes", () => {
