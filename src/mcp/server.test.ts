@@ -1,10 +1,12 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
 import { createResearchServer } from "./server.js";
+import { initializeProject } from "../project/initialize.js";
+import { BaselineStore } from "../storage/baseline-store.js";
 
 const expectedTools = [
   "research_project_init",
@@ -14,6 +16,8 @@ const expectedTools = [
   "research_baseline_build",
   "research_baseline_promote",
   "research_context_get",
+  "research_change_prepare",
+  "research_change_commit",
   "research_change_scan",
   "research_change_list",
   "research_change_get",
@@ -108,6 +112,57 @@ describe("research-core MCP server", () => {
       });
 
       expect(status.structuredContent).toMatchObject({ acceptedBaselineId: "candidate_acme" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes bounded prepare/commit tools and keeps scan unresolved output", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-mcp-scanner-"));
+    const { client } = await connectedClient();
+
+    try {
+      await initializeProject({
+        root,
+        id: "project_acme",
+        name: "Acme Research",
+        primaryEntity: {
+          id: "entity_acme",
+          type: "company",
+          name: "Acme Corporation",
+          aliases: [],
+          identifiers: { registry: "acme" }
+        },
+        now: "2026-08-30T00:00:00Z"
+      });
+      await new BaselineStore({ root }).writeAccepted({
+        id: "baseline_empty",
+        projectId: "project_acme",
+        acceptedAt: "2026-08-30T00:00:00Z",
+        claimVersions: {},
+        factIds: [],
+        relationshipIds: [],
+        watchpointIds: []
+      }, "# Accepted\n");
+
+      const prepared = await client.callTool({
+        name: "research_change_prepare",
+        arguments: { projectRoot: root, runId: "run_mcp_prepare" }
+      });
+      expect(prepared.structuredContent).toMatchObject({ baselineId: "baseline_empty", deltas: [], unresolved: [] });
+      expect(JSON.stringify(prepared.structuredContent)).not.toContain("sources/");
+
+      const committed = await client.callTool({
+        name: "research_change_commit",
+        arguments: { projectRoot: root, runId: "run_mcp_commit" }
+      });
+      expect(committed.structuredContent).toMatchObject({ changes: [], unresolved: [] });
+
+      const scanned = await client.callTool({
+        name: "research_change_scan",
+        arguments: { projectRoot: root, runId: "run_mcp_scan" }
+      });
+      expect(scanned.structuredContent).toHaveProperty("unresolved");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -15,7 +15,11 @@ describe("company research project skill", () => {
       "claim-level citations",
       "UpdateProposal",
       "sources/",
-      "K-line"
+      "K-line",
+      "research_change_prepare",
+      "research_change_commit",
+      "prepare before assessment",
+      "fixture answer fields"
     ]) {
       expect(skill).toContain(requirement);
     }

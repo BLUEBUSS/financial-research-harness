@@ -4,6 +4,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ResearchChangeSchema } from "../../domain/schemas.js";
 import { scanChanges } from "../../change/scanner.js";
+import { prepareChangeRun } from "../../change/prepare-deltas.js";
 import { buildBaselineCandidate, promoteBaselineCandidate } from "../../project/baseline-candidate.js";
 import { parseMarkdownObject } from "../../storage/markdown-object.js";
 import { MarkdownObjectStore, assertSafeObjectId } from "../../storage/object-store.js";
@@ -46,6 +47,46 @@ export function registerChangeTools(server: McpServer): void {
   );
 
   server.registerTool(
+    "research_change_prepare",
+    {
+      title: "Prepare research change deltas",
+      description: "Prepare bounded deterministic deltas and unresolved pointers from the accepted baseline without classifying impact.",
+      inputSchema: { projectRoot: absolutePathSchema, runId: z.string().min(1), baselineId: z.string().min(1).optional() },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    async (input) => {
+      try {
+        return successResult({ ...(await prepareChangeRun(input)) });
+      } catch (error) {
+        return errorResult(error);
+      }
+    }
+  );
+
+  server.registerTool(
+    "research_change_commit",
+    {
+      title: "Commit validated research changes",
+      description: "Commit deterministic B-first matches or validated bounded assessments; invalid assessments remain unresolved and cannot mutate Claims.",
+      inputSchema: {
+        projectRoot: absolutePathSchema,
+        runId: z.string().min(1),
+        baselineId: z.string().min(1).optional(),
+        assessments: z.array(z.record(z.string(), z.unknown())).optional()
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    async ({ projectRoot, runId, baselineId, assessments }) => {
+      try {
+        const result = await scanChanges({ projectRoot, runId, baselineId, assessments });
+        return successResult({ changes: result.changes, unresolved: result.unresolved, diagnosticsPath: result.diagnosticsPath });
+      } catch (error) {
+        return errorResult(error);
+      }
+    }
+  );
+
+  server.registerTool(
     "research_context_get",
     {
       title: "Get bounded research context",
@@ -74,7 +115,7 @@ export function registerChangeTools(server: McpServer): void {
     async (input) => {
       try {
         const result = await scanChanges(input);
-        return successResult({ changes: result.changes, diagnosticsPath: result.diagnosticsPath });
+        return successResult({ changes: result.changes, unresolved: result.unresolved, diagnosticsPath: result.diagnosticsPath });
       } catch (error) {
         return errorResult(error);
       }
