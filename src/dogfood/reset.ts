@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { readPreparedFacts } from "../change/prepare-deltas.js";
@@ -6,6 +6,7 @@ import { CandidateStore } from "../candidates/candidate-store.js";
 import { parseManifest } from "../project/manifest.js";
 import { withFileMutex } from "../storage/file-mutex.js";
 import { atomicWriteText } from "../storage/atomic-write.js";
+import { replaceWithRetry } from "../storage/atomic-write.js";
 import { readDogfoodCheckpoint } from "./run.js";
 
 const ResetInputSchema = z.object({
@@ -17,7 +18,7 @@ const ResetInputSchema = z.object({
 }).strict();
 
 export interface DogfoodResetResult {
-  status: "archived" | "nothing_to_reset";
+  status: "archived" | "already_archived" | "nothing_to_reset";
   window: "baseline" | "update";
   archivePath?: string;
   auditPath?: string;
@@ -35,16 +36,25 @@ export async function resetDogfood(input: z.input<typeof ResetInputSchema>): Pro
     const manifest = parseManifest(await readFile(join(projectRoot, "research-project.yaml"), "utf8"));
     if (manifest.acceptedBaselineId) throw new Error("cannot reset a project with an accepted baseline");
     const candidateStore = new CandidateStore({ root: projectRoot, projectId: manifest.id });
-    const candidates = await candidateStore.list();
-    if (candidates.length > 0) throw new Error("cannot reset a project with candidate state");
+    const lifecycle = await candidateStore.lifecycleSummary();
+    if (lifecycle.candidateCount > 0 || lifecycle.reviewEventCount > 0 || lifecycle.promotedCount > 0) throw new Error("cannot reset a project with candidate lifecycle state");
     const facts = await readPreparedFacts(projectRoot);
+    if (facts.issues.length > 0) throw new Error("cannot reset a project with Facts integrity or parse issues");
     if (facts.facts.length > 0) throw new Error("cannot reset a project with promoted Facts");
 
     const activePath = join(projectRoot, ".research", "dogfood", `${parsedInput.window}.checkpoint.json`);
     const archiveDirectory = join(projectRoot, ".research", "dogfood", "archive");
     await mkdir(archiveDirectory, { recursive: true });
     const archivePath = join(archiveDirectory, `${parsedInput.window}-${checkpoint.checkpointHash}.checkpoint.json`);
-    await rename(activePath, archivePath);
+    try {
+      const existingArchive = await readFile(archivePath, "utf8");
+      const active = await readFile(activePath, "utf8");
+      if (existingArchive === active) return { status: "already_archived", window: parsedInput.window, archivePath, checkpointHash: checkpoint.checkpointHash };
+      throw new Error("archive destination exists with different content; refusing overwrite");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    await replaceWithRetry(activePath, archivePath);
     const auditPath = join(archiveDirectory, `${parsedInput.window}-${checkpoint.checkpointHash}.audit.json`);
     await atomicWriteText(auditPath, `${JSON.stringify({ kind: "financial-research-dogfood-reset", version: 1, window: parsedInput.window, checkpointHash: checkpoint.checkpointHash, reason: parsedInput.reason, reviewer: parsedInput.reviewer, archivedAt: parsedInput.now ?? new Date().toISOString(), archivePath: archivePath.replaceAll("\\", "/") }, null, 2)}\n`);
     return { status: "archived", window: parsedInput.window, archivePath, auditPath, checkpointHash: checkpoint.checkpointHash };

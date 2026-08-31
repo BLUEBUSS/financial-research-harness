@@ -40,6 +40,12 @@ export interface CandidatePromotionInput {
   expectedSubjectEntityId: string;
 }
 
+export interface CandidateLifecycleSummary {
+  candidateCount: number;
+  reviewEventCount: number;
+  promotedCount: number;
+}
+
 function statePaths(root: string) {
   return {
     directory: join(root, "candidates"),
@@ -169,6 +175,13 @@ export class CandidateStore {
     return withFileMutex(statePaths(this.input.root).mutex, async () => {
       const candidates = (await readStateUnlocked(this.input.root, this.input.projectId)).candidates;
       return status ? candidates.filter((candidate) => candidate.status === status) : candidates;
+    });
+  }
+
+  async lifecycleSummary(): Promise<CandidateLifecycleSummary> {
+    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+      const state = await readStateUnlocked(this.input.root, this.input.projectId);
+      return { candidateCount: state.candidates.length, reviewEventCount: state.reviewEvents.length, promotedCount: state.candidates.filter((candidate) => candidate.promotedFactId).length };
     });
   }
 

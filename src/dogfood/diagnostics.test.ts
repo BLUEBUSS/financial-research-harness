@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -28,5 +28,20 @@ describe("bounded dogfood diagnostics", () => {
     const summary = aggregateDiagnostics({ warnings: ["unknown parser condition"], diagnostics: ["source body sentinel must not be copied"] });
     expect(summary.counts.other).toBe(2);
     expect(summary.samples.other).toEqual(["unknown parser condition", "source body sentinel must not be copied"]);
+  });
+
+  it("uses a stable content-addressed path and rejects a tampered existing payload", async () => {
+    const root = await mkdtemp(join(tmpdir(), "dogfood-diagnostics-idempotent-"));
+    try {
+      const input = { projectRoot: root, window: "update" as const, warnings: ["one warning"], diagnostics: ["one diagnostic"] };
+      const first = await writeDiagnostics(input);
+      const second = await writeDiagnostics(input);
+      expect(second.fullPath).toBe(first.fullPath);
+      expect(await readdir(join(root, ".research", "dogfood", "diagnostics"))).toHaveLength(1);
+      await writeFile(first.fullPath, (await readFile(first.fullPath, "utf8")).replace("one diagnostic", "tampered diagnostic"));
+      await expect(writeDiagnostics(input)).rejects.toThrow(/integrity|hash/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

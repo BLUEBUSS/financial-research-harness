@@ -145,7 +145,7 @@ describe("offline dogfood orchestration", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
-  });
+  }, 30_000); // Full Windows runs share parser/SQLite I/O; standalone execution is ~1.5s, so this is not a deadlock mask.
 
   it("counts only promoted Facts from the selected window, not unrelated project Facts", async () => {
     const root = await bootstrapOffline();

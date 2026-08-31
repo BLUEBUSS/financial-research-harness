@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 import { canonicalJson } from "../change/assessment-hash.js";
 import { initializeProject } from "../project/initialize.js";
 import { parseManifest } from "../project/manifest.js";
+import { CandidateReviewEventSchema, FactCandidateSchema } from "../domain/schemas.js";
+import { CandidateStore } from "../candidates/candidate-store.js";
 import { resetDogfood } from "./reset.js";
 
 function legacyCheckpoint(overrides: Record<string, unknown> = {}) {
@@ -98,6 +100,56 @@ describe("safe dogfood checkpoint reset", () => {
       await writeFile(join(root, "extracted", "documents", "doc_fact", "facts.jsonl"), `${JSON.stringify({ id: "fact_1", subjectEntityId: "entity_reset", predicate: "revenue", value: "1", sourceDocumentId: "doc_fact", sourceLocator: "synthetic", extractionStatus: "reviewed" })}\n`);
       await writeActiveCheckpoint(root);
       await expect(resetDogfood({ projectRoot: root, window: "baseline", reason: "try reset" })).rejects.toThrow(/Fact|promot/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a valid-hash state containing only an orphan review event", async () => {
+    const root = await setupRoot();
+    try {
+      const hash = "e".repeat(64);
+      const candidate = FactCandidateSchema.parse({ kind: "fact_candidate", id: "candidate_orphan", version: 1, candidateType: "structured", riskTier: "high", status: "pending_review", subjectEntityId: "entity_reset", predicate: "revenue", value: "1", unit: "USD", period: "2025-01-01", sourceClass: "primary", sourceArtifactIds: ["artifact_orphan"], provenance: [{ artifactId: "artifact_orphan", sourceDocumentId: "doc_orphan", sourceHash: hash, sourceClass: "primary", locator: { sourceHash: hash, pageNumber: 1 }, parserName: "pdfjs", parserVersion: "pdf-v1" }], ruleId: "rule_orphan", inputHash: hash, profileId: "profile_orphan", profileHash: hash, ruleHash: hash });
+      const event = CandidateReviewEventSchema.parse({ kind: "candidate_review_event", id: "review_orphan_1", candidateId: candidate.id, candidateVersion: 1, candidateHash: new CandidateStore({ root, projectId: "project_reset" }).hash(candidate), action: "defer", reviewer: "user", reason: "orphan review", reviewedAt: "2026-09-01T01:00:00Z", before: candidate, after: { ...candidate, status: "deferred" } });
+      const state = { kind: "candidate-state", version: 1, candidates: [], reviewEvents: [event] };
+      const stateHash = createHash("sha256").update(canonicalJson(state), "utf8").digest("hex");
+      await mkdir(join(root, "candidates"), { recursive: true });
+      await writeFile(join(root, "candidates", "state.json"), `${JSON.stringify(state)}\n`);
+      await writeFile(join(root, "candidates", "manifest.json"), `${JSON.stringify({ kind: "candidate-state-manifest", version: 1, candidateCount: 0, reviewEventCount: 1, stateHash, projectId: "project_reset" })}\n`);
+      await writeActiveCheckpoint(root);
+      await expect(resetDogfood({ projectRoot: root, window: "baseline", reason: "try reset" })).rejects.toThrow(/review|lifecycle|candidate/i);
+      await expect(access(join(root, ".research", "dogfood", "baseline.checkpoint.json"))).resolves.toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses malformed JSON and schema-invalid Facts instead of treating them as zero", async () => {
+    for (const content of ["{not json}\n", `${JSON.stringify({ id: "fact_invalid" })}\n`]) {
+      const root = await setupRoot();
+      try {
+        await mkdir(join(root, "extracted", "documents", "doc_bad"), { recursive: true });
+        await writeFile(join(root, "extracted", "documents", "doc_bad", "facts.jsonl"), content);
+        await writeActiveCheckpoint(root);
+        await expect(resetDogfood({ projectRoot: root, window: "baseline", reason: "try reset" })).rejects.toThrow(/Facts|fact|integrity|parse/i);
+        await expect(access(join(root, ".research", "dogfood", "baseline.checkpoint.json"))).resolves.toBeUndefined();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("does not overwrite an existing archive destination", async () => {
+    const root = await setupRoot();
+    try {
+      const checkpoint = legacyCheckpoint();
+      await writeActiveCheckpoint(root, checkpoint);
+      const archiveDir = join(root, ".research", "dogfood", "archive");
+      await mkdir(archiveDir, { recursive: true });
+      const archivePath = join(archiveDir, `baseline-${checkpoint.checkpointHash}.checkpoint.json`);
+      await writeFile(archivePath, "different archive");
+      await expect(resetDogfood({ projectRoot: root, window: "baseline", reason: "collision" })).rejects.toThrow(/archive|exists|overwrite/i);
+      expect(await readFile(archivePath, "utf8")).toBe("different archive");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

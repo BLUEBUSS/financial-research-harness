@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
@@ -56,8 +56,14 @@ export async function writeDiagnostics(input: { projectRoot: string; window: "ba
   const payload = FullDiagnosticsSchema.parse({ kind: "financial-research-dogfood-diagnostics", version: 1, warnings: input.warnings, diagnostics: input.diagnostics });
   const content = `${JSON.stringify(payload, null, 2)}\n`;
   const fullHash = createHash("sha256").update(content, "utf8").digest("hex");
-  const fullPath = join(input.projectRoot, ".research", "dogfood", "diagnostics", `${input.window}-${fullHash}-${randomUUID()}.json`);
+  const fullPath = join(input.projectRoot, ".research", "dogfood", "diagnostics", `${input.window}-${fullHash}.json`);
   await mkdir(join(input.projectRoot, ".research", "dogfood", "diagnostics"), { recursive: true });
+  try {
+    await readDiagnostics(fullPath);
+    return DiagnosticSummarySchema.parse({ ...aggregateDiagnostics(input), fullPath, fullHash });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   await atomicWriteText(fullPath, content);
   return DiagnosticSummarySchema.parse({ ...aggregateDiagnostics(input), fullPath, fullHash });
 }
@@ -65,7 +71,7 @@ export async function writeDiagnostics(input: { projectRoot: string; window: "ba
 export async function readDiagnostics(path: string): Promise<z.infer<typeof FullDiagnosticsSchema>> {
   const content = await readFile(path, "utf8");
   const parsed = FullDiagnosticsSchema.parse(JSON.parse(content));
-  const expectedHash = path.match(/(?:baseline|update)-([0-9a-f]{64})-[0-9a-f-]+\.json$/i)?.[1];
+  const expectedHash = path.match(/(?:baseline|update)-([0-9a-f]{64})\.json$/i)?.[1];
   const actualHash = createHash("sha256").update(content, "utf8").digest("hex");
   if (!expectedHash || expectedHash !== actualHash) throw new Error("dogfood diagnostics integrity check failed");
   return parsed;
