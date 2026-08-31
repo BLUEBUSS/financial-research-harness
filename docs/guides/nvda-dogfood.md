@@ -73,6 +73,8 @@ reset 只归档 derived checkpoint，不删除 originals、source lock、metadat
 
 除下方模板外，记录 source pack/profile/parser hashes、candidate quality numerator/denominator、失败 diagnostics 和下一步人工动作。
 
+Calibration 期间新的 XBRL parser 使用 `xbrl-v2`：context scope、dimensions、profile hash 和 source locator 必须一并记录。旧 `xbrl-v1` artifacts 不删除、不混入新 run；先 archive/reset derived checkpoint，再用新 profile hash 重跑。run/status 只展示 bounded diagnostics 的 counts、samples、full path/hash 和 next action，完整 diagnostics 留在项目内部供审计。
+
 ## 评估重点
 
 - Claim 级引用是否能回到原始文件和 locator；
