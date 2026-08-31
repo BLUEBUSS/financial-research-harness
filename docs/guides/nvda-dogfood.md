@@ -60,9 +60,14 @@ corepack pnpm research candidate review <project-root> <candidate-id> --action a
 corepack pnpm research candidate promote <project-root> <candidate-id>
 corepack pnpm research dogfood run <project-root> --window update
 corepack pnpm research dogfood status <project-root>
+corepack pnpm research dogfood reset <project-root> --window baseline --reason "recalibrate parser contract"
 ```
 
 人工门槛：baseline review 8–12 条；baseline pointer 必须显式 promote；update Facts/Changes/Proposals 必须逐步 review；fresh task 必须恢复同一 accepted baseline；每次回放保存 session log，目标是三次记录而非自动宣称完成。
+
+## Calibration reset 与版本迁移
+
+reset 只归档 derived checkpoint，不删除 originals、source lock、metadata 或旧 parser artifacts。legacy `xbrl-v1` checkpoint/artifacts 保留为只读审计材料；新的 live run 使用 `xbrl-v2` 和新的 profile hash。存在候选、review event、promoted Fact 或 accepted baseline 时默认拒绝 reset。
 
 ## Session log checklist
 

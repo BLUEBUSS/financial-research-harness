@@ -111,6 +111,19 @@ describe("local research CLI", () => {
     }
   });
 
+  it("reports an idempotent dogfood reset when no checkpoint exists", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-cli-reset-"));
+    try {
+      const initialized = await run(["init", root, "--symbol", "ACME"]);
+      expect(initialized.code).toBe(0);
+      const reset = await run(["dogfood", "reset", root, "--window", "baseline", "--reason", "prepare calibration"]);
+      expect(reset.code).toBe(0);
+      expect(JSON.parse(reset.output)).toMatchObject({ status: "nothing_to_reset", window: "baseline" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("lists, explicitly modifies, and promotes a candidate without printing full source text", async () => {
     const root = await mkdtemp(join(tmpdir(), "research-cli-candidate-"));
     const sourceHash = "1".repeat(64);

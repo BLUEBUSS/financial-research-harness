@@ -13,6 +13,7 @@ import { CandidateStore } from "./candidates/candidate-store.js";
 import { CandidateReviewActionSchema, CandidateStatusSchema, SourceDocumentSchema } from "./domain/schemas.js";
 import { bootstrapProject } from "./dogfood/bootstrap.js";
 import { dogfoodStatus, runDogfood } from "./dogfood/run.js";
+import { resetDogfood } from "./dogfood/reset.js";
 
 export interface CliIO {
   stdout: (value: string) => void;
@@ -87,6 +88,14 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
     if (command === "dogfood" && first === "status") {
       if (!second) throw new Error("missing project path");
       write(io, await dogfoodStatus(resolve(second)));
+      return 0;
+    }
+
+    if (command === "dogfood" && first === "reset") {
+      const projectRoot = args[2];
+      const window = option(args, "--window");
+      if (!projectRoot || (window !== "baseline" && window !== "update")) throw new Error("usage: dogfood reset <project> --window baseline|update --reason <reason>");
+      write(io, await resetDogfood({ projectRoot: resolve(projectRoot), window, reason: requiredOption(args, "--reason") }));
       return 0;
     }
 
