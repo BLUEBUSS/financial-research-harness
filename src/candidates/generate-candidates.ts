@@ -158,6 +158,44 @@ function hashRule(rule: ExtractionRule): string {
   return createHash("sha256").update(canonicalJson(rule), "utf8").digest("hex");
 }
 
+function xbrlLocator(candidate: FactCandidate): Record<string, unknown> | undefined {
+  const locator = candidate.provenance[0]?.locator;
+  return locator && "concept" in locator && "contextId" in locator ? locator as Record<string, unknown> : undefined;
+}
+
+function xbrlEquivalentKey(candidate: FactCandidate): string {
+  const provenance = candidate.provenance[0]!;
+  const locator = xbrlLocator(candidate)!;
+  return canonicalJson({
+    profileId: candidate.profileId,
+    profileHash: candidate.profileHash,
+    ruleId: candidate.ruleId,
+    ruleHash: candidate.ruleHash,
+    sourceDocumentId: provenance.sourceDocumentId,
+    sourceClass: provenance.sourceClass,
+    subjectEntityId: candidate.subjectEntityId,
+    predicate: candidate.predicate,
+    concept: locator.concept,
+    contextId: locator.contextId,
+    contextScope: locator.contextScope,
+    dimensions: locator.dimensions,
+    value: candidate.value,
+    unit: candidate.unit,
+    period: candidate.period,
+    parserName: provenance.parserName,
+    parserVersion: provenance.parserVersion
+  });
+}
+
+function candidateSortKey(candidate: FactCandidate): string {
+  return xbrlLocator(candidate) ? xbrlEquivalentKey(candidate) : candidate.id;
+}
+
+function provenanceOccurrence(candidate: FactCandidate): number {
+  const occurrence = xbrlLocator(candidate)?.occurrence;
+  return typeof occurrence === "number" ? occurrence : Number.MAX_SAFE_INTEGER;
+}
+
 export function generateCandidates(input: GenerateCandidatesInput): GenerateCandidatesResult {
   const profile = ExtractionProfileSchema.parse(input.profile);
   const diagnostics: string[] = [];
@@ -174,9 +212,42 @@ export function generateCandidates(input: GenerateCandidatesInput): GenerateCand
     }
   }
 
-  const groups = new Map<string, FactCandidate[]>();
+  const rawCandidateCount = candidates.length;
+  const equivalentGroups = new Map<string, FactCandidate[]>();
+  const nonXbrlCandidates: FactCandidate[] = [];
   for (const candidate of candidates) {
-    const key = `${candidate.ruleId}|${candidate.subjectEntityId ?? ""}|${candidate.predicate}|${candidate.period ?? ""}|${candidate.unit ?? ""}`;
+    const key = xbrlLocator(candidate);
+    if (!key) nonXbrlCandidates.push(candidate);
+    else equivalentGroups.set(xbrlEquivalentKey(candidate), [...(equivalentGroups.get(xbrlEquivalentKey(candidate)) ?? []), candidate]);
+  }
+  const deduplicated: FactCandidate[] = [...nonXbrlCandidates];
+  let equivalentDuplicatesCollapsed = 0;
+  for (const [key, group] of [...equivalentGroups.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+    const sorted = group.slice().sort((left, right) => provenanceOccurrence(left) - provenanceOccurrence(right) || left.sourceArtifactIds[0]!.localeCompare(right.sourceArtifactIds[0]!) || left.id.localeCompare(right.id));
+    const retained = sorted[0]!;
+    deduplicated.push(retained);
+    if (sorted.length > 1) {
+      const collapsed = sorted.length - 1;
+      equivalentDuplicatesCollapsed += collapsed;
+      diagnostics.push(`xbrl_equivalent_duplicate_collapsed code=xbrl_equivalent_duplicate_collapsed count=${collapsed} retainedCandidate=${retained.id} retainedArtifact=${retained.sourceArtifactIds[0]}`);
+    }
+  }
+  deduplicated.sort((left, right) => candidateSortKey(left).localeCompare(candidateSortKey(right)));
+
+  const groups = new Map<string, FactCandidate[]>();
+  for (const candidate of deduplicated) {
+    const locator = xbrlLocator(candidate);
+    const key = canonicalJson({
+      ruleId: candidate.ruleId,
+      subjectEntityId: candidate.subjectEntityId,
+      predicate: candidate.predicate,
+      concept: locator?.concept,
+      contextId: locator?.contextId,
+      contextScope: locator?.contextScope,
+      dimensions: locator?.dimensions,
+      period: candidate.period,
+      unit: candidate.unit
+    });
     groups.set(key, [...(groups.get(key) ?? []), candidate]);
   }
   for (const [key, group] of groups) {
@@ -185,5 +256,5 @@ export function generateCandidates(input: GenerateCandidatesInput): GenerateCand
     for (const candidate of group) candidate.conflictGroupId = conflictGroupId;
     diagnostics.push(`conflicting candidate values in ${conflictGroupId}`);
   }
-  return { candidates, diagnostics, coverage: { artifacts: input.artifacts.length, candidates: candidates.length, rules: profile.rules.length } };
+  return { candidates: deduplicated, diagnostics, coverage: { artifacts: input.artifacts.length, rawCandidateCount, equivalentDuplicatesCollapsed, finalCandidateCount: deduplicated.length, candidates: deduplicated.length, rules: profile.rules.length } };
 }

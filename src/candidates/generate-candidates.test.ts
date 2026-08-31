@@ -131,4 +131,32 @@ describe("deterministic fact candidate generation", () => {
     expect(result.candidates).toHaveLength(10);
     expect(result.candidates.every((candidate) => candidate.unit === "iso4217:USD" && candidate.period && candidate.subjectEntityId === "entity_nvidia" && candidate.provenance[0]?.locator)).toBe(true);
   });
+
+  it("folds repeated equivalent XBRL candidates to ten stable consolidated candidates", () => {
+    const financialProfile = ExtractionProfileSchema.parse({ kind: "financial-research-extraction-profile", version: 1, id: "profile_real_shape", name: "Real-shaped calibration", rules: [
+      { id: "rule_revenues", artifactKind: "xbrl_fact", entityIds: ["entity_nvidia"], sourceDocumentIds: ["source_10k", "source_q1"], concepts: ["us-gaap:Revenues"], expectedUnits: ["iso4217:USD"], allowedContextScopes: ["consolidated"], periodPolicy: "required", predicate: "revenues", riskTier: "high" },
+      { id: "rule_gross_profit", artifactKind: "xbrl_fact", entityIds: ["entity_nvidia"], sourceDocumentIds: ["source_10k", "source_q1"], concepts: ["us-gaap:GrossProfit"], expectedUnits: ["iso4217:USD"], allowedContextScopes: ["consolidated"], periodPolicy: "required", predicate: "gross_profit", riskTier: "high" }
+    ] });
+    const periods = ["FY2022", "FY2023", "FY2024", "2024-Q1", "2023-Q1"];
+    const make = (id: string, sourceDocumentId: string, concept: string, value: string, period: string, occurrence: number): ParsedArtifact => artifact({ kind: "xbrl_fact", id, sourceDocumentId, sourceHash, sourceClass: "primary", concept, normalizedValue: value, contextId: `${sourceDocumentId}_${period}`, contextScope: "consolidated", dimensions: [], unit: "iso4217:USD", period: { kind: "instant", instant: period }, locator: { sourceHash, concept, contextId: `${sourceDocumentId}_${period}`, occurrence, contextScope: "consolidated", dimensions: [] }, parserName: "inline-xbrl", parserVersion: "xbrl-v2", warnings: [] });
+    const financialArtifacts: ParsedArtifact[] = periods.flatMap((period, periodIndex) => {
+      const sourceDocumentId = periodIndex < 3 ? "source_10k" : "source_q1";
+      return [
+        ...[1, 2, 3, 4].map((occurrence) => make(`revenue_${periodIndex}_${occurrence}`, sourceDocumentId, "us-gaap:Revenues", `${100 + periodIndex}`, period, occurrence)),
+        make(`gross_${periodIndex}`, sourceDocumentId, "us-gaap:GrossProfit", `${70 + periodIndex}`, period, 1)
+      ];
+    });
+    const first = generateCandidates({ artifacts: financialArtifacts, profile: financialProfile, inputHash: sourceHash });
+    const shuffled = generateCandidates({ artifacts: financialArtifacts.slice().reverse(), profile: financialProfile, inputHash: sourceHash });
+    expect(first.candidates).toHaveLength(10);
+    expect(first.coverage).toMatchObject({ rawCandidateCount: 25, equivalentDuplicatesCollapsed: 15, finalCandidateCount: 10 });
+    expect(shuffled.candidates).toEqual(first.candidates);
+    expect(first.candidates.filter((candidate) => candidate.predicate === "revenues").every((candidate) => candidate.provenance[0]?.locator.occurrence === 1)).toBe(true);
+    expect(first.diagnostics.join(" ")).toMatch(/xbrl_equivalent_duplicate_collapsed|retainedCandidate|retainedArtifact/i);
+
+    const conflict = make("revenue_conflict", "source_10k", "us-gaap:Revenues", "999", "FY2022", 5);
+    const conflicted = generateCandidates({ artifacts: [...financialArtifacts, conflict], profile: financialProfile, inputHash: sourceHash });
+    expect(conflicted.candidates).toHaveLength(11);
+    expect(conflicted.candidates.filter((candidate) => candidate.period === "FY2022" && candidate.predicate === "revenues").every((candidate) => candidate.conflictGroupId)).toBe(true);
+  });
 });
