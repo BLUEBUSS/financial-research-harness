@@ -55,7 +55,7 @@ const TableRuleSchema = z.object({
 
 const NarrativeRuleSchema = z.object({
   ...RuleCommon,
-  artifactKind: z.literal("text_block"),
+  artifactKind: z.enum(["text_block", "pdf_page_text"]),
   sections: z.array(nonEmpty).min(1),
   keywords: z.array(nonEmpty).min(1),
   maxExcerptChars: z.number().int().positive().max(600).optional()

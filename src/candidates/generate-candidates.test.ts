@@ -94,4 +94,12 @@ describe("deterministic fact candidate generation", () => {
     expect(result.candidates).toEqual([]);
     expect(result.diagnostics.join(" ")).toMatch(/period/i);
   });
+
+  it("generates bounded narrative candidates from page-addressable PDF text", () => {
+    const pdfProfile = ExtractionProfileSchema.parse({ ...profile, rules: [{ id: "rule_pdf", artifactKind: "pdf_page_text", entityIds: ["entity_example"], sourceDocumentIds: ["doc_example"], entityAliases: ["Example"], sections: ["pdf"], keywords: ["capacity"], predicate: "capacity_signal", riskTier: "medium", maxExcerptChars: 50 }] });
+    const pdfArtifact = artifact({ kind: "pdf_page_text", id: "artifact_pdf_1", sourceDocumentId: "doc_example", sourceHash, sourceClass: "primary", normalizedText: "Example capacity remains available.", pageNumber: 1, locator: { sourceHash, pageNumber: 1 }, parserName: "pdfjs", parserVersion: "pdf-v1", warnings: [] });
+    const result = generateCandidates({ artifacts: [pdfArtifact], profile: pdfProfile, inputHash: sourceHash });
+    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0]).toMatchObject({ predicate: "capacity_signal", matchedKeyword: "capacity", sourceArtifactIds: ["artifact_pdf_1"] });
+  });
 });

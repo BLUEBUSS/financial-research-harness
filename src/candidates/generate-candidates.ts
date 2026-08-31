@@ -52,7 +52,7 @@ function candidateFrom(input: {
     kind: "fact_candidate" as const,
     id: candidateId({ profile: input.profile, profileHash: input.profileHash, rule, ruleHash: input.ruleHash, inputHash: input.inputHash, artifactId: artifact.id, sourceDocumentId: artifact.sourceDocumentId, sourceHash: artifact.sourceHash, value: input.value, period: input.period, locator: artifact.locator }),
     version: 1,
-    candidateType: rule.artifactKind === "text_block" ? "narrative" as const : "structured" as const,
+    candidateType: rule.artifactKind === "text_block" || rule.artifactKind === "pdf_page_text" ? "narrative" as const : "structured" as const,
     riskTier: rule.riskTier,
     status: "pending_review" as const,
     ...(rule.entityIds?.[0] ? { subjectEntityId: rule.entityIds[0] } : {}),
@@ -127,10 +127,10 @@ function tableCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "tabl
   return candidate;
 }
 
-function narrativeCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "text_block" }>; rule: Extract<ExtractionRule, { artifactKind: "text_block" }>; profile: ExtractionProfile; inputHash: string }): FactCandidate | undefined {
+function narrativeCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "text_block" | "pdf_page_text" }>; rule: Extract<ExtractionRule, { artifactKind: "text_block" | "pdf_page_text" }>; profile: ExtractionProfile; inputHash: string }): FactCandidate | undefined {
   const { artifact, rule, profile, inputHash } = input;
   if (rule.sourceDocumentIds && !rule.sourceDocumentIds.includes(artifact.sourceDocumentId)) return undefined;
-  if (!rule.sections.includes(artifact.locator.section) || !includesText(artifact.normalizedText, rule.entityAliases)) return undefined;
+  if ((artifact.kind === "text_block" && !rule.sections.includes(artifact.locator.section)) || !includesText(artifact.normalizedText, rule.entityAliases)) return undefined;
   const lowered = artifact.normalizedText.toLocaleLowerCase();
   const matchedKeyword = rule.keywords.find((keyword) => lowered.includes(keyword.toLocaleLowerCase()));
   if (!matchedKeyword) return undefined;
@@ -162,6 +162,7 @@ export function generateCandidates(input: GenerateCandidatesInput): GenerateCand
       if (rule.artifactKind === "xbrl_fact" && artifact.kind === "xbrl_fact") candidate = xbrlCandidate({ artifact, rule, profile, inputHash: input.inputHash }, diagnostics);
       if (rule.artifactKind === "table_cell" && artifact.kind === "table_cell") candidate = tableCandidate({ artifact, rule, profile, inputHash: input.inputHash }, diagnostics);
       if (rule.artifactKind === "text_block" && artifact.kind === "text_block") candidate = narrativeCandidate({ artifact, rule, profile, inputHash: input.inputHash });
+      if (rule.artifactKind === "pdf_page_text" && artifact.kind === "pdf_page_text") candidate = narrativeCandidate({ artifact, rule, profile, inputHash: input.inputHash });
       if (candidate) candidates.push(candidate);
     }
   }

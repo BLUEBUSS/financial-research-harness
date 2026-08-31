@@ -1,6 +1,6 @@
 # Financial Research Harness
 
-> 状态：Phase 1 Research Core 已合入 `main`；Phase 1.5 进入真实 NVDA parser-first dogfood
+> 状态：Phase 1 Research Core 已合入 `main`；Phase 1.5 离线 parser-first gate 已完成，真实 NVDA dogfood pending
 >
 > 建立日期：2026-08-29
 >
@@ -20,7 +20,7 @@
 
 当前工作名只是描述性名称，不代表最终产品品牌。
 
-当前稳定基线位于 `main`。NVDA 仅作为 Company Research Project Protocol 的首个 reference case / golden fixture；运行时代码、schema、目录初始化、MCP、Skill 和测试基础设施保持 company-generic。Phase 1.5 将在独立分支 `codex/nvda-real-dogfood` 上实现真实资料的 parser-first 历史回放。
+当前稳定基线位于 `main`。NVDA 仅作为 Company Research Project Protocol 的首个 reference case / golden fixture；运行时代码、schema、目录初始化、MCP、Skill 和测试基础设施保持 company-generic。Phase 1.5 的离线 Steps 1–3 已通过；真实五-source hashes、人工 Facts review、三次 session 和 live replay 仍 pending。
 
 ## 目标优先级
 
@@ -122,6 +122,7 @@ A 建立和逐步完善公司资料
 - `docs/plans/README.md`：实施计划索引与 Phase 2 入口条件。
 - `docs/guides/codex-setup.md`：Codex、CLI 和本地 MCP 设置。
 - `docs/guides/nvda-dogfood.md`：NVDA reference case 的 dogfood 记录协议。
+- `docs/verification/phase-1.5-gate.md`：离线通过项与真实 live replay pending 清单。
 - `docs/guides/troubleshooting.md`：本地运行、索引和信任边界排查。
 
 ## 项目边界

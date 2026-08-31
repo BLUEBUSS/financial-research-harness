@@ -36,6 +36,38 @@ NVDA 是第一套 reference case，不改变 Research Project Protocol 的 compa
 7. 记录用户接受、修改、拒绝或暂缓及原因；
 8. 重建 SQLite，确认项目仍能恢复。
 
+## 离线回归命令
+
+离线测试使用 synthetic source bytes、注入 fetcher/PDF loader 和 temp project root：
+
+```powershell
+corepack pnpm test
+corepack pnpm typecheck
+corepack pnpm build
+```
+
+离线流程会停在 candidate review；至少 8 条 Facts 通过 review/promote 后，仍需用户显式执行 baseline candidate promotion。它不会自动写 accepted pointer。
+
+## 未来真实回放
+
+真实回放只能使用用户选择的外部目录，例如 `C:\Users\Administrator\Research\NVDA`，不得把该路径写入 runtime。运行前只在本机设置 `FRH_SEC_USER_AGENT`；其值绝不写入项目、日志或响应。
+
+```powershell
+corepack pnpm research dogfood init <project-root> --case nvda
+corepack pnpm research dogfood run <project-root> --window baseline
+corepack pnpm research candidate list <project-root> --status pending_review
+corepack pnpm research candidate review <project-root> <candidate-id> --action accept --reviewer <id> --reason <reason> --expected-version <n> --expected-hash <hash>
+corepack pnpm research candidate promote <project-root> <candidate-id>
+corepack pnpm research dogfood run <project-root> --window update
+corepack pnpm research dogfood status <project-root>
+```
+
+人工门槛：baseline review 8–12 条；baseline pointer 必须显式 promote；update Facts/Changes/Proposals 必须逐步 review；fresh task 必须恢复同一 accepted baseline；每次回放保存 session log，目标是三次记录而非自动宣称完成。
+
+## Session log checklist
+
+除下方模板外，记录 source pack/profile/parser hashes、candidate quality numerator/denominator、失败 diagnostics 和下一步人工动作。
+
 ## 评估重点
 
 - Claim 级引用是否能回到原始文件和 locator；

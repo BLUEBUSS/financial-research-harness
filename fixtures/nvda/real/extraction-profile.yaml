@@ -51,11 +51,11 @@ rules:
     riskTier: high
     maxExcerptChars: 400
   - id: rule_tsmc_packaging
-    artifactKind: text_block
+    artifactKind: pdf_page_text
     entityIds: [entity_tsmc]
     sourceDocumentIds: [source_tsmc_q2_2024_transcript]
     entityAliases: [TSMC, Taiwan Semiconductor Manufacturing Company]
-    sections: [Management Discussion, Outlook]
+    sections: [pdf]
     keywords: [CoWoS, advanced packaging, capacity]
     predicate: advanced_packaging_signal
     riskTier: high
