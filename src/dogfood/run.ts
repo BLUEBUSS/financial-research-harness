@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { canonicalJson } from "../change/assessment-hash.js";
@@ -17,6 +17,7 @@ import { parseHtmlDocument } from "../parsing/html-parser.js";
 import { parseInlineXbrl } from "../parsing/xbrl-parser.js";
 import { parsePdfDocument, type PdfLoader } from "../parsing/pdf-parser.js";
 import { withFileMutex } from "../storage/file-mutex.js";
+import { atomicWriteText } from "../storage/atomic-write.js";
 
 const WindowSchema = z.enum(["baseline", "update"]);
 const CheckpointStageSchema = z.enum(["pending_review", "ready_for_baseline", "baseline_awaiting_user_promotion", "baseline_complete", "update_pending_review", "delta_ready", "failure"]);
@@ -77,12 +78,6 @@ function checkpointPath(projectRoot: string, window: "baseline" | "update"): str
   return join(projectRoot, ".research", "dogfood", `${window}.checkpoint.json`);
 }
 
-async function atomicWrite(path: string, content: string): Promise<void> {
-  const temp = `${path}.${randomUUID()}.tmp`;
-  await writeFile(temp, content, "utf8");
-  try { await rename(temp, path); } finally { await rm(temp, { force: true }); }
-}
-
 function checkpointHash(value: Omit<DogfoodCheckpoint, "checkpointHash">): string {
   return hash(value);
 }
@@ -92,7 +87,7 @@ async function writeCheckpoint(projectRoot: string, checkpoint: Omit<DogfoodChec
   const path = checkpointPath(projectRoot, parsed.window);
   await withFileMutex(join(projectRoot, ".research", "dogfood", "checkpoint.mutex"), async () => {
     await mkdir(join(projectRoot, ".research", "dogfood"), { recursive: true });
-    await atomicWrite(path, `${JSON.stringify(parsed, null, 2)}\n`);
+    await atomicWriteText(path, `${JSON.stringify(parsed, null, 2)}\n`);
   });
   return parsed;
 }
@@ -119,11 +114,11 @@ async function writeSourceMetadata(projectRoot: string, source: SourcePack["sour
     const stableDocument = { ...document, parseStatus: undefined };
     if (canonicalJson(stableExisting) !== canonicalJson(stableDocument)) throw new Error(`source metadata identity mismatch for ${source.id}`);
     if (existing.parseStatus === document.parseStatus) return existing;
-    await atomicWrite(path, `${JSON.stringify(document, null, 2)}\n`);
+    await atomicWriteText(path, `${JSON.stringify(document, null, 2)}\n`);
     return document;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    await atomicWrite(path, `${JSON.stringify(document, null, 2)}\n`);
+    await atomicWriteText(path, `${JSON.stringify(document, null, 2)}\n`);
     return document;
   }
 }

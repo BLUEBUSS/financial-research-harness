@@ -1,11 +1,12 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { canonicalJson } from "../change/assessment-hash.js";
 import { CandidateReviewActionSchema, FactSchema, CandidateReviewEventSchema, FactCandidateSchema, SafeIdentifierSchema, SourceDocumentSchema, type CandidateReviewAction, type CandidateReviewEvent, type Fact, type FactCandidate, type SourceDocument } from "../domain/schemas.js";
 import { validateFact } from "../evidence/fact-gate.js";
 import { withFileMutex } from "../storage/file-mutex.js";
+import { atomicWriteText } from "../storage/atomic-write.js";
 import { actionStatus, candidateTransition } from "./review.js";
 
 const CandidateStateSchema = z.object({
@@ -51,16 +52,6 @@ function statePaths(root: string) {
 
 function emptyState() {
   return CandidateStateSchema.parse({ kind: "candidate-state", version: 1, candidates: [], reviewEvents: [] });
-}
-
-async function atomicWrite(path: string, content: string): Promise<void> {
-  const temp = `${path}.${randomUUID()}.tmp`;
-  await writeFile(temp, content, "utf8");
-  try {
-    await rename(temp, path);
-  } finally {
-    await rm(temp, { force: true });
-  }
 }
 
 function stateHash(state: z.infer<typeof CandidateStateSchema>): string {
@@ -135,8 +126,8 @@ async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateS
     projectId
   });
   await mkdir(paths.directory, { recursive: true });
-  await atomicWrite(paths.state, `${JSON.stringify(parsed, null, 2)}\n`);
-  await atomicWrite(paths.manifest, `${JSON.stringify(manifest, null, 2)}\n`);
+  await atomicWriteText(paths.state, `${JSON.stringify(parsed, null, 2)}\n`);
+  await atomicWriteText(paths.manifest, `${JSON.stringify(manifest, null, 2)}\n`);
   const view = ["# Candidate review", "", ...parsed.candidates.map((candidate) => [
     `## ${candidate.id} (${candidate.status})`,
     `- predicate: ${candidate.predicate}`,
@@ -144,7 +135,7 @@ async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateS
     `- source locator: ${JSON.stringify(candidate.provenance[0]?.locator)}`,
     ...(candidate.excerpt ? [`- excerpt: ${candidate.excerpt}`] : [])
   ].join("\n")), ""].join("\n");
-  await atomicWrite(paths.view, view);
+  await atomicWriteText(paths.view, view);
 }
 
 async function readFacts(path: string): Promise<Fact[]> {
@@ -294,7 +285,7 @@ export class CandidateStore {
       const existing = existingFacts.find((item) => item.id === fact.id);
       if (existing) throw new Error("fact already exists but candidate promotion state is incomplete");
       await mkdir(join(this.input.root, "extracted", "documents", sourceDocument.id), { recursive: true });
-      await atomicWrite(factsPath, `${[...existingFacts, fact].sort((left, right) => left.id.localeCompare(right.id)).map((item) => JSON.stringify(item)).join("\n")}\n`);
+      await atomicWriteText(factsPath, `${[...existingFacts, fact].sort((left, right) => left.id.localeCompare(right.id)).map((item) => JSON.stringify(item)).join("\n")}\n`);
       const promoted = FactCandidateSchema.parse({ ...candidate, promotedFactId: fact.id });
       await writeStateUnlocked(this.input.root, { ...state, candidates: state.candidates.map((item) => item.id === id ? promoted : item) }, this.input.projectId);
       return fact;
