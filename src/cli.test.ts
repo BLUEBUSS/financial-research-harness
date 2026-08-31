@@ -116,7 +116,7 @@ describe("local research CLI", () => {
     try {
       const initialized = await run(["init", root, "--symbol", "ACME"]);
       expect(initialized.code).toBe(0);
-      const reset = await run(["dogfood", "reset", root, "--window", "baseline", "--reason", "prepare calibration"]);
+      const reset = await run(["dogfood", "reset", root, "--window", "baseline", "--reason", "prepare calibration", "--archive-pending-candidates"]);
       expect(reset.code).toBe(0);
       expect(JSON.parse(reset.output)).toMatchObject({ status: "nothing_to_reset", window: "baseline" });
     } finally {

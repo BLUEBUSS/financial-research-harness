@@ -154,4 +154,21 @@ describe("safe dogfood checkpoint reset", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("archives checkpoint-referenced pending candidates only when explicitly enabled", async () => {
+    const root = await setupRoot();
+    try {
+      const hash = "f".repeat(64);
+      const pending = FactCandidateSchema.parse({ kind: "fact_candidate", id: "candidate_pending", version: 1, candidateType: "structured", riskTier: "high", status: "pending_review", subjectEntityId: "entity_reset", predicate: "revenue", value: "1", unit: "USD", period: "2025-01-01", sourceClass: "primary", sourceArtifactIds: ["artifact_pending"], provenance: [{ artifactId: "artifact_pending", sourceDocumentId: "doc_pending", sourceHash: hash, sourceClass: "primary", locator: { sourceHash: hash, pageNumber: 1 }, parserName: "pdfjs", parserVersion: "pdf-v1" }], ruleId: "rule_pending", inputHash: hash, profileId: "profile_pending", profileHash: hash, ruleHash: hash });
+      await new CandidateStore({ root, projectId: "project_reset" }).create(pending);
+      await writeActiveCheckpoint(root, legacyCheckpoint({ candidateIds: [pending.id] }));
+      await expect(resetDogfood({ projectRoot: root, window: "baseline", reason: "calibrate duplicate candidates" })).rejects.toThrow(/candidate/i);
+      const result = await resetDogfood({ projectRoot: root, window: "baseline", reason: "calibrate duplicate candidates", reviewer: "calibration_user", archivePendingCandidates: true });
+      expect(result.status).toBe("archived");
+      await expect(access(join(root, ".research", "candidates", "archive"))).resolves.toBeUndefined();
+      await expect(access(join(root, ".research", "dogfood", "baseline.checkpoint.json"))).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

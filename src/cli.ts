@@ -95,7 +95,7 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
       const projectRoot = args[2];
       const window = option(args, "--window");
       if (!projectRoot || (window !== "baseline" && window !== "update")) throw new Error("usage: dogfood reset <project> --window baseline|update --reason <reason>");
-      write(io, await resetDogfood({ projectRoot: resolve(projectRoot), window, reason: requiredOption(args, "--reason") }));
+      write(io, await resetDogfood({ projectRoot: resolve(projectRoot), window, reason: requiredOption(args, "--reason"), archivePendingCandidates: args.includes("--archive-pending-candidates") }));
       return 0;
     }
 

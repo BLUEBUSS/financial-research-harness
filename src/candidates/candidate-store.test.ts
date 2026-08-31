@@ -187,4 +187,38 @@ describe("candidate state and promotion store", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("archives only untouched pending candidates with content-addressed records", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-archive-"));
+    try {
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const first = await store.create(candidate({ id: "candidate_archive_1" }));
+      const second = await store.create(candidate({ id: "candidate_archive_2" }));
+      const result = await store.archivePending({ ids: [first.id], reason: "recalibrate duplicate candidates", reviewer: "calibration_user", now: "2026-09-01T01:00:00Z" });
+      expect(result.status).toBe("archived");
+      expect(result.archivePaths[0]).toMatch(/\.research[\\/]candidates[\\/]archive[\\/]candidate_archive_1-[0-9a-f]{64}\.json$/);
+      expect((await store.list()).map((item) => item.id)).toEqual([second.id]);
+      expect(JSON.parse(await readFile(result.archivePaths[0]!, "utf8"))).toEqual(first);
+      expect(JSON.parse(await readFile(result.auditPath!, "utf8"))).toMatchObject({ reason: "recalibrate duplicate candidates", reviewer: "calibration_user", candidateIds: [first.id] });
+      await expect(store.archivePending({ ids: [second.id], reason: "try reviewed", reviewer: "user" })).resolves.toMatchObject({ status: "archived" });
+      await expect(store.archivePending({ ids: [first.id], reason: "repeat", reviewer: "user" })).resolves.toMatchObject({ status: "already_archived" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("validates all archive targets before writing and rejects reviewed or promoted candidates", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-archive-guard-"));
+    try {
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const reviewed = await store.create(candidate({ id: "candidate_reviewed" }));
+      await store.review(reviewed.id, { action: "defer", reviewer: "user", reason: "Need more evidence.", expectedVersion: 1, expectedHash: store.hash(reviewed) });
+      const pending = await store.create(candidate({ id: "candidate_pending" }));
+      await expect(store.archivePending({ ids: [reviewed.id, "candidate_missing"], reason: "invalid batch", reviewer: "user" })).rejects.toThrow(/candidate|pending|target/i);
+      expect((await store.list()).map((item) => item.id)).toEqual([reviewed.id, pending.id]);
+      await expect(store.archivePending({ ids: [reviewed.id], reason: "reviewed", reviewer: "user" })).rejects.toThrow(/review|pending/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

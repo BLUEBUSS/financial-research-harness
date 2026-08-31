@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { canonicalJson } from "../change/assessment-hash.js";
@@ -46,6 +46,12 @@ export interface CandidateLifecycleSummary {
   promotedCount: number;
 }
 
+export interface CandidateArchiveResult {
+  status: "archived" | "already_archived";
+  archivePaths: string[];
+  auditPath: string;
+}
+
 function statePaths(root: string) {
   return {
     directory: join(root, "candidates"),
@@ -54,6 +60,10 @@ function statePaths(root: string) {
     view: join(root, "candidates", "review.md"),
     mutex: join(root, "candidates", "state.mutex")
   };
+}
+
+function archiveDirectory(root: string): string {
+  return join(root, ".research", "candidates", "archive");
 }
 
 function emptyState() {
@@ -220,6 +230,64 @@ export class CandidateStore {
       }
       if (additions.length > 0) await writeStateUnlocked(this.input.root, { ...state, candidates: [...state.candidates, ...additions] }, this.input.projectId);
       return [...state.candidates, ...additions];
+    });
+  }
+
+  async archivePending(input: { ids: string[]; reason: string; reviewer: string; now?: string }): Promise<CandidateArchiveResult> {
+    if (input.ids.length === 0 || new Set(input.ids).size !== input.ids.length) throw new Error("archive requires unique pending candidate ids");
+    if (!input.reason.trim() || !input.reviewer.trim()) throw new Error("archive reason and reviewer are required");
+    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+      const state = await readStateUnlocked(this.input.root, this.input.projectId);
+      const byId = new Map(state.candidates.map((candidate) => [candidate.id, candidate]));
+      const targetCandidates: FactCandidate[] = [];
+      const alreadyArchived = new Map<string, string>();
+      for (const id of input.ids) {
+        const target = byId.get(id);
+        if (!target) {
+          const matches = (await readdir(archiveDirectory(this.input.root)).catch(() => [])).filter((name) => name.startsWith(`${id}-`) && name.endsWith(".json"));
+          if (matches.length !== 1) throw new Error(`candidate not found for archive: ${id}`);
+          const archived = FactCandidateSchema.parse(JSON.parse(await readFile(join(archiveDirectory(this.input.root), matches[0]!), "utf8")));
+          if (this.hash(archived) !== matches[0]!.slice(id.length + 1, -5)) throw new Error(`candidate archive integrity failure for ${id}`);
+          alreadyArchived.set(id, join(archiveDirectory(this.input.root), matches[0]!));
+          continue;
+        }
+        if (target.status !== "pending_review" || target.promotedFactId) throw new Error(`candidate ${id} is not untouched pending_review`);
+        if (state.reviewEvents.some((event) => event.candidateId === id)) throw new Error(`candidate ${id} already has a review event`);
+        targetCandidates.push(target);
+      }
+      await mkdir(archiveDirectory(this.input.root), { recursive: true });
+      const archivePaths: string[] = [...alreadyArchived.values()];
+      let allAlreadyArchived = true;
+      for (const target of targetCandidates) {
+        const content = `${JSON.stringify(target, null, 2)}\n`;
+        const contentHash = this.hash(target);
+        const path = join(archiveDirectory(this.input.root), `${target.id}-${contentHash}.json`);
+        try {
+          const existing = await readFile(path, "utf8");
+          if (existing !== content) throw new Error(`candidate archive collision for ${target.id}`);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          await atomicWriteText(path, content);
+          allAlreadyArchived = false;
+        }
+        archivePaths.push(path);
+      }
+      const auditHash = createHash("sha256").update(canonicalJson({ ids: input.ids.slice().sort(), archivePaths }), "utf8").digest("hex");
+      const auditPath = join(archiveDirectory(this.input.root), `pending-${auditHash}.audit.json`);
+      if (targetCandidates.length === 0) return { status: "already_archived", archivePaths, auditPath };
+      const audit = `${JSON.stringify({ kind: "financial-research-candidate-archive", version: 1, candidateIds: input.ids.slice().sort(), archivePaths, reason: input.reason.trim(), reviewer: input.reviewer.trim(), archivedAt: input.now ?? new Date().toISOString() }, null, 2)}\n`;
+      try {
+        const existing = await readFile(auditPath, "utf8");
+        if (existing !== audit) throw new Error("candidate archive audit collision; refusing overwrite");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        await atomicWriteText(auditPath, audit);
+        allAlreadyArchived = false;
+      }
+      if (state.candidates.some((candidate) => input.ids.includes(candidate.id))) {
+        await writeStateUnlocked(this.input.root, { ...state, candidates: state.candidates.filter((candidate) => !input.ids.includes(candidate.id)) }, this.input.projectId);
+      }
+      return { status: allAlreadyArchived ? "already_archived" : "archived", archivePaths, auditPath };
     });
   }
 
