@@ -100,7 +100,7 @@ describe("parser-first offline dogfood", () => {
       const baselineCandidates = await new CandidateStore({ root, projectId: "project_nvda" }).list("pending_review");
       expect(baselineCandidates.map((candidate) => candidate.ruleId)).toEqual(expect.arrayContaining(["rule_nvda_revenue", "rule_nvda_gross_profit"]));
       expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "html-v1" })).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "text_block" })]));
-      expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "xbrl-v2" })).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "xbrl_fact", concept: "us-gaap:Revenue", sourceHash: expect.any(String) })]));
+      expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "xbrl-v2" })).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "xbrl_fact", concept: "us-gaap:Revenues", contextScope: "consolidated", sourceHash: expect.any(String) })]));
       await promotePending(root, "offline_fixture_reviewer");
       const afterFacts = await runDogfood({ projectRoot: root, window: "baseline", sourcePack: pack, profile, fetcher, pdfLoader, now: "2026-09-01T00:01:00Z" });
       expect(afterFacts.status).toBe("baseline_awaiting_user_promotion");

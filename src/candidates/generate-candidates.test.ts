@@ -103,6 +103,14 @@ describe("deterministic fact candidate generation", () => {
     expect(result.candidates[0]).toMatchObject({ predicate: "capacity_signal", matchedKeyword: "capacity", sourceArtifactIds: ["artifact_pdf_1"] });
   });
 
+  it("diagnoses a PDF narrative source-scope mismatch instead of silently accepting it", () => {
+    const pdfProfile = ExtractionProfileSchema.parse({ ...profile, rules: [{ id: "rule_pdf_scope", artifactKind: "pdf_page_text", entityIds: ["entity_example"], sourceDocumentIds: ["doc_example"], entityAliases: ["Example"], sections: ["pdf"], keywords: ["capacity"], predicate: "capacity_signal", riskTier: "medium", maxExcerptChars: 50 }] });
+    const pdfArtifact = artifact({ kind: "pdf_page_text", id: "artifact_pdf_other", sourceDocumentId: "doc_other", sourceHash, sourceClass: "primary", normalizedText: "Example capacity remains available.", pageNumber: 1, locator: { sourceHash, pageNumber: 1 }, parserName: "pdfjs", parserVersion: "pdf-v1", warnings: [] });
+    const result = generateCandidates({ artifacts: [pdfArtifact], profile: pdfProfile, inputHash: sourceHash });
+    expect(result.candidates).toEqual([]);
+    expect(result.diagnostics.join(" ")).toMatch(/source|scope/i);
+  });
+
   it("excludes dimensional facts with a diagnostic when a rule allows consolidated only", () => {
     const dimensional = artifact({ ...xbrlArtifact, id: "artifact_dimensional", contextScope: "dimensional", dimensions: [{ kind: "explicit", dimension: "ex:RegionAxis", member: "ex:USMember" }], locator: { sourceHash, concept: "ex:Revenue", contextId: "ctx_1", occurrence: 1, contextScope: "dimensional", dimensions: [{ kind: "explicit", dimension: "ex:RegionAxis", member: "ex:USMember" }] } });
     const result = generateCandidates({ artifacts: [dimensional], profile, inputHash: sourceHash });

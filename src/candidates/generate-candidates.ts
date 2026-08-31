@@ -131,9 +131,12 @@ function tableCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "tabl
   return candidate;
 }
 
-function narrativeCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "text_block" | "pdf_page_text" }>; rule: Extract<ExtractionRule, { artifactKind: "text_block" | "pdf_page_text" }>; profile: ExtractionProfile; inputHash: string }): FactCandidate | undefined {
+function narrativeCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "text_block" | "pdf_page_text" }>; rule: Extract<ExtractionRule, { artifactKind: "text_block" | "pdf_page_text" }>; profile: ExtractionProfile; inputHash: string }, diagnostics: string[]): FactCandidate | undefined {
   const { artifact, rule, profile, inputHash } = input;
-  if (rule.sourceDocumentIds && !rule.sourceDocumentIds.includes(artifact.sourceDocumentId)) return undefined;
+  if (rule.sourceDocumentIds && !rule.sourceDocumentIds.includes(artifact.sourceDocumentId)) {
+    diagnostics.push(`source scope mismatch for ${artifact.id} under ${rule.id}`);
+    return undefined;
+  }
   if ((artifact.kind === "text_block" && !rule.sections.includes(artifact.locator.section)) || !includesText(artifact.normalizedText, rule.entityAliases)) return undefined;
   const lowered = artifact.normalizedText.toLocaleLowerCase();
   const matchedKeyword = rule.keywords.find((keyword) => lowered.includes(keyword.toLocaleLowerCase()));
@@ -165,8 +168,8 @@ export function generateCandidates(input: GenerateCandidatesInput): GenerateCand
       let candidate: FactCandidate | undefined;
       if (rule.artifactKind === "xbrl_fact" && artifact.kind === "xbrl_fact") candidate = xbrlCandidate({ artifact, rule, profile, inputHash: input.inputHash }, diagnostics);
       if (rule.artifactKind === "table_cell" && artifact.kind === "table_cell") candidate = tableCandidate({ artifact, rule, profile, inputHash: input.inputHash }, diagnostics);
-      if (rule.artifactKind === "text_block" && artifact.kind === "text_block") candidate = narrativeCandidate({ artifact, rule, profile, inputHash: input.inputHash });
-      if (rule.artifactKind === "pdf_page_text" && artifact.kind === "pdf_page_text") candidate = narrativeCandidate({ artifact, rule, profile, inputHash: input.inputHash });
+      if (rule.artifactKind === "text_block" && artifact.kind === "text_block") candidate = narrativeCandidate({ artifact, rule, profile, inputHash: input.inputHash }, diagnostics);
+      if (rule.artifactKind === "pdf_page_text" && artifact.kind === "pdf_page_text") candidate = narrativeCandidate({ artifact, rule, profile, inputHash: input.inputHash }, diagnostics);
       if (candidate) candidates.push(candidate);
     }
   }
