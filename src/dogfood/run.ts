@@ -20,6 +20,7 @@ import { withFileMutex } from "../storage/file-mutex.js";
 
 const WindowSchema = z.enum(["baseline", "update"]);
 const CheckpointStageSchema = z.enum(["pending_review", "ready_for_baseline", "baseline_awaiting_user_promotion", "baseline_complete", "update_pending_review", "delta_ready", "failure"]);
+const fatalParserDiagnostics = new Set(["malformed-pdf", "encrypted-or-restricted-pdf", "restricted-pdf", "empty-pdf", "image-only-or-empty-pdf"]);
 
 export const DogfoodCheckpointSchema = z.object({
   kind: z.literal("financial-research-dogfood-checkpoint"),
@@ -214,7 +215,9 @@ export async function runDogfood(input: { projectRoot: string; window: "baseline
       const sourceDiagnostics = parsedResults.flatMap((parsed) => parsed.diagnostics);
       warnings.push(...sourceWarnings);
       diagnostics.push(...sourceDiagnostics);
-      const parseStatus = sourceDiagnostics.length > 0 || sourceWarnings.length > 0 ? "partial" : "parsed";
+      const sourceFatal = [...sourceWarnings, ...sourceDiagnostics].some((message) => [...fatalParserDiagnostics].some((fatal) => message.includes(fatal)));
+      if (sourceFatal) sourceFailure = true;
+      const parseStatus = sourceFatal ? "failed" : sourceDiagnostics.length > 0 || sourceWarnings.length > 0 ? "partial" : "parsed";
       const document = await writeSourceMetadata(projectRoot, source, downloaded.originalPath, downloaded.contentHash, downloaded.observedAt, parseStatus);
       for (const parsed of parsedResults) {
         artifacts.push(...parsed.artifacts);

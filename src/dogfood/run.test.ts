@@ -2,6 +2,7 @@ import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { PermissionFlag } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { CandidateStore } from "../candidates/candidate-store.js";
 import { ExtractionProfileSchema } from "../candidates/extraction-profile.js";
 import { SourcePackSchema } from "../ingestion/source-pack.js";
@@ -190,6 +191,57 @@ describe("offline dogfood orchestration", () => {
       expect(first.candidateCount).toBe(8);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks fatal PDF sources but continues ordinary HTML and partial low-coverage sources", async () => {
+    const malformedRoot = await bootstrapOffline();
+    const pdfPack = SourcePackSchema.parse({ ...pack, sources: [{ ...pack.sources[0]!, sourceUrl: "https://offline.example/malformed.pdf", format: "pdf" }] });
+    try {
+      const malformed = await runDogfood({ projectRoot: malformedRoot, window: "baseline", sourcePack: pdfPack, profile, fetcher: async () => new Response("not a pdf", { status: 200 }), now: "2026-08-31T00:00:00Z" });
+      expect(malformed.status).toBe("failure");
+      expect(malformed.diagnostics).toContain("malformed-pdf");
+      expect(JSON.parse(await readFile(join(malformedRoot, "extracted", "documents", "source_nvda_fy2024_10k", "metadata.json"), "utf8")).parseStatus).toBe("failed");
+    } finally {
+      await rm(malformedRoot, { recursive: true, force: true });
+    }
+
+    const restrictedRoot = await bootstrapOffline();
+    try {
+      const restricted = await runDogfood({
+        projectRoot: restrictedRoot,
+        window: "baseline",
+        sourcePack: pdfPack,
+        profile,
+        fetcher: async () => new Response("synthetic pdf bytes", { status: 200 }),
+        pdfLoader: () => ({ promise: Promise.resolve({ numPages: 1, getPermissions: async () => new Set([PermissionFlag.PRINT]), getPage: async () => { throw new Error("must not read"); } }), destroy: async () => undefined }),
+        now: "2026-08-31T00:00:00Z"
+      });
+      expect(restricted.status).toBe("failure");
+      expect(restricted.diagnostics).toContain("restricted-pdf");
+    } finally {
+      await rm(restrictedRoot, { recursive: true, force: true });
+    }
+
+    const partialRoot = await bootstrapOffline();
+    const partialLoader = () => ({ promise: Promise.resolve({ numPages: 2, getPermissions: async () => null, getPage: async (page: number) => ({ getTextContent: async () => ({ items: page === 1 ? [{ str: "readable page" }] : [] }) }) }), destroy: async () => undefined });
+    try {
+      const partial = await runDogfood({ projectRoot: partialRoot, window: "baseline", sourcePack: pdfPack, profile, fetcher: async () => new Response("synthetic pdf bytes", { status: 200 }), pdfLoader: partialLoader, now: "2026-08-31T00:00:00Z" });
+      expect(partial.status).not.toBe("failure");
+      expect(partial.diagnostics).toContain("low-text-coverage");
+      expect(JSON.parse(await readFile(join(partialRoot, "extracted", "documents", "source_nvda_fy2024_10k", "metadata.json"), "utf8")).parseStatus).toBe("partial");
+    } finally {
+      await rm(partialRoot, { recursive: true, force: true });
+    }
+
+    const blankRoot = await bootstrapOffline();
+    try {
+      const blankBytes = await readFile(resolve("fixtures/parsing/sample-blank.pdf"));
+      const blank = await runDogfood({ projectRoot: blankRoot, window: "baseline", sourcePack: pdfPack, profile, fetcher: async () => new Response(blankBytes, { status: 200 }), now: "2026-08-31T00:00:00Z" });
+      expect(blank.status).toBe("failure");
+      expect(blank.diagnostics).toContain("image-only-or-empty-pdf");
+    } finally {
+      await rm(blankRoot, { recursive: true, force: true });
     }
   });
 });
