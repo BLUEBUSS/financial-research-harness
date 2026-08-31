@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { PermissionFlag } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { createHash } from "node:crypto";
+import { canonicalJson } from "../change/assessment-hash.js";
 import { CandidateStore } from "../candidates/candidate-store.js";
 import { ExtractionProfileSchema } from "../candidates/extraction-profile.js";
 import { SourcePackSchema } from "../ingestion/source-pack.js";
@@ -58,6 +60,7 @@ describe("offline dogfood orchestration", () => {
       expect(result.summaryText).not.toContain(html);
       await expect(access(join(root, "source-pack.lock.json"))).resolves.toBeUndefined();
       expect((await readDogfoodCheckpoint(root, "baseline"))?.projectId).toBe("project_nvda");
+      expect((await readDogfoodCheckpoint(root, "baseline"))?.version).toBe(2);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -107,7 +110,7 @@ describe("offline dogfood orchestration", () => {
       await writeFile(checkpointPath, `${JSON.stringify({ ...checkpoint, candidateCount: checkpoint.candidateCount - 1 })}\n`);
       const stale = await runDogfood({ projectRoot: root, window: "baseline", sourcePack: pack, profile, fetcher, now: "2026-08-31T00:00:00Z", parserVersions: { html: "html-v2", xbrl: "xbrl-v1", pdf: "pdf-v1" } as never });
       expect(stale.status).toBe("failure");
-      expect(stale.diagnostics.join(" ")).toMatch(/identity|checkpoint/i);
+      expect(JSON.stringify(stale.diagnostics)).toMatch(/identity|checkpoint/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -200,7 +203,7 @@ describe("offline dogfood orchestration", () => {
     try {
       const malformed = await runDogfood({ projectRoot: malformedRoot, window: "baseline", sourcePack: pdfPack, profile, fetcher: async () => new Response("not a pdf", { status: 200 }), now: "2026-08-31T00:00:00Z" });
       expect(malformed.status).toBe("failure");
-      expect(malformed.diagnostics).toContain("malformed-pdf");
+      expect(JSON.stringify(malformed.diagnostics)).toContain("pdf_fatal");
       expect(JSON.parse(await readFile(join(malformedRoot, "extracted", "documents", "source_nvda_fy2024_10k", "metadata.json"), "utf8")).parseStatus).toBe("failed");
     } finally {
       await rm(malformedRoot, { recursive: true, force: true });
@@ -218,7 +221,7 @@ describe("offline dogfood orchestration", () => {
         now: "2026-08-31T00:00:00Z"
       });
       expect(restricted.status).toBe("failure");
-      expect(restricted.diagnostics).toContain("restricted-pdf");
+      expect(JSON.stringify(restricted.diagnostics)).toContain("pdf_fatal");
     } finally {
       await rm(restrictedRoot, { recursive: true, force: true });
     }
@@ -228,7 +231,7 @@ describe("offline dogfood orchestration", () => {
     try {
       const partial = await runDogfood({ projectRoot: partialRoot, window: "baseline", sourcePack: pdfPack, profile, fetcher: async () => new Response("synthetic pdf bytes", { status: 200 }), pdfLoader: partialLoader, now: "2026-08-31T00:00:00Z" });
       expect(partial.status).not.toBe("failure");
-      expect(partial.diagnostics).toContain("low-text-coverage");
+      expect(JSON.stringify(partial.diagnostics)).toContain("other");
       expect(JSON.parse(await readFile(join(partialRoot, "extracted", "documents", "source_nvda_fy2024_10k", "metadata.json"), "utf8")).parseStatus).toBe("partial");
     } finally {
       await rm(partialRoot, { recursive: true, force: true });
@@ -239,9 +242,45 @@ describe("offline dogfood orchestration", () => {
       const blankBytes = await readFile(resolve("fixtures/parsing/sample-blank.pdf"));
       const blank = await runDogfood({ projectRoot: blankRoot, window: "baseline", sourcePack: pdfPack, profile, fetcher: async () => new Response(blankBytes, { status: 200 }), now: "2026-08-31T00:00:00Z" });
       expect(blank.status).toBe("failure");
-      expect(blank.diagnostics).toContain("image-only-or-empty-pdf");
+      expect(JSON.stringify(blank.diagnostics)).toContain("pdf_fatal");
     } finally {
       await rm(blankRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a legacy v1 checkpoint without using it as a new v2 write", async () => {
+    const root = await bootstrapOffline();
+    try {
+      const legacy = {
+        kind: "financial-research-dogfood-checkpoint",
+        version: 1,
+        projectId: "project_nvda",
+        window: "baseline",
+        sourcePackId: "legacy_pack",
+        sourcePackHash: "a".repeat(64),
+        profileId: "legacy_profile",
+        profileHash: "b".repeat(64),
+        parserVersions: { html: "html-v1", xbrl: "xbrl-v1", pdf: "pdf-v1" },
+        sourceIds: ["source_legacy"],
+        candidateIds: [],
+        candidateCount: 0,
+        factCount: 0,
+        deltaCount: 0,
+        changeCount: 0,
+        inputHash: "c".repeat(64),
+        outputHash: "d".repeat(64),
+        stage: "pending_review",
+        warnings: Array.from({ length: 317 }, () => "legacy warning"),
+        diagnostics: Array.from({ length: 322 }, () => "legacy diagnostic"),
+        nextRequiredAction: "legacy review"
+      };
+      const checkpoint = { ...legacy, checkpointHash: createHash("sha256").update(canonicalJson(legacy), "utf8").digest("hex") };
+      await mkdir(join(root, ".research", "dogfood"), { recursive: true });
+      await writeFile(join(root, ".research", "dogfood", "baseline.checkpoint.json"), JSON.stringify(checkpoint));
+      const read = await readDogfoodCheckpoint(root, "baseline");
+      expect(read).toMatchObject({ version: 1, candidateCount: 0, warnings: expect.any(Array), diagnostics: expect.any(Array) });
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });
