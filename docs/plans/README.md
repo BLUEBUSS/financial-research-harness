@@ -22,3 +22,5 @@ v0.1 产品发现和架构设计已经确认。实施计划将依据已批准设
 - `2026-08-30-b-first-bounded-agent-scanner.md`：B-first 规则匹配与 bounded Agent assessment 的实施计划，已完成并合入 `main`。
 - `2026-08-30-real-nvda-dogfood-design.md`：Phase 1.5 真实 NVDA 历史回放的已确认产品与技术设计。
 - `2026-08-30-real-nvda-dogfood.md`：Parser-first 资料解析、候选审核与真实 Source Pack 回放实施计划。
+- `2026-09-01-live-source-calibration-design.md`：基于真实 SEC artifacts 的 company-generic 校准设计。
+- `2026-09-01-live-source-calibration.md`：XBRL context、PDF narrative、bounded diagnostics 和 checkpoint reset 实施计划。
