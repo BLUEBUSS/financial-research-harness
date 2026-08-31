@@ -75,6 +75,18 @@ reset 只归档 derived checkpoint，不删除 originals、source lock、metadat
 
 Calibration 期间新的 XBRL parser 使用 `xbrl-v2`：context scope、dimensions、profile hash 和 source locator 必须一并记录。旧 `xbrl-v1` artifacts 不删除、不混入新 run；先 archive/reset derived checkpoint，再用新 profile hash 重跑。run/status 只展示 bounded diagnostics 的 counts、samples、full path/hash 和 next action，完整 diagnostics 留在项目内部供审计。
 
+## Duplicate calibration 顺序
+
+当真实 baseline 发现同一 source/context/value/unit/period 的重复 XBRL artifacts 时，先确认没有 review event、Fact 或 accepted baseline，再执行：
+
+1. `research dogfood reset <project> --window baseline --reason "archive duplicate pending candidates" --archive-pending-candidates`；
+2. 检查 `.research/candidates/archive/`、checkpoint archive、diagnostics full hash；
+3. 复用 locked originals，以 `xbrl-v2` 和新 profile hash 重跑；
+4. 预期得到约 10 条 NVIDIA consolidated Revenues/GrossProfit pending candidates；
+5. 由用户逐条 review 后再 promote Facts 和 baseline。
+
+该校准只解决候选去重与可审计性，不代表真实候选已被 review，也不改变 live pending 状态。
+
 ## 评估重点
 
 - Claim 级引用是否能回到原始文件和 locator；
