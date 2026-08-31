@@ -83,6 +83,10 @@ function xbrlCandidate(input: { artifact: Extract<ParsedArtifact, { kind: "xbrl_
     diagnostics.push(`source scope mismatch for ${artifact.id} under ${rule.id}`);
     return undefined;
   }
+  if (!rule.allowedContextScopes.includes(artifact.contextScope)) {
+    diagnostics.push(`context scope mismatch for ${artifact.id} under ${rule.id}`);
+    return undefined;
+  }
   if (rule.expectedUnits && !rule.expectedUnits.includes(artifact.unit ?? "")) {
     diagnostics.push(`unit mismatch for ${artifact.id} under ${rule.id}`);
     return undefined;

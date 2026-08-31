@@ -18,6 +18,7 @@ const profile = {
       concepts: ["ex:Revenue"],
       labels: ["Revenue"],
       expectedUnits: ["USD"],
+      allowedContextScopes: ["consolidated"],
       sourceDocumentIds: ["doc_example"],
       periodPolicy: "required",
       predicate: "revenue",
@@ -64,6 +65,7 @@ describe("declarative extraction profile", () => {
     expect(() => ExtractionProfileSchema.parse({ ...profile, rules: [{ ...profile.rules[0], periodPolicy: "exact" }, profile.rules[1]] })).toThrow(/expectedPeriods/i);
     expect(() => ExtractionProfileSchema.parse({ ...profile, rules: [{ ...profile.rules[0], sourceDocumentIds: undefined }, profile.rules[1]] })).toThrow(/source/i);
     expect(() => ExtractionProfileSchema.parse({ ...profile, rules: [{ ...profile.rules[1], entityIds: undefined }, profile.rules[0]] })).toThrow(/entity/i);
+    expect(() => ExtractionProfileSchema.parse({ ...profile, rules: [{ ...profile.rules[0], allowedContextScopes: [] }, profile.rules[1]] })).toThrow(/context|scope/i);
   });
 
   it("loads the NVDA rules as data while keeping runtime profile handling generic", async () => {

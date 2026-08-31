@@ -22,6 +22,7 @@ const XbrlRuleSchema = z.object({
   concepts: z.array(nonEmpty).min(1),
   labels: z.array(nonEmpty).min(1).optional(),
   expectedUnits: z.array(nonEmpty).min(1).optional(),
+  allowedContextScopes: z.enum(["consolidated", "dimensional", "other"]).array().min(1),
   periodPolicy: PeriodPolicySchema,
   expectedPeriods: z.array(nonEmpty).min(1).optional()
 }).strict().superRefine((rule, context) => {

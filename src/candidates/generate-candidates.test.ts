@@ -11,7 +11,7 @@ const profile = ExtractionProfileSchema.parse({
   name: "Example profile",
   maxExcerptChars: 600,
   rules: [
-    { id: "rule_revenue", artifactKind: "xbrl_fact", entityIds: ["entity_example"], sourceDocumentIds: ["doc_example"], concepts: ["ex:Revenue"], expectedUnits: ["USD"], periodPolicy: "exact", expectedPeriods: ["2025-01-01"], predicate: "revenue", riskTier: "high" },
+    { id: "rule_revenue", artifactKind: "xbrl_fact", entityIds: ["entity_example"], sourceDocumentIds: ["doc_example"], concepts: ["ex:Revenue"], expectedUnits: ["USD"], allowedContextScopes: ["consolidated"], periodPolicy: "exact", expectedPeriods: ["2025-01-01"], predicate: "revenue", riskTier: "high" },
     { id: "rule_demand", artifactKind: "text_block", entityIds: ["entity_example"], entityAliases: ["Example Company"], sections: ["Outlook"], keywords: ["demand"], predicate: "demand_signal", riskTier: "medium", maxExcerptChars: 40 },
     { id: "rule_table", artifactKind: "table_cell", entityIds: ["entity_example"], tables: ["Metrics"], columns: ["Revenue"], predicate: "table_revenue", riskTier: "low" }
   ]
@@ -101,5 +101,26 @@ describe("deterministic fact candidate generation", () => {
     const result = generateCandidates({ artifacts: [pdfArtifact], profile: pdfProfile, inputHash: sourceHash });
     expect(result.candidates).toHaveLength(1);
     expect(result.candidates[0]).toMatchObject({ predicate: "capacity_signal", matchedKeyword: "capacity", sourceArtifactIds: ["artifact_pdf_1"] });
+  });
+
+  it("excludes dimensional facts with a diagnostic when a rule allows consolidated only", () => {
+    const dimensional = artifact({ ...xbrlArtifact, id: "artifact_dimensional", contextScope: "dimensional", dimensions: [{ kind: "explicit", dimension: "ex:RegionAxis", member: "ex:USMember" }], locator: { sourceHash, concept: "ex:Revenue", contextId: "ctx_1", occurrence: 1, contextScope: "dimensional", dimensions: [{ kind: "explicit", dimension: "ex:RegionAxis", member: "ex:USMember" }] } });
+    const result = generateCandidates({ artifacts: [dimensional], profile, inputHash: sourceHash });
+    expect(result.candidates).toEqual([]);
+    expect(result.diagnostics.join(" ")).toMatch(/context|dimensional/i);
+  });
+
+  it("generates ten consolidated Revenues and GrossProfit candidates across synthetic 10-K and Q1 scopes", () => {
+    const financialProfile = ExtractionProfileSchema.parse({ kind: "financial-research-extraction-profile", version: 1, id: "profile_financial", name: "Financial calibration", rules: [
+      { id: "rule_revenues", artifactKind: "xbrl_fact", entityIds: ["entity_nvidia"], sourceDocumentIds: ["source_10k", "source_q1"], concepts: ["us-gaap:Revenues"], expectedUnits: ["iso4217:USD"], allowedContextScopes: ["consolidated"], periodPolicy: "required", predicate: "revenues", riskTier: "high" },
+      { id: "rule_gross_profit", artifactKind: "xbrl_fact", entityIds: ["entity_nvidia"], sourceDocumentIds: ["source_10k", "source_q1"], concepts: ["us-gaap:GrossProfit"], expectedUnits: ["iso4217:USD"], allowedContextScopes: ["consolidated"], periodPolicy: "required", predicate: "gross_profit", riskTier: "high" }
+    ] });
+    const periods10k = ["2022", "2023", "2024"];
+    const periodsQ1 = ["2024-Q1", "2023-Q1"];
+    const make = (id: string, sourceDocumentId: string, concept: string, value: string, period: string): ParsedArtifact => artifact({ kind: "xbrl_fact", id, sourceDocumentId, sourceHash, sourceClass: "primary", concept, normalizedValue: value, contextId: `${sourceDocumentId}_${period}`, contextScope: "consolidated", dimensions: [], unit: "iso4217:USD", period: { kind: "instant", instant: period }, locator: { sourceHash, concept, contextId: `${sourceDocumentId}_${period}`, occurrence: 1, contextScope: "consolidated", dimensions: [] }, parserName: "inline-xbrl", parserVersion: "xbrl-v2", warnings: [] });
+    const financialArtifacts: ParsedArtifact[] = [...periods10k.flatMap((period, index) => [make(`revenue10k${index}`, "source_10k", "us-gaap:Revenues", `${100 + index}`, period), make(`gross10k${index}`, "source_10k", "us-gaap:GrossProfit", `${70 + index}`, period)]), ...periodsQ1.flatMap((period, index) => [make(`revenueq1${index}`, "source_q1", "us-gaap:Revenues", `${40 + index}`, period), make(`grossq1${index}`, "source_q1", "us-gaap:GrossProfit", `${28 + index}`, period)])];
+    const result = generateCandidates({ artifacts: financialArtifacts, profile: financialProfile, inputHash: sourceHash });
+    expect(result.candidates).toHaveLength(10);
+    expect(result.candidates.every((candidate) => candidate.unit === "iso4217:USD" && candidate.period && candidate.subjectEntityId === "entity_nvidia" && candidate.provenance[0]?.locator)).toBe(true);
   });
 });

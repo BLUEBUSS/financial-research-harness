@@ -26,8 +26,9 @@ rules:
     artifactKind: xbrl_fact
     entityIds: [entity_nvidia]
     sourceDocumentIds: [source_nvda_fy2024_10k, source_nvda_fy2025_q1_10q, source_nvda_fy2025_q2_10q]
-    concepts: [us-gaap:Revenue]
-    expectedUnits: [USD]
+    concepts: [us-gaap:Revenues]
+    expectedUnits: [iso4217:USD]
+    allowedContextScopes: [consolidated]
     periodPolicy: required
     predicate: revenue
     riskTier: high
@@ -36,7 +37,8 @@ rules:
     entityIds: [entity_nvidia]
     sourceDocumentIds: [source_nvda_fy2024_10k, source_nvda_fy2025_q1_10q, source_nvda_fy2025_q2_10q]
     concepts: [us-gaap:GrossProfit]
-    expectedUnits: [USD]
+    expectedUnits: [iso4217:USD]
+    allowedContextScopes: [consolidated]
     periodPolicy: required
     predicate: gross_profit
     riskTier: high
