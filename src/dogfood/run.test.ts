@@ -73,7 +73,7 @@ describe("offline dogfood orchestration", () => {
       const baseline = await runDogfood({ projectRoot: root, window: "baseline", sourcePack: scopedPack, profile: scopedProfile, fetcher, now: "2026-08-31T00:00:00Z" });
       expect(baseline.candidateCount).toBe(2);
       expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "html-v1" })).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "text_block" })]));
-      expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "xbrl-v1" })).toEqual([expect.objectContaining({ kind: "xbrl_fact", concept: "us-gaap:Revenue" })]);
+      expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "xbrl-v2" })).toEqual([expect.objectContaining({ kind: "xbrl_fact", concept: "us-gaap:Revenue" })]);
       const update = await runDogfood({ projectRoot: root, window: "update", sourcePack: scopedPack, profile: scopedProfile, fetcher, now: "2026-08-31T01:00:00Z" });
       expect(update.status).toBe("update_pending_review");
       expect(update.candidateCount).toBe(1);

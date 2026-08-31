@@ -232,11 +232,20 @@ const TableCellLocatorSchema = z.object({
   column: nonEmptyString
 }).strict();
 
+export const XbrlContextScopeSchema = z.enum(["consolidated", "dimensional", "other"]);
+export const XbrlDimensionSchema = z.object({
+  kind: z.enum(["explicit", "typed"]),
+  dimension: nonEmptyString.max(200),
+  member: nonEmptyString.max(500)
+}).strict();
+
 const XbrlFactLocatorSchema = z.object({
   sourceHash: sha256Hash,
   concept: nonEmptyString,
   contextId: nonEmptyString,
-  occurrence: z.number().int().positive()
+  occurrence: z.number().int().positive(),
+  contextScope: XbrlContextScopeSchema,
+  dimensions: z.array(XbrlDimensionSchema)
 }).strict();
 
 const PdfPageLocatorSchema = z.object({
@@ -272,6 +281,8 @@ const ParsedArtifactVariantSchema = z.discriminatedUnion("kind", [
     scale: z.number().int().optional(),
     decimals: nonEmptyString.optional(),
     contextId: nonEmptyString,
+    contextScope: XbrlContextScopeSchema,
+    dimensions: z.array(XbrlDimensionSchema),
     unit: nonEmptyString.optional(),
     period: z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("instant"), instant: nonEmptyString }).strict(),
@@ -297,6 +308,9 @@ export const ParsedArtifactSchema = ParsedArtifactVariantSchema.superRefine((art
   }
   if (artifact.kind === "xbrl_fact" && (artifact.concept !== artifact.locator.concept)) {
     context.addIssue({ code: "custom", path: ["locator"], message: "XBRL locator must match concept" });
+  }
+  if (artifact.kind === "xbrl_fact" && (artifact.contextScope !== artifact.locator.contextScope || JSON.stringify(artifact.dimensions) !== JSON.stringify(artifact.locator.dimensions))) {
+    context.addIssue({ code: "custom", path: ["locator"], message: "XBRL locator must match context scope and dimensions" });
   }
   if (artifact.kind === "pdf_page_text" && artifact.pageNumber !== artifact.locator.pageNumber) {
     context.addIssue({ code: "custom", path: ["locator"], message: "PDF locator must match page number" });
@@ -569,6 +583,8 @@ export type Entity = z.infer<typeof EntitySchema>;
 export type InstrumentIdentity = z.infer<typeof InstrumentIdentitySchema>;
 export type SourceDocument = z.infer<typeof SourceDocumentSchema>;
 export type ParsedArtifact = z.infer<typeof ParsedArtifactSchema>;
+export type XbrlContextScope = z.infer<typeof XbrlContextScopeSchema>;
+export type XbrlDimension = z.infer<typeof XbrlDimensionSchema>;
 export type Fact = z.infer<typeof FactSchema>;
 export type CandidateRiskTier = z.infer<typeof CandidateRiskTierSchema>;
 export type CandidateStatus = z.infer<typeof CandidateStatusSchema>;

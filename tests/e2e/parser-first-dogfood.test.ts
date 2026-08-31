@@ -67,7 +67,7 @@ async function resolveCandidateLocator(root: string, candidate: import("../../sr
 async function completedParserSlots(root: string): Promise<string[]> {
   const slots: string[] = [];
   for (const source of pack.sources) {
-    const parserVersions = source.format === "html" ? [["generic-html", "html-v1"], ["inline-xbrl", "xbrl-v1"]] : [["pdfjs", "pdf-v1"]];
+      const parserVersions = source.format === "html" ? [["generic-html", "html-v1"], ["inline-xbrl", "xbrl-v2"]] : [["pdfjs", "pdf-v1"]];
     for (const [parserName, parserVersion] of parserVersions) {
       try {
         await readParsedArtifacts({ projectRoot: root, sourceDocumentId: source.id, parserVersion, parserName });
@@ -100,7 +100,7 @@ describe("parser-first offline dogfood", () => {
       const baselineCandidates = await new CandidateStore({ root, projectId: "project_nvda" }).list("pending_review");
       expect(baselineCandidates.map((candidate) => candidate.ruleId)).toEqual(expect.arrayContaining(["rule_nvda_revenue", "rule_nvda_gross_profit"]));
       expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "html-v1" })).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "text_block" })]));
-      expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "xbrl-v1" })).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "xbrl_fact", concept: "us-gaap:Revenue", sourceHash: expect.any(String) })]));
+      expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "xbrl-v2" })).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "xbrl_fact", concept: "us-gaap:Revenue", sourceHash: expect.any(String) })]));
       await promotePending(root, "offline_fixture_reviewer");
       const afterFacts = await runDogfood({ projectRoot: root, window: "baseline", sourcePack: pack, profile, fetcher, pdfLoader, now: "2026-09-01T00:01:00Z" });
       expect(afterFacts.status).toBe("baseline_awaiting_user_promotion");
@@ -121,7 +121,7 @@ describe("parser-first offline dogfood", () => {
       const updatedCandidates = new CandidateStore({ root, projectId: "project_nvda" });
       const reviewedStore = new CandidateStore({ root, projectId: "project_nvda" });
       const reviewEvents = (await Promise.all((await reviewedStore.list()).map((candidate) => reviewedStore.reviews(candidate.id)))).flat();
-      const expectedSlots = pack.sources.flatMap((source) => source.format === "html" ? [`${source.id}:generic-html:html-v1`, `${source.id}:inline-xbrl:xbrl-v1`] : [`${source.id}:pdfjs:pdf-v1`]);
+      const expectedSlots = pack.sources.flatMap((source) => source.format === "html" ? [`${source.id}:generic-html:html-v1`, `${source.id}:inline-xbrl:xbrl-v2`] : [`${source.id}:pdfjs:pdf-v1`]);
       const completedSlots = await completedParserSlots(root);
       const quality = buildFactCandidateQuality({ reviews: await Promise.all(reviewEvents.map(async (event) => ({ candidate: event.before, outcome: event.action === "accept" ? "accepted" : event.action === "modify" ? "modified" : event.action === "reject" ? "rejected" : "deferred", reason: event.reason, locatorResolved: await resolveCandidateLocator(root, event.after), expected: expectedCandidate(event.before) }))), parserCoverage: { expectedSlots, completedSlots }, explicitFailureCount: 0 });
       await mkdir(join(root, ".research", "evals"), { recursive: true });

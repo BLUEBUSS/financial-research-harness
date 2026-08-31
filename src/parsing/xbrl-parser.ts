@@ -1,5 +1,5 @@
 import { load } from "cheerio";
-import { ParsedArtifactSchema } from "../domain/schemas.js";
+import { ParsedArtifactSchema, XbrlDimensionSchema } from "../domain/schemas.js";
 import type { ParserInput, ParserResult } from "./parser-result.js";
 
 const MAX_SCALE = 10_000;
@@ -26,6 +26,40 @@ function parsePeriod(document: ReturnType<typeof load>, context: Parameters<Retu
   const start = childText(document, period, "startdate");
   const end = childText(document, period, "enddate");
   return start && end ? { kind: "start_end", start, end } : undefined;
+}
+
+type ContextPeriod = { kind: "instant"; instant: string } | { kind: "start_end"; start: string; end: string };
+type ContextInfo = { period: ContextPeriod; contextScope: "consolidated" | "dimensional" | "other"; dimensions: Array<{ kind: "explicit" | "typed"; dimension: string; member: string }> };
+
+function parseContextSemantics(document: ReturnType<typeof load>, context: Parameters<ReturnType<typeof load>>[0]): { contextScope: ContextInfo["contextScope"]; dimensions: ContextInfo["dimensions"] } {
+  const containers = document(context).find("*").toArray().filter((element) => localName(element) === "segment" || localName(element) === "scenario");
+  if (containers.length === 0) return { contextScope: "consolidated", dimensions: [] };
+  const dimensions: ContextInfo["dimensions"] = [];
+  let unknown = false;
+  for (const container of containers) {
+    const children = document(container).children().toArray();
+    if (children.length === 0) unknown = true;
+    for (const child of children) {
+      const name = localName(child);
+      if (name === "explicitmember") {
+        const dimension = document(child).attr("dimension");
+        const member = document(child).text().trim();
+        const parsed = dimension && member ? XbrlDimensionSchema.safeParse({ kind: "explicit", dimension, member }) : undefined;
+        if (parsed?.success) dimensions.push(parsed.data);
+        else unknown = true;
+      } else if (name === "typedmember") {
+        const dimension = document(child).attr("dimension");
+        const member = document(child).text().replace(/\s+/gu, " ").trim();
+        const parsed = dimension && member ? XbrlDimensionSchema.safeParse({ kind: "typed", dimension, member }) : undefined;
+        if (parsed?.success) dimensions.push(parsed.data);
+        else unknown = true;
+      } else {
+        unknown = true;
+      }
+    }
+  }
+  const sorted = dimensions.sort((left, right) => `${left.kind}|${left.dimension}|${left.member}`.localeCompare(`${right.kind}|${right.dimension}|${right.member}`));
+  return { contextScope: unknown ? "other" : sorted.length > 0 ? "dimensional" : "other", dimensions: unknown ? [] : sorted };
 }
 
 function parseBoundedInteger(value: string | undefined, label: string): number {
@@ -113,7 +147,7 @@ function parseUnit(document: ReturnType<typeof load>, element: Parameters<Return
 
 export function parseInlineXbrl(input: ParserInput & { html: string }): ParserResult {
   const document = load(input.html, { xmlMode: false });
-  const contexts = new Map<string, { period: { kind: "instant"; instant: string } | { kind: "start_end"; start: string; end: string } }>();
+  const contexts = new Map<string, ContextInfo>();
   const units = new Map<string, string>();
   const warnings: string[] = [];
   const diagnostics: string[] = [];
@@ -126,7 +160,7 @@ export function parseInlineXbrl(input: ParserInput & { html: string }): ParserRe
     if (name === "context") {
       const id = document(element).attr("id");
       const period = parsePeriod(document, element);
-      if (id && period) contexts.set(id, { period });
+      if (id && period) contexts.set(id, { period, ...parseContextSemantics(document, element) });
       else if (id) {
         const message = `malformed context ${id}`;
         warnings.push(message);
@@ -189,9 +223,11 @@ export function parseInlineXbrl(input: ParserInput & { html: string }): ParserRe
         scale,
         ...(decimals !== undefined ? { decimals } : {}),
         contextId,
+        contextScope: context.contextScope,
+        dimensions: context.dimensions,
         unit: units.get(unitRef),
         period: context.period,
-        locator: { sourceHash: input.sourceHash, concept, contextId, occurrence },
+        locator: { sourceHash: input.sourceHash, concept, contextId, occurrence, contextScope: context.contextScope, dimensions: context.dimensions },
         parserName: "inline-xbrl",
         parserVersion: input.parserVersion,
         warnings: []

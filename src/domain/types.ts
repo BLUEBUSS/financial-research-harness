@@ -22,5 +22,7 @@ export type {
   SourceDocument,
   UpdateProposal,
   ValidatedImpact,
-  Watchpoint
+  Watchpoint,
+  XbrlContextScope,
+  XbrlDimension
 } from "./schemas.js";

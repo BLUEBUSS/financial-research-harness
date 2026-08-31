@@ -19,7 +19,7 @@ const profile = ExtractionProfileSchema.parse({
 
 const artifact = (value: ParsedArtifact): ParsedArtifact => ParsedArtifactSchema.parse(value);
 const artifacts: ParsedArtifact[] = [
-  artifact({ kind: "xbrl_fact", id: "artifact_xbrl_1", sourceDocumentId: "doc_example", sourceHash, sourceClass: "primary", concept: "ex:Revenue", label: "Revenue", normalizedValue: "9007199254740993", contextId: "ctx_1", unit: "USD", period: { kind: "instant", instant: "2025-01-01" }, locator: { sourceHash, concept: "ex:Revenue", contextId: "ctx_1", occurrence: 1 }, parserName: "inline-xbrl", parserVersion: "xbrl-v1", warnings: [] }),
+  artifact({ kind: "xbrl_fact", id: "artifact_xbrl_1", sourceDocumentId: "doc_example", sourceHash, sourceClass: "primary", concept: "ex:Revenue", label: "Revenue", normalizedValue: "9007199254740993", contextId: "ctx_1", contextScope: "consolidated", dimensions: [], unit: "USD", period: { kind: "instant", instant: "2025-01-01" }, locator: { sourceHash, concept: "ex:Revenue", contextId: "ctx_1", occurrence: 1, contextScope: "consolidated", dimensions: [] }, parserName: "inline-xbrl", parserVersion: "xbrl-v1", warnings: [] }),
   artifact({ kind: "text_block", id: "artifact_text_1", sourceDocumentId: "doc_example", sourceHash, sourceClass: "primary", normalizedText: `Example Company demand ${"signal ".repeat(100)}`, locator: { sourceHash, section: "Outlook", charStart: 0, charEnd: 700 }, parserName: "generic-html", parserVersion: "html-v1", warnings: [] }),
   artifact({ kind: "table_cell", id: "artifact_table_1", sourceDocumentId: "doc_example", sourceHash, sourceClass: "primary", normalizedText: "9007199254740993", table: "Metrics", rowLabel: "2025", columnLabel: "Revenue", locator: { sourceHash, table: "Metrics", row: "2025", column: "Revenue" }, parserName: "generic-html", parserVersion: "html-v1", warnings: [] })
 ];
@@ -46,8 +46,8 @@ describe("deterministic fact candidate generation", () => {
     const first = generateCandidates({ artifacts, profile, inputHash: sourceHash });
     const second = generateCandidates({ artifacts, profile, inputHash: sourceHash });
     expect(second.candidates).toEqual(first.candidates);
-    const conflict = artifact({ ...xbrlArtifact, id: "artifact_xbrl_2", normalizedValue: "9007199254740994", locator: { sourceHash, concept: "ex:Revenue", contextId: "ctx_1", occurrence: 2 } });
-    const mismatch = artifact({ ...xbrlArtifact, id: "artifact_xbrl_3", unit: "EUR", locator: { sourceHash, concept: "ex:Revenue", contextId: "ctx_1", occurrence: 3 } });
+    const conflict = artifact({ ...xbrlArtifact, id: "artifact_xbrl_2", normalizedValue: "9007199254740994", locator: { sourceHash, concept: "ex:Revenue", contextId: "ctx_1", occurrence: 2, contextScope: "consolidated", dimensions: [] } });
+    const mismatch = artifact({ ...xbrlArtifact, id: "artifact_xbrl_3", unit: "EUR", locator: { sourceHash, concept: "ex:Revenue", contextId: "ctx_1", occurrence: 3, contextScope: "consolidated", dimensions: [] } });
     const result = generateCandidates({ artifacts: [...artifacts, conflict, mismatch], profile, inputHash: sourceHash });
     expect(result.diagnostics.join(" ")).toMatch(/conflict|unit/i);
     expect(result.candidates.filter((candidate) => candidate.ruleId === "rule_revenue" && candidate.conflictGroupId)).toHaveLength(2);

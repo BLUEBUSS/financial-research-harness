@@ -44,9 +44,11 @@ const artifacts: ParsedArtifact[] = [
     concept: "us-gaap:Revenue",
     normalizedValue: "100",
     contextId: "ctx_1",
+    contextScope: "consolidated",
+    dimensions: [],
     unit: "USD",
     period: { kind: "instant", instant: "2025-01-26" },
-    locator: { sourceHash, concept: "us-gaap:Revenue", contextId: "ctx_1", occurrence: 1 },
+    locator: { sourceHash, concept: "us-gaap:Revenue", contextId: "ctx_1", occurrence: 1, contextScope: "consolidated", dimensions: [] },
     parserName: "inline-xbrl",
     parserVersion: "xbrl-v1",
     warnings: []
@@ -69,6 +71,20 @@ const artifacts: ParsedArtifact[] = [
 describe("ParsedArtifact contract", () => {
   it("accepts text, table, XBRL, and PDF page artifacts", () => {
     for (const artifact of artifacts) expect(ParsedArtifactSchema.parse(artifact)).toEqual(artifact);
+  });
+
+  it("roundtrips XBRL context semantics and rejects a tampered scope", async () => {
+    const root = await mkdtemp(join(tmpdir(), "artifact-store-xbrl-scope-"));
+    try {
+      const written = await writeParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserName: "inline-xbrl", parserVersion: "xbrl-v1", inputHash: sourceHash, artifacts: [artifacts[2]!], warnings: [], coverage: { facts: 1 } });
+      expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "xbrl-v1", parserName: "inline-xbrl", inputHash: sourceHash })).toEqual([artifacts[2]]);
+      const path = join(root, written.artifactsPath);
+      const original = await readFile(path, "utf8");
+      await writeFile(path, original.replace('"contextScope":"consolidated"', '"contextScope":"dimensional"'), "utf8");
+      await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "xbrl-v1" })).rejects.toThrow(/content hash|integrity|locator/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("rejects an artifact without a source hash or addressable position", () => {

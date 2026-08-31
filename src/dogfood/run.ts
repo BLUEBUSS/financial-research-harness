@@ -68,7 +68,7 @@ export interface DogfoodRunResult {
   summaryText: string;
 }
 
-const defaultParserVersions = { html: "html-v1", xbrl: "xbrl-v1", pdf: "pdf-v1" };
+const defaultParserVersions = { html: "html-v1", xbrl: "xbrl-v2", pdf: "pdf-v1" };
 
 function hash(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
