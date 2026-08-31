@@ -69,6 +69,15 @@ export async function buildBaselineCandidate(input: {
     watchpointIds: await readObjectIds(input.projectRoot, "research/watchpoints", WatchpointSchema),
     candidatePath
   };
+  try {
+    const existing = JSON.parse(await readFile(absoluteCandidatePath, "utf8")) as BaselineCandidate;
+    const { builtAt: _existingBuiltAt, ...existingSnapshot } = existing;
+    const { builtAt: _candidateBuiltAt, ...candidateSnapshot } = candidate;
+    if (JSON.stringify(existingSnapshot) === JSON.stringify(candidateSnapshot)) return existing;
+    throw new Error("existing baseline candidate does not match the current snapshot");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   await writeFile(absoluteCandidatePath, `${JSON.stringify(candidate, null, 2)}\n`, "utf8");
   await writeFile(
     join(input.projectRoot, "research", "baseline-candidates", `${id}.md`),

@@ -109,6 +109,22 @@ describe("baseline candidate builder", () => {
     }
   });
 
+  it("returns an identical baseline candidate on the same snapshot and rejects a changed snapshot", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-candidate-idempotent-"));
+    try {
+      await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+      const claims = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
+      await claims.write({ id: "claim_acme", title: "Demand", statement: "Demand is durable.", status: "draft", evidenceStrength: "insufficient", evidenceLinks: [], risks: [], catalysts: [], invalidationConditions: [], openQuestions: [], version: 1, updatedAt: "2026-08-30T00:00:00Z" }, "# Candidate claim\n");
+      const first = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T01:00:00Z" });
+      const repeated = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T02:00:00Z" });
+      expect(repeated).toEqual(first);
+      await claims.write({ id: "claim_acme", title: "Demand", statement: "Demand changed.", status: "draft", evidenceStrength: "insufficient", evidenceLinks: [], risks: [], catalysts: [], invalidationConditions: [], openQuestions: [], version: 2, updatedAt: "2026-08-30T03:00:00Z" }, "# Changed claim\n");
+      await expect(buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T04:00:00Z" })).rejects.toThrow(/existing|snapshot|version|baseline/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("rejects a candidate whose project id differs from the manifest", async () => {
     const root = await mkdtemp(join(tmpdir(), "research-promote-consistency-"));
     try {

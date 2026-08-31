@@ -9,7 +9,7 @@ import { CandidateStore } from "../candidates/candidate-store.js";
 import { ExtractionProfileSchema, type ExtractionProfile } from "../candidates/extraction-profile.js";
 import { parseManifest } from "../project/manifest.js";
 import { buildBaselineCandidate } from "../project/baseline-candidate.js";
-import { FactCandidateSchema, SourceDocumentSchema, type SourceDocument } from "../domain/schemas.js";
+import { SourceDocumentSchema, type SourceDocument } from "../domain/schemas.js";
 import { downloadSource } from "../ingestion/download-source.js";
 import { SourcePackSchema, type SourcePack } from "../ingestion/source-pack.js";
 import { writeParsedArtifacts } from "../parsing/artifact-store.js";
@@ -37,6 +37,7 @@ export const DogfoodCheckpointSchema = z.object({
   factCount: z.number().int().nonnegative(),
   deltaCount: z.number().int().nonnegative(),
   changeCount: z.number().int().nonnegative(),
+  coverage: z.record(z.string(), z.unknown()),
   inputHash: z.string().regex(/^[0-9a-f]{64}$/),
   outputHash: z.string().regex(/^[0-9a-f]{64}$/),
   stage: CheckpointStageSchema,
@@ -56,6 +57,7 @@ export interface DogfoodRunResult {
   factCount: number;
   deltaCount: number;
   changeCount: number;
+  coverage: Record<string, unknown>;
   acceptedBaselineId?: string;
   nextRequiredAction: string;
   warnings: string[];
@@ -64,28 +66,10 @@ export interface DogfoodRunResult {
   summaryText: string;
 }
 
-const parserVersions = { html: "html-v1", xbrl: "xbrl-v1", pdf: "pdf-v1" };
+const defaultParserVersions = { html: "html-v1", xbrl: "xbrl-v1", pdf: "pdf-v1" };
 
 function hash(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
-}
-
-function candidateIdentity(candidate: import("../domain/schemas.js").FactCandidate): unknown {
-  return {
-    id: candidate.id,
-    candidateType: candidate.candidateType,
-    riskTier: candidate.riskTier,
-    subjectEntityId: candidate.subjectEntityId,
-    predicate: candidate.predicate,
-    sourceClass: candidate.sourceClass,
-    sourceArtifactIds: candidate.sourceArtifactIds,
-    provenance: candidate.provenance,
-    ruleId: candidate.ruleId,
-    inputHash: candidate.inputHash,
-    profileId: candidate.profileId,
-    profileHash: candidate.profileHash,
-    ruleHash: candidate.ruleHash
-  };
 }
 
 function checkpointPath(projectRoot: string, window: "baseline" | "update"): string {
@@ -124,14 +108,18 @@ export async function readDogfoodCheckpoint(projectRoot: string, window: "baseli
   }
 }
 
-async function writeSourceMetadata(projectRoot: string, source: SourcePack["sources"][number], originalPath: string, contentHash: string, observedAt: string): Promise<SourceDocument> {
-  const document = SourceDocumentSchema.parse({ id: source.id, title: source.title, sourceClass: source.sourceClass, publisher: source.publisher, sourceUrl: source.sourceUrl, observedAt, originalPath, contentHash, upstreamSourceId: source.id, parseStatus: "parsed" });
+async function writeSourceMetadata(projectRoot: string, source: SourcePack["sources"][number], originalPath: string, contentHash: string, observedAt: string, parseStatus: SourceDocument["parseStatus"]): Promise<SourceDocument> {
+  const document = SourceDocumentSchema.parse({ id: source.id, title: source.title, sourceClass: source.sourceClass, publisher: source.publisher, sourceUrl: source.sourceUrl, observedAt, effectivePeriod: source.expectedPeriod, originalPath, contentHash, upstreamSourceId: source.id, parseStatus });
   const path = join(projectRoot, "extracted", "documents", source.id, "metadata.json");
   await mkdir(join(projectRoot, "extracted", "documents", source.id), { recursive: true });
   try {
     const existing = SourceDocumentSchema.parse(JSON.parse(await readFile(path, "utf8")));
-    if (existing.id !== document.id || existing.contentHash !== document.contentHash || existing.sourceClass !== document.sourceClass) throw new Error(`source metadata identity mismatch for ${source.id}`);
-    return existing;
+    const stableExisting = { ...existing, parseStatus: undefined };
+    const stableDocument = { ...document, parseStatus: undefined };
+    if (canonicalJson(stableExisting) !== canonicalJson(stableDocument)) throw new Error(`source metadata identity mismatch for ${source.id}`);
+    if (existing.parseStatus === document.parseStatus) return existing;
+    await atomicWrite(path, `${JSON.stringify(document, null, 2)}\n`);
+    return document;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     await atomicWrite(path, `${JSON.stringify(document, null, 2)}\n`);
@@ -140,11 +128,11 @@ async function writeSourceMetadata(projectRoot: string, source: SourcePack["sour
 }
 
 function summary(result: DogfoodRunResult): string {
-  return JSON.stringify({ projectId: result.projectId, window: result.window, status: result.status, candidateCount: result.candidateCount, factCount: result.factCount, deltaCount: result.deltaCount, changeCount: result.changeCount, acceptedBaselineId: result.acceptedBaselineId, nextRequiredAction: result.nextRequiredAction, warnings: result.warnings, diagnostics: result.diagnostics, checkpointPath: result.checkpointPath });
+  return JSON.stringify({ projectId: result.projectId, window: result.window, status: result.status, candidateCount: result.candidateCount, factCount: result.factCount, deltaCount: result.deltaCount, changeCount: result.changeCount, coverage: result.coverage, acceptedBaselineId: result.acceptedBaselineId, nextRequiredAction: result.nextRequiredAction, warnings: result.warnings, diagnostics: result.diagnostics, checkpointPath: result.checkpointPath });
 }
 
-function resultFrom(checkpoint: DogfoodCheckpoint, acceptedBaselineId?: string): DogfoodRunResult {
-  const result: DogfoodRunResult = { projectId: checkpoint.projectId, window: checkpoint.window, status: checkpoint.stage, candidateCount: checkpoint.candidateCount, factCount: checkpoint.factCount, deltaCount: checkpoint.deltaCount, changeCount: checkpoint.changeCount, ...(acceptedBaselineId ? { acceptedBaselineId } : {}), nextRequiredAction: checkpoint.nextRequiredAction, warnings: checkpoint.warnings, diagnostics: checkpoint.diagnostics, checkpointPath: checkpointPath("", checkpoint.window).replace(/^\\/, ""), summaryText: "" };
+function resultFrom(projectRoot: string, checkpoint: DogfoodCheckpoint, acceptedBaselineId?: string): DogfoodRunResult {
+  const result: DogfoodRunResult = { projectId: checkpoint.projectId, window: checkpoint.window, status: checkpoint.stage, candidateCount: checkpoint.candidateCount, factCount: checkpoint.factCount, deltaCount: checkpoint.deltaCount, changeCount: checkpoint.changeCount, coverage: checkpoint.coverage, ...(acceptedBaselineId ? { acceptedBaselineId } : {}), nextRequiredAction: checkpoint.nextRequiredAction, warnings: checkpoint.warnings, diagnostics: checkpoint.diagnostics, checkpointPath: checkpointPath(projectRoot, checkpoint.window), summaryText: "" };
   result.summaryText = summary(result);
   return result;
 }
@@ -153,73 +141,115 @@ export async function dogfoodStatus(projectRoot: string): Promise<Record<string,
   const manifest = parseManifest(await readFile(join(projectRoot, "research-project.yaml"), "utf8"));
   const baseline = await readDogfoodCheckpoint(projectRoot, "baseline");
   const update = await readDogfoodCheckpoint(projectRoot, "update");
-  return { projectId: manifest.id, acceptedBaselineId: manifest.acceptedBaselineId, baselineStage: baseline?.stage ?? "not_started", updateStage: update?.stage ?? "not_started", baselineCheckpoint: baseline ? { candidateCount: baseline.candidateCount, factCount: baseline.factCount, nextRequiredAction: baseline.nextRequiredAction } : undefined, updateCheckpoint: update ? { candidateCount: update.candidateCount, factCount: update.factCount, deltaCount: update.deltaCount, nextRequiredAction: update.nextRequiredAction } : undefined };
+  return { projectId: manifest.id, acceptedBaselineId: manifest.acceptedBaselineId, baselineStage: baseline?.stage ?? "not_started", updateStage: update?.stage ?? "not_started", baselineCheckpoint: baseline ? { candidateCount: baseline.candidateCount, factCount: baseline.factCount, coverage: baseline.coverage, nextRequiredAction: baseline.nextRequiredAction } : undefined, updateCheckpoint: update ? { candidateCount: update.candidateCount, factCount: update.factCount, deltaCount: update.deltaCount, coverage: update.coverage, nextRequiredAction: update.nextRequiredAction } : undefined };
 }
 
-export async function runDogfood(input: { projectRoot: string; window: "baseline" | "update"; sourcePack?: SourcePack; profile?: ExtractionProfile; fetcher?: typeof fetch; pdfLoader?: PdfLoader; now?: string }): Promise<DogfoodRunResult> {
+export async function runDogfood(input: { projectRoot: string; window: "baseline" | "update"; sourcePack?: SourcePack; profile?: ExtractionProfile; fetcher?: typeof fetch; pdfLoader?: PdfLoader; parserVersions?: typeof defaultParserVersions; now?: string }): Promise<DogfoodRunResult> {
   const projectRoot = resolve(input.projectRoot);
   const manifest = parseManifest(await readFile(join(projectRoot, "research-project.yaml"), "utf8"));
   const sourcePack = SourcePackSchema.parse(input.sourcePack ?? await import("../ingestion/source-pack.js").then(({ readSourcePack }) => readSourcePack(join(projectRoot, "source-pack.yaml"))));
   const profile = ExtractionProfileSchema.parse(input.profile ?? await import("./../candidates/extraction-profile.js").then(({ readExtractionProfile }) => readExtractionProfile(join(projectRoot, "extraction-profile.yaml"))));
-  const selectedSources = sourcePack.sources.filter((source) => source.window === input.window);
   const sourcePackHash = hash(sourcePack);
   const profileHash = hash(profile);
+  const parserVersions = input.parserVersions ?? defaultParserVersions;
   const previous = await readDogfoodCheckpoint(projectRoot, input.window);
-  if (previous && (previous.projectId !== manifest.id || previous.sourcePackHash !== sourcePackHash || previous.profileHash !== profileHash)) {
+  const selectedSources = sourcePack.sources.filter((source) => source.window === input.window);
+  const sourceIds = selectedSources.map((source) => source.id);
+  if (previous && (previous.projectId !== manifest.id || previous.window !== input.window || previous.sourcePackId !== sourcePack.id || previous.sourcePackHash !== sourcePackHash || previous.profileId !== profile.id || previous.profileHash !== profileHash || canonicalJson(previous.parserVersions) !== canonicalJson(parserVersions) || canonicalJson(previous.sourceIds) !== canonicalJson(sourceIds))) {
     const failed = await writeCheckpoint(projectRoot, { ...previous, stage: "failure", diagnostics: ["checkpoint input identity changed; inspect the checkpoint and rerun with a new window or pack"], nextRequiredAction: "resolve checkpoint identity mismatch" });
-    return resultFrom(failed, manifest.acceptedBaselineId);
+    return resultFrom(projectRoot, failed, manifest.acceptedBaselineId);
   }
 
   const warnings: string[] = [];
   const diagnostics: string[] = [];
   const candidateIds = new Set<string>();
   const lockEntries: unknown[] = [];
+  const coverage: Record<string, unknown> = { sourcesSelected: selectedSources.length, htmlParses: 0, xbrlParses: 0, pdfParses: 0, parsedArtifacts: 0 };
+  let currentSourceId: string | undefined;
+  let failureStage = "prepare";
+  let sourceFailure = false;
   try {
     const artifacts = [] as import("../domain/schemas.js").ParsedArtifact[];
     for (const source of selectedSources) {
+      currentSourceId = source.id;
+      failureStage = "download";
       const downloaded = await downloadSource({ projectRoot, source, fetcher: input.fetcher, now: input.now });
       const { idempotent: _idempotent, originalRestored: _originalRestored, ...stableLockEntry } = downloaded;
       lockEntries.push(stableLockEntry);
-      const document = await writeSourceMetadata(projectRoot, source, downloaded.originalPath, downloaded.contentHash, downloaded.observedAt);
       const bytes = await readFile(join(projectRoot, downloaded.originalPath));
-      const parsed = source.format === "html"
-        ? parseHtmlDocument({ sourceDocumentId: source.id, sourceClass: source.sourceClass, sourceHash: downloaded.contentHash, html: bytes.toString("utf8"), parserVersion: parserVersions.html })
-        : source.format === "xbrl"
-          ? parseInlineXbrl({ sourceDocumentId: source.id, sourceClass: source.sourceClass, sourceHash: downloaded.contentHash, html: bytes.toString("utf8"), parserVersion: parserVersions.xbrl })
-          : source.format === "pdf"
-            ? await parsePdfDocument({ sourceDocumentId: source.id, sourceClass: source.sourceClass, sourceHash: downloaded.contentHash, bytes, parserVersion: parserVersions.pdf, loader: input.pdfLoader })
-            : undefined;
-      if (!parsed) {
-        diagnostics.push(`unsupported source format ${source.format} for ${source.id}`);
+      failureStage = "parse";
+      let parsedResults: Array<import("../parsing/parser-result.js").ParserResult>;
+      try {
+        parsedResults = source.format === "html"
+          ? [
+              parseHtmlDocument({ sourceDocumentId: source.id, sourceClass: source.sourceClass, sourceHash: downloaded.contentHash, html: bytes.toString("utf8"), parserVersion: parserVersions.html }),
+              parseInlineXbrl({ sourceDocumentId: source.id, sourceClass: source.sourceClass, sourceHash: downloaded.contentHash, html: bytes.toString("utf8"), parserVersion: parserVersions.xbrl })
+            ]
+          : source.format === "xbrl"
+            ? [parseInlineXbrl({ sourceDocumentId: source.id, sourceClass: source.sourceClass, sourceHash: downloaded.contentHash, html: bytes.toString("utf8"), parserVersion: parserVersions.xbrl })]
+            : source.format === "pdf"
+              ? [await parsePdfDocument({ sourceDocumentId: source.id, sourceClass: source.sourceClass, sourceHash: downloaded.contentHash, bytes, parserVersion: parserVersions.pdf, loader: input.pdfLoader })]
+              : [];
+      } catch {
+        sourceFailure = true;
+        diagnostics.push(`parse failure:${failureStage}:${source.id}:parse_failed`);
+        await writeSourceMetadata(projectRoot, source, downloaded.originalPath, downloaded.contentHash, downloaded.observedAt, "failed");
         continue;
       }
-      warnings.push(...parsed.warnings);
-      diagnostics.push(...parsed.diagnostics);
-      artifacts.push(...parsed.artifacts);
-      await writeParsedArtifacts({ projectRoot, sourceDocumentId: document.id, parserName: parsed.parserName, parserVersion: parsed.parserVersion, inputHash: downloaded.contentHash, artifacts: parsed.artifacts, warnings: parsed.warnings, coverage: parsed.coverage });
+      if (source.format === "html") {
+        coverage.htmlParses = Number(coverage.htmlParses) + 1;
+        coverage.xbrlParses = Number(coverage.xbrlParses) + 1;
+      } else if (source.format === "xbrl") {
+        coverage.xbrlParses = Number(coverage.xbrlParses) + 1;
+      } else if (source.format === "pdf") {
+        coverage.pdfParses = Number(coverage.pdfParses) + 1;
+      }
+      if (parsedResults.length === 0) {
+        sourceFailure = true;
+        diagnostics.push(`unsupported source format ${source.format} for ${source.id}`);
+        await writeSourceMetadata(projectRoot, source, downloaded.originalPath, downloaded.contentHash, downloaded.observedAt, "failed");
+        continue;
+      }
+      const sourceWarnings = parsedResults.flatMap((parsed) => parsed.warnings);
+      const sourceDiagnostics = parsedResults.flatMap((parsed) => parsed.diagnostics);
+      warnings.push(...sourceWarnings);
+      diagnostics.push(...sourceDiagnostics);
+      const parseStatus = sourceDiagnostics.length > 0 || sourceWarnings.length > 0 ? "partial" : "parsed";
+      const document = await writeSourceMetadata(projectRoot, source, downloaded.originalPath, downloaded.contentHash, downloaded.observedAt, parseStatus);
+      for (const parsed of parsedResults) {
+        artifacts.push(...parsed.artifacts);
+        coverage.parsedArtifacts = Number(coverage.parsedArtifacts) + parsed.artifacts.length;
+        await writeParsedArtifacts({ projectRoot, sourceDocumentId: document.id, parserName: parsed.parserName, parserVersion: parsed.parserVersion, inputHash: downloaded.contentHash, artifacts: parsed.artifacts, warnings: parsed.warnings, coverage: parsed.coverage });
+      }
     }
+    failureStage = "candidates";
     const generated = (await import("../candidates/generate-candidates.js")).generateCandidates({ artifacts, profile, inputHash: hash(lockEntries) });
     warnings.push(...generated.diagnostics.filter((message) => /warning/i.test(message)));
     diagnostics.push(...generated.diagnostics);
     const store = new CandidateStore({ root: projectRoot, projectId: manifest.id });
-    for (const candidate of generated.candidates) {
-      candidateIds.add(candidate.id);
-      const existing = (await store.list()).find((item) => item.id === candidate.id);
-      if (!existing) await store.create(candidate);
-      else if (hash(candidateIdentity(existing)) !== hash(candidateIdentity(FactCandidateSchema.parse(candidate)))) throw new Error(`candidate identity changed for ${candidate.id}`);
-    }
+    generated.candidates.forEach((candidate) => candidateIds.add(candidate.id));
     if (previous) previous.candidateIds.forEach((id) => candidateIds.add(id));
-    const selectedCandidates = (await store.list()).filter((candidate) => candidateIds.has(candidate.id));
+    const allCandidates = await store.bulkSync(generated.candidates);
+    const selectedCandidates = allCandidates.filter((candidate) => candidateIds.has(candidate.id));
     const pending = selectedCandidates.filter((candidate) => candidate.status === "pending_review");
-    const factCount = (await readPreparedFacts(projectRoot)).facts.length;
+    const awaitingPromotion = selectedCandidates.filter((candidate) => (candidate.status === "accepted" || candidate.status === "modified") && !candidate.promotedFactId);
+    const facts = (await readPreparedFacts(projectRoot)).facts;
+    const factIds = new Set(facts.map((fact) => fact.id));
+    const factCount = selectedCandidates.filter((candidate) => candidate.promotedFactId && factIds.has(candidate.promotedFactId)).length;
     let stage: DogfoodCheckpoint["stage"];
     let nextRequiredAction: string;
     let deltaCount = 0;
     let changeCount = 0;
-    if (input.window === "baseline") {
+    if (sourceFailure) {
+      stage = "failure";
+      nextRequiredAction = "inspect source diagnostics and repair failed parsing before retrying";
+    } else if (input.window === "baseline") {
       if (pending.length > 0) {
         stage = "pending_review";
         nextRequiredAction = "review and promote FactCandidates before building a baseline candidate";
+      } else if (awaitingPromotion.length > 0) {
+        stage = "ready_for_baseline";
+        nextRequiredAction = `promote ${awaitingPromotion.length} reviewed FactCandidates before building a baseline candidate`;
       } else if (factCount < 8) {
         stage = "ready_for_baseline";
         nextRequiredAction = "promote at least 8 reviewed Facts before baseline candidate construction";
@@ -228,9 +258,9 @@ export async function runDogfood(input: { projectRoot: string; window: "baseline
         stage = "baseline_awaiting_user_promotion";
         nextRequiredAction = `user must explicitly promote baseline candidate candidate_${manifest.id}`;
       }
-    } else if (pending.length > 0) {
+    } else if (pending.length > 0 || awaitingPromotion.length > 0) {
       stage = "update_pending_review";
-      nextRequiredAction = "review and promote update FactCandidates before preparing deltas";
+      nextRequiredAction = pending.length > 0 ? "review and promote update FactCandidates before preparing deltas" : `promote ${awaitingPromotion.length} reviewed update FactCandidates before preparing deltas`;
     } else if (!manifest.acceptedBaselineId) {
       stage = "failure";
       diagnostics.push("update requires an accepted baseline pointer");
@@ -245,12 +275,12 @@ export async function runDogfood(input: { projectRoot: string; window: "baseline
       nextRequiredAction = "inspect prepared deltas and user-review any resulting Changes/Proposals";
     }
     const inputHash = hash({ sourcePackHash, profileHash, parserVersions, sourceIds: selectedSources.map((source) => source.id), locks: lockEntries });
-    const output = { projectId: manifest.id, window: input.window, candidateIds: [...candidateIds].sort(), candidateCount: selectedCandidates.length, factCount, deltaCount, changeCount, stage, warnings: [...new Set(warnings)], diagnostics: [...new Set(diagnostics)], nextRequiredAction };
-    const checkpoint = await writeCheckpoint(projectRoot, { kind: "financial-research-dogfood-checkpoint", version: 1, projectId: manifest.id, window: input.window, sourcePackId: sourcePack.id, sourcePackHash, profileId: profile.id, profileHash, parserVersions, sourceIds: selectedSources.map((source) => source.id), candidateIds: [...candidateIds].sort(), candidateCount: selectedCandidates.length, factCount, deltaCount, changeCount, inputHash, outputHash: hash(output), stage, warnings: output.warnings, diagnostics: output.diagnostics, nextRequiredAction });
-    return resultFrom(checkpoint, manifest.acceptedBaselineId);
+    const output = { projectId: manifest.id, window: input.window, candidateIds: [...candidateIds].sort(), candidateCount: selectedCandidates.length, factCount, deltaCount, changeCount, coverage, stage, warnings: [...new Set(warnings)], diagnostics: [...new Set(diagnostics)], nextRequiredAction };
+    const checkpoint = await writeCheckpoint(projectRoot, { kind: "financial-research-dogfood-checkpoint", version: 1, projectId: manifest.id, window: input.window, sourcePackId: sourcePack.id, sourcePackHash, profileId: profile.id, profileHash, parserVersions, sourceIds: selectedSources.map((source) => source.id), candidateIds: [...candidateIds].sort(), candidateCount: selectedCandidates.length, factCount, deltaCount, changeCount, coverage, inputHash, outputHash: hash(output), stage, warnings: output.warnings, diagnostics: output.diagnostics, nextRequiredAction });
+    return resultFrom(projectRoot, checkpoint, manifest.acceptedBaselineId);
   } catch (error) {
-    diagnostics.push("dogfood run failed");
-    const failed = await writeCheckpoint(projectRoot, { kind: "financial-research-dogfood-checkpoint", version: 1, projectId: manifest.id, window: input.window, sourcePackId: sourcePack.id, sourcePackHash, profileId: profile.id, profileHash, parserVersions, sourceIds: selectedSources.map((source) => source.id), candidateIds: [...candidateIds].sort(), candidateCount: candidateIds.size, factCount: 0, deltaCount: 0, changeCount: 0, inputHash: hash({ sourcePackHash, profileHash }), outputHash: hash({ stage: "failure", candidateIds: [...candidateIds].sort() }), stage: "failure", warnings: [...new Set(warnings)], diagnostics: [...new Set(diagnostics)], nextRequiredAction: "inspect checkpoint diagnostics before retrying" });
-    return resultFrom(failed, manifest.acceptedBaselineId);
+    diagnostics.push(`dogfood failure:${failureStage}:${currentSourceId ?? "project"}:run_failed`);
+    const failed = await writeCheckpoint(projectRoot, { kind: "financial-research-dogfood-checkpoint", version: 1, projectId: manifest.id, window: input.window, sourcePackId: sourcePack.id, sourcePackHash, profileId: profile.id, profileHash, parserVersions, sourceIds: selectedSources.map((source) => source.id), candidateIds: [...candidateIds].sort(), candidateCount: candidateIds.size, factCount: 0, deltaCount: 0, changeCount: 0, coverage, inputHash: hash({ sourcePackHash, profileHash }), outputHash: hash({ stage: "failure", candidateIds: [...candidateIds].sort() }), stage: "failure", warnings: [...new Set(warnings)], diagnostics: [...new Set(diagnostics)], nextRequiredAction: "inspect checkpoint diagnostics before retrying" });
+    return resultFrom(projectRoot, failed, manifest.acceptedBaselineId);
   }
 }

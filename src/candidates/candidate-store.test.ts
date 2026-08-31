@@ -170,4 +170,21 @@ describe("candidate state and promotion store", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("bulk syncs generated candidates atomically and preserves reviewed lifecycle state", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-bulk-"));
+    try {
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const first = candidate({ id: "candidate_bulk_1" });
+      const second = candidate({ id: "candidate_bulk_2" });
+      expect(await store.bulkSync([first, second])).toHaveLength(2);
+      const reviewed = await store.review(first.id, { action: "accept", reviewer: "user_1", reason: "Reviewed.", expectedVersion: 1, expectedHash: store.hash(first) });
+      expect(await store.bulkSync([first, second])).toHaveLength(2);
+      expect((await store.read(first.id)).status).toBe("accepted");
+      expect(reviewed.object.status).toBe("accepted");
+      await expect(store.bulkSync([{ ...second, predicate: "changed" }])).rejects.toThrow(/identity|immutable/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,17 +1,17 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CandidateStore } from "../candidates/candidate-store.js";
 import { ExtractionProfileSchema } from "../candidates/extraction-profile.js";
 import { SourcePackSchema } from "../ingestion/source-pack.js";
-import { BaselineSchema } from "../domain/schemas.js";
+import { FactSchema } from "../domain/schemas.js";
+import { readParsedArtifacts } from "../parsing/artifact-store.js";
 import { promoteBaselineCandidate } from "../project/baseline-candidate.js";
 import { bootstrapProject } from "./bootstrap.js";
 import { runDogfood, readDogfoodCheckpoint } from "./run.js";
 
 const templateRoot = resolve("fixtures/nvda/real");
-const sourceHashSeed = "7".repeat(64);
 const pack = SourcePackSchema.parse({
   kind: "financial-research-source-pack",
   version: 1,
@@ -62,6 +62,56 @@ describe("offline dogfood orchestration", () => {
     }
   });
 
+  it("routes HTML with inline XBRL through both parsers for baseline and update windows", async () => {
+    const root = await bootstrapOffline();
+    const inlineHtml = `<html><body><h1>Outlook</h1><p>NVIDIA demand remains visible.</p><xbrli:context id="c"><xbrli:period><xbrli:instant>2025-01-01</xbrli:instant></xbrli:period></xbrli:context><xbrli:unit id="u"><xbrli:measure>USD</xbrli:measure></xbrli:unit><ix:nonFraction name="us-gaap:Revenue" contextRef="c" unitRef="u">123</ix:nonFraction></body></html>`;
+    const scopedPack = SourcePackSchema.parse({ ...pack, sources: pack.sources.map((source) => ({ ...source, sourceUrl: source.sourceUrl.replace("example.com", "offline.example") })) });
+    const scopedProfile = ExtractionProfileSchema.parse({ kind: "financial-research-extraction-profile", version: 1, id: "profile_inline", name: "Inline profile", rules: [{ id: "rule_revenue", artifactKind: "xbrl_fact", entityIds: ["entity_nvidia"], sourceDocumentIds: scopedPack.sources.map((source) => source.id), concepts: ["us-gaap:Revenue"], expectedUnits: ["USD"], periodPolicy: "required", predicate: "revenue", riskTier: "high" }] });
+    try {
+      const fetcher = async () => new Response(inlineHtml, { status: 200, headers: { "content-type": "text/html" } });
+      const baseline = await runDogfood({ projectRoot: root, window: "baseline", sourcePack: scopedPack, profile: scopedProfile, fetcher, now: "2026-08-31T00:00:00Z" });
+      expect(baseline.candidateCount).toBe(2);
+      expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "html-v1" })).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "text_block" })]));
+      expect(await readParsedArtifacts({ projectRoot: root, sourceDocumentId: "source_nvda_fy2024_10k", parserVersion: "xbrl-v1" })).toEqual([expect.objectContaining({ kind: "xbrl_fact", concept: "us-gaap:Revenue" })]);
+      const update = await runDogfood({ projectRoot: root, window: "update", sourcePack: scopedPack, profile: scopedProfile, fetcher, now: "2026-08-31T01:00:00Z" });
+      expect(update.status).toBe("update_pending_review");
+      expect(update.candidateCount).toBe(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("writes failed metadata only after an unsupported source is diagnosed", async () => {
+    const root = await bootstrapOffline();
+    const unsupported = SourcePackSchema.parse({ ...pack, sources: [{ ...pack.sources[0]!, sourceUrl: "https://offline.example/unsupported.txt", format: "text", expectedPeriod: "FY2025" }] });
+    try {
+      const result = await runDogfood({ projectRoot: root, window: "baseline", sourcePack: unsupported, profile, fetcher, now: "2026-08-31T00:00:00Z" });
+      expect(result.status).toBe("failure");
+      const metadata = JSON.parse(await readFile(join(root, "extracted", "documents", "source_nvda_fy2024_10k", "metadata.json"), "utf8"));
+      expect(metadata).toMatchObject({ parseStatus: "failed", effectivePeriod: "FY2025" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on checkpoint tampering and parser identity drift", async () => {
+    const root = await bootstrapOffline();
+    try {
+      await runDogfood({ projectRoot: root, window: "baseline", sourcePack: pack, profile, fetcher, now: "2026-08-31T00:00:00Z" });
+      const checkpointPath = join(root, ".research", "dogfood", "baseline.checkpoint.json");
+      const checkpoint = JSON.parse(await readFile(checkpointPath, "utf8"));
+      checkpoint.candidateCount += 1;
+      await writeFile(checkpointPath, `${JSON.stringify(checkpoint)}\n`);
+      await expect(readDogfoodCheckpoint(root, "baseline")).rejects.toThrow(/integrity|hash/i);
+      await writeFile(checkpointPath, `${JSON.stringify({ ...checkpoint, candidateCount: checkpoint.candidateCount - 1 })}\n`);
+      const stale = await runDogfood({ projectRoot: root, window: "baseline", sourcePack: pack, profile, fetcher, now: "2026-08-31T00:00:00Z", parserVersions: { html: "html-v2", xbrl: "xbrl-v1", pdf: "pdf-v1" } as never });
+      expect(stale.status).toBe("failure");
+      expect(stale.diagnostics.join(" ")).toMatch(/identity|checkpoint/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("builds but does not activate a baseline after eight reviewed Facts, then prepares update only after review", async () => {
     const root = await bootstrapOffline();
     try {
@@ -88,6 +138,56 @@ describe("offline dogfood orchestration", () => {
       expect(updateReady.status).toBe("delta_ready");
       expect(updateReady.deltaCount).toBeGreaterThan(0);
       expect(updateReady.summaryText).not.toContain(html);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("counts only promoted Facts from the selected window, not unrelated project Facts", async () => {
+    const root = await bootstrapOffline();
+    const narrowProfile = ExtractionProfileSchema.parse({ kind: "financial-research-extraction-profile", version: 1, id: "profile_narrow", name: "Narrow profile", rules: [{ id: "rule_demand", artifactKind: "text_block", entityIds: ["entity_nvidia"], sourceDocumentIds: ["source_nvda_fy2024_10k"], entityAliases: ["NVIDIA"], sections: ["Outlook"], keywords: ["demand"], predicate: "demand_signal", riskTier: "high", maxExcerptChars: 120 }] });
+    try {
+      await runDogfood({ projectRoot: root, window: "baseline", sourcePack: pack, profile: narrowProfile, fetcher, now: "2026-08-31T00:00:00Z" });
+      const store = new CandidateStore({ root, projectId: "project_nvda" });
+      for (const item of await store.list("pending_review")) {
+        const reviewed = await store.review(item.id, { action: "accept", reviewer: "offline_user", reason: "Reviewed.", expectedVersion: item.version, expectedHash: store.hash(item) });
+        await store.promote(item.id, { sourceDocument: JSON.parse(await readFile(join(root, "extracted", "documents", item.provenance[0]!.sourceDocumentId, "metadata.json"), "utf8")), expectedSubjectEntityId: reviewed.object.subjectEntityId! });
+      }
+      await mkdir(join(root, "extracted", "documents", "unrelated"), { recursive: true });
+      const unrelatedFacts = Array.from({ length: 8 }, (_, index) => JSON.stringify({ id: `fact_unrelated_${index}`, subjectEntityId: "entity_nvidia", predicate: "unrelated", value: "1", sourceDocumentId: "unrelated", sourceLocator: "synthetic", extractionStatus: "reviewed" })).join("\n");
+      await writeFile(join(root, "extracted", "documents", "unrelated", "facts.jsonl"), `${unrelatedFacts}\n`);
+      const result = await runDogfood({ projectRoot: root, window: "baseline", sourcePack: pack, profile: narrowProfile, fetcher, now: "2026-08-31T01:00:00Z" });
+      expect(result.factCount).toBe(2);
+      expect(result.status).toBe("ready_for_baseline");
+      await expect(access(join(root, ".research", "baseline-candidates", "candidate_project_nvda.json"))).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps repeated update runs stable without duplicating candidates, Facts, or change files", async () => {
+    const root = await bootstrapOffline();
+    try {
+      const first = await runDogfood({ projectRoot: root, window: "baseline", sourcePack: pack, profile, fetcher, now: "2026-08-31T00:00:00Z" });
+      const store = new CandidateStore({ root, projectId: "project_nvda" });
+      for (const item of await store.list("pending_review")) {
+        const reviewed = await store.review(item.id, { action: "accept", reviewer: "offline_user", reason: "Reviewed.", expectedVersion: item.version, expectedHash: store.hash(item) });
+        await store.promote(item.id, { sourceDocument: JSON.parse(await readFile(join(root, "extracted", "documents", item.provenance[0]!.sourceDocumentId, "metadata.json"), "utf8")), expectedSubjectEntityId: reviewed.object.subjectEntityId! });
+      }
+      await runDogfood({ projectRoot: root, window: "baseline", sourcePack: pack, profile, fetcher, now: "2026-08-31T01:00:00Z" });
+      await promoteBaselineCandidate({ projectRoot: root, candidateId: "candidate_project_nvda", now: "2026-08-31T02:00:00Z" });
+      const pending = await runDogfood({ projectRoot: root, window: "update", sourcePack: pack, profile, fetcher, now: "2026-08-31T03:00:00Z" });
+      expect(pending.status).toBe("update_pending_review");
+      for (const item of await store.list("pending_review")) {
+        const reviewed = await store.review(item.id, { action: "accept", reviewer: "offline_user", reason: "Reviewed update.", expectedVersion: item.version, expectedHash: store.hash(item) });
+        await store.promote(item.id, { sourceDocument: JSON.parse(await readFile(join(root, "extracted", "documents", item.provenance[0]!.sourceDocumentId, "metadata.json"), "utf8")), expectedSubjectEntityId: reviewed.object.subjectEntityId! });
+      }
+      const ready = await runDogfood({ projectRoot: root, window: "update", sourcePack: pack, profile, fetcher, now: "2026-08-31T04:00:00Z" });
+      const changeFiles = await readdir(join(root, "changes", "inbox")).catch(() => []);
+      const repeated = await runDogfood({ projectRoot: root, window: "update", sourcePack: pack, profile, fetcher, now: "2026-08-31T05:00:00Z" });
+      expect(repeated).toMatchObject({ status: "delta_ready", candidateCount: ready.candidateCount, factCount: ready.factCount, deltaCount: ready.deltaCount, changeCount: ready.changeCount });
+      expect(await readdir(join(root, "changes", "inbox")).catch(() => [])).toEqual(changeFiles);
+      expect(first.candidateCount).toBe(8);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

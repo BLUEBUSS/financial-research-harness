@@ -67,6 +67,24 @@ function stateHash(state: z.infer<typeof CandidateStateSchema>): string {
   return createHash("sha256").update(canonicalJson(state), "utf8").digest("hex");
 }
 
+function candidateIdentity(candidate: FactCandidate): unknown {
+  return {
+    id: candidate.id,
+    candidateType: candidate.candidateType,
+    riskTier: candidate.riskTier,
+    subjectEntityId: candidate.subjectEntityId,
+    predicate: candidate.predicate,
+    sourceClass: candidate.sourceClass,
+    sourceArtifactIds: candidate.sourceArtifactIds,
+    provenance: candidate.provenance,
+    ruleId: candidate.ruleId,
+    inputHash: candidate.inputHash,
+    profileId: candidate.profileId,
+    profileHash: candidate.profileHash,
+    ruleHash: candidate.ruleHash
+  };
+}
+
 async function readStateUnlocked(root: string, projectId: string): Promise<z.infer<typeof CandidateStateSchema>> {
   const paths = statePaths(root);
   let stateText: string;
@@ -176,6 +194,28 @@ export class CandidateStore {
       const next = [...state.candidates, parsed];
       await writeStateUnlocked(this.input.root, { ...state, candidates: next }, this.input.projectId);
       return parsed;
+    });
+  }
+
+  async bulkSync(candidates: FactCandidate[]): Promise<FactCandidate[]> {
+    const parsed = candidates.map((candidate) => FactCandidateSchema.parse(candidate));
+    const inputIds = new Set<string>();
+    for (const candidate of parsed) {
+      if (candidate.status !== "pending_review" || candidate.promotedFactId) throw new Error("bulk candidate sync accepts only new pending candidates");
+      if (inputIds.has(candidate.id)) throw new Error(`duplicate candidate id in bulk sync: ${candidate.id}`);
+      inputIds.add(candidate.id);
+    }
+    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+      const state = await readStateUnlocked(this.input.root, this.input.projectId);
+      const existingById = new Map(state.candidates.map((candidate) => [candidate.id, candidate]));
+      const additions: FactCandidate[] = [];
+      for (const candidate of parsed) {
+        const existing = existingById.get(candidate.id);
+        if (!existing) additions.push(candidate);
+        else if (canonicalJson(candidateIdentity(existing)) !== canonicalJson(candidateIdentity(candidate))) throw new Error(`candidate identity changed for ${candidate.id}`);
+      }
+      if (additions.length > 0) await writeStateUnlocked(this.input.root, { ...state, candidates: [...state.candidates, ...additions] }, this.input.projectId);
+      return [...state.candidates, ...additions];
     });
   }
 
