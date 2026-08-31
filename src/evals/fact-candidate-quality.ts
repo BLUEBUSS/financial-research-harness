@@ -3,11 +3,19 @@ import { FactCandidateSchema, type FactCandidate } from "../domain/schemas.js";
 
 const OutcomeSchema = z.enum(["accepted", "modified", "rejected", "deferred"]);
 const CountMetricSchema = z.object({ numerator: z.number().int().nonnegative(), denominator: z.number().int().nonnegative(), ratio: z.number().min(0).max(1).nullable() }).strict();
+const CandidateReviewMeasurementSchema = z.object({
+  candidate: FactCandidateSchema,
+  outcome: OutcomeSchema,
+  reason: z.string().min(1),
+  locatorResolved: z.boolean(),
+  expected: z.object({ value: z.string().optional(), unit: z.string().optional(), period: z.string().optional(), subjectEntityId: z.string().optional() }).strict().optional()
+}).strict();
 
 export interface CandidateReviewMeasurement {
   candidate: FactCandidate;
   outcome: "accepted" | "modified" | "rejected" | "deferred";
   reason: string;
+  locatorResolved: boolean;
   expected?: { value?: string; unit?: string; period?: string; subjectEntityId?: string };
 }
 
@@ -34,26 +42,29 @@ function fieldMetric(reviews: CandidateReviewMeasurement[], field: "value" | "un
   return metric(comparable.filter((review) => review.candidate[field === "subjectEntityId" ? "subjectEntityId" : field] === review.expected?.[field]).length, comparable.length);
 }
 
-export function buildFactCandidateQuality(input: { reviews: CandidateReviewMeasurement[]; parserCoverage: { parsed: number; expected: number }; explicitFailureCount: number }): FactCandidateQualityReport {
+export function buildFactCandidateQuality(input: { reviews: CandidateReviewMeasurement[]; parserCoverage: { expectedSlots: string[]; completedSlots: string[] }; explicitFailureCount: number }): FactCandidateQualityReport {
   const statusCounts = { accepted: 0, modified: 0, rejected: 0, deferred: 0 };
   const reasonDistribution: Record<string, number> = {};
-  for (const review of input.reviews) {
-    FactCandidateSchema.parse(review.candidate);
-    const outcome = OutcomeSchema.parse(review.outcome);
+  const reviews = input.reviews.map((review) => CandidateReviewMeasurementSchema.parse(review));
+  const expectedSlots = input.parserCoverage.expectedSlots;
+  const completedSlots = input.parserCoverage.completedSlots;
+  if (new Set(expectedSlots).size !== expectedSlots.length || new Set(completedSlots).size !== completedSlots.length) throw new Error("duplicate parser coverage slot");
+  if (completedSlots.some((slot) => !expectedSlots.includes(slot))) throw new Error("completed parser coverage slot is not expected");
+  for (const review of reviews) {
+    const outcome = review.outcome;
     statusCounts[outcome] += 1;
     const reason = review.reason.trim();
-    if (!reason) throw new Error("review reason is required for quality measurement");
     reasonDistribution[reason] = (reasonDistribution[reason] ?? 0) + 1;
   }
-  const precisionReviews = input.reviews.filter((review) => review.outcome !== "deferred");
+  const precisionReviews = reviews.filter((review) => review.outcome !== "deferred");
   const report: FactCandidateQualityReport = {
     candidatePrecision: metric(precisionReviews.filter((review) => review.outcome === "accepted" || review.outcome === "modified").length, precisionReviews.length),
-    locatorResolution: metric(input.reviews.filter((review) => review.candidate.provenance.length > 0 && review.candidate.provenance.every((provenance) => provenance.sourceHash === review.candidate.provenance[0]?.sourceHash)).length, input.reviews.length),
-    valueCorrectness: fieldMetric(input.reviews, "value"),
-    unitCorrectness: fieldMetric(input.reviews, "unit"),
-    periodCorrectness: fieldMetric(input.reviews, "period"),
-    entityCorrectness: fieldMetric(input.reviews, "subjectEntityId"),
-    parserCoverage: metric(input.parserCoverage.parsed, input.parserCoverage.expected),
+    locatorResolution: metric(reviews.filter((review) => review.locatorResolved).length, reviews.length),
+    valueCorrectness: fieldMetric(reviews, "value"),
+    unitCorrectness: fieldMetric(reviews, "unit"),
+    periodCorrectness: fieldMetric(reviews, "period"),
+    entityCorrectness: fieldMetric(reviews, "subjectEntityId"),
+    parserCoverage: metric(completedSlots.length, expectedSlots.length),
     statusCounts,
     deferCount: statusCounts.deferred,
     reasonDistribution,

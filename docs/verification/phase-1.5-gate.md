@@ -15,6 +15,8 @@
 - checkpoint、original、artifact、context summary 均有 fail-closed 或隔离测试；原文 sentinel 不进入 Agent-facing summary/context。
 - candidate-quality metrics 输出显式 numerator/denominator，零分母不伪造比例。
 
+示例：synthetic fixture replay 的 parser coverage `9/9`、locator resolution `20/20`，仅用于验证计算与 provenance wiring，不代表真实来源 accuracy 或统计显著性。
+
 ## Live pending
 
 - 在用户选择的外部目录执行真实五-source download，并确认本机 `FRH_SEC_USER_AGENT`；值不得写入仓库或输出。

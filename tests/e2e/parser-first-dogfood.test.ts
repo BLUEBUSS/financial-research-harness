@@ -16,6 +16,7 @@ import { ProposalStore } from "../../src/proposal/proposal-store.js";
 import { bootstrapProject } from "../../src/dogfood/bootstrap.js";
 import { readDogfoodCheckpoint, runDogfood } from "../../src/dogfood/run.js";
 import { buildFactCandidateQuality } from "../../src/evals/fact-candidate-quality.js";
+import { atomicWriteText } from "../../src/storage/atomic-write.js";
 
 const templateRoot = resolve("fixtures/nvda/real");
 const sentinel = "DOGFOOD_RAW_SENTINEL_OUTSIDE_BOUNDED_EXCERPT";
@@ -51,6 +52,42 @@ async function promotePending(root: string, reviewer: string): Promise<void> {
   }
 }
 
+async function resolveCandidateLocator(root: string, candidate: import("../../src/domain/schemas.js").FactCandidate): Promise<boolean> {
+  const provenance = candidate.provenance[0];
+  if (!provenance) return false;
+  try {
+    const artifacts = await readParsedArtifacts({ projectRoot: root, sourceDocumentId: provenance.sourceDocumentId, parserVersion: provenance.parserVersion });
+    const artifact = artifacts.find((item) => item.id === provenance.artifactId);
+    return Boolean(artifact && artifact.sourceHash === provenance.sourceHash && artifact.sourceClass === provenance.sourceClass && artifact.parserName === provenance.parserName && artifact.parserVersion === provenance.parserVersion && JSON.stringify(artifact.locator) === JSON.stringify(provenance.locator));
+  } catch {
+    return false;
+  }
+}
+
+async function completedParserSlots(root: string): Promise<string[]> {
+  const slots: string[] = [];
+  for (const source of pack.sources) {
+    const parserVersions = source.format === "html" ? [["generic-html", "html-v1"], ["inline-xbrl", "xbrl-v1"]] : [["pdfjs", "pdf-v1"]];
+    for (const [parserName, parserVersion] of parserVersions) {
+      try {
+        await readParsedArtifacts({ projectRoot: root, sourceDocumentId: source.id, parserVersion, parserName });
+        slots.push(`${source.id}:${parserName}:${parserVersion}`);
+      } catch {
+        // An unreadable or missing manifest is not a completed parser slot.
+      }
+    }
+  }
+  return slots;
+}
+
+function expectedCandidate(candidate: import("../../src/domain/schemas.js").FactCandidate): { value?: string; unit?: string; period?: string; subjectEntityId?: string } | undefined {
+  if (candidate.ruleId === "rule_nvda_revenue") return { value: "123", unit: "USD", period: "2025-01-01/2025-03-31", subjectEntityId: "entity_nvidia" };
+  if (candidate.ruleId === "rule_nvda_gross_profit") return { value: "90", unit: "USD", period: "2025-01-01/2025-03-31", subjectEntityId: "entity_nvidia" };
+  if (candidate.ruleId === "rule_microsoft_ai_capex") return { subjectEntityId: "entity_microsoft" };
+  if (candidate.ruleId === "rule_tsmc_packaging") return { subjectEntityId: "entity_tsmc" };
+  return undefined;
+}
+
 describe("parser-first offline dogfood", () => {
   it("replays five company-scoped sources through review, baseline, update, scanner, proposal, and fresh context", async () => {
     const root = await setupProject();
@@ -69,11 +106,6 @@ describe("parser-first offline dogfood", () => {
       expect(afterFacts.status).toBe("baseline_awaiting_user_promotion");
       expect(afterFacts.factCount).toBeGreaterThanOrEqual(8);
       expect(afterFacts.acceptedBaselineId).toBeUndefined();
-      const reviewedStore = new CandidateStore({ root, projectId: "project_nvda" });
-      const reviewEvents = (await Promise.all((await reviewedStore.list()).map((candidate) => reviewedStore.reviews(candidate.id)))).flat();
-      const quality = buildFactCandidateQuality({ reviews: reviewEvents.map((event) => ({ candidate: event.before, outcome: event.action === "accept" ? "accepted" : event.action === "modify" ? "modified" : event.action === "reject" ? "rejected" : "deferred", reason: event.reason })), parserCoverage: { parsed: Number(afterFacts.coverage.parsedArtifacts), expected: Number(afterFacts.coverage.parsedArtifacts) }, explicitFailureCount: 0 });
-      expect(quality.candidatePrecision.denominator).toBeGreaterThan(0);
-      expect(quality.locatorResolution.denominator).toBe(12);
       await promoteBaselineCandidate({ projectRoot: root, candidateId: "candidate_project_nvda", now: "2026-09-01T00:02:00Z" });
       expect(parseManifest(await readFile(join(root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe("candidate_project_nvda");
 
@@ -87,6 +119,21 @@ describe("parser-first offline dogfood", () => {
       ]));
       await promotePending(root, "offline_fixture_reviewer");
       const updatedCandidates = new CandidateStore({ root, projectId: "project_nvda" });
+      const reviewedStore = new CandidateStore({ root, projectId: "project_nvda" });
+      const reviewEvents = (await Promise.all((await reviewedStore.list()).map((candidate) => reviewedStore.reviews(candidate.id)))).flat();
+      const expectedSlots = pack.sources.flatMap((source) => source.format === "html" ? [`${source.id}:generic-html:html-v1`, `${source.id}:inline-xbrl:xbrl-v1`] : [`${source.id}:pdfjs:pdf-v1`]);
+      const completedSlots = await completedParserSlots(root);
+      const quality = buildFactCandidateQuality({ reviews: await Promise.all(reviewEvents.map(async (event) => ({ candidate: event.before, outcome: event.action === "accept" ? "accepted" : event.action === "modify" ? "modified" : event.action === "reject" ? "rejected" : "deferred", reason: event.reason, locatorResolved: await resolveCandidateLocator(root, event.after), expected: expectedCandidate(event.before) }))), parserCoverage: { expectedSlots, completedSlots }, explicitFailureCount: 0 });
+      await mkdir(join(root, ".research", "evals"), { recursive: true });
+      const qualityPath = join(root, ".research", "evals", "fact-candidate-quality.json");
+      await atomicWriteText(qualityPath, `${JSON.stringify(quality, null, 2)}\n`);
+      const persistedQuality = JSON.parse(await readFile(qualityPath, "utf8"));
+      expect(persistedQuality.locatorResolution).toEqual({ numerator: 20, denominator: 20, ratio: 1 });
+      expect(persistedQuality.parserCoverage).toEqual({ numerator: 9, denominator: 9, ratio: 1 });
+      expect(persistedQuality.valueCorrectness.denominator).toBeGreaterThan(0);
+      expect(persistedQuality.unitCorrectness.denominator).toBeGreaterThan(0);
+      expect(persistedQuality.periodCorrectness.denominator).toBeGreaterThan(0);
+      expect(persistedQuality.entityCorrectness.denominator).toBeGreaterThan(0);
       const updateFacts = (await updatedCandidates.list()).filter((candidate) => candidate.promotedFactId && candidate.provenance[0]?.sourceDocumentId === "source_nvda_fy2025_q2_10q");
       const updateFact = JSON.parse((await readFile(join(root, "extracted", "documents", "source_nvda_fy2025_q2_10q", "facts.jsonl"), "utf8")).split(/\r?\n/).find(Boolean)!);
       const claimStore = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
