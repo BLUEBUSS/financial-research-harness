@@ -349,6 +349,7 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
       pointer: "candidates/state.json"
     });
     expect(JSON.stringify(detail).length).toBeLessThan(5_000);
+    expect(await readCandidateDetail(root, "candidate_missing").catch((error) => error)).toMatchObject({ code: "NOT_FOUND", pointer: "candidates/state.json" });
     assertNoSensitiveContent([summaries, detail]);
   });
 
@@ -435,6 +436,12 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
     const deferred = (await listCandidateSummaries(root, { status: "deferred" })).items;
     const firstPage = await listCandidateSummaries(root, { status: "accepted", promoted: true, limit: 2 });
     const secondPage = await listCandidateSummaries(root, { status: "accepted", promoted: true, limit: 2, cursor: firstPage.nextCursor });
+    const switchedFilter = await listCandidateSummaries(root, { promoted: true, limit: 2, cursor: firstPage.nextCursor }).catch((error) => error);
+    const cursorPayload = JSON.parse(Buffer.from(firstPage.nextCursor!, "base64url").toString("utf8"));
+    const unknownCursor = Buffer.from(JSON.stringify({ ...cursorPayload, unknown: true }), "utf8").toString("base64url");
+    const versionCursor = Buffer.from(JSON.stringify({ ...cursorPayload, version: 99 }), "utf8").toString("base64url");
+    const unknownCursorFailure = await listCandidateSummaries(root, { status: "accepted", promoted: true, cursor: unknownCursor }).catch((error) => error);
+    const versionCursorFailure = await listCandidateSummaries(root, { status: "accepted", promoted: true, cursor: versionCursor }).catch((error) => error);
     const pendingUnpromoted = await listCandidateSummaries(root, { status: "pending_review", promoted: false });
     const invalid = await listCandidateSummaries(root, { status: "deferred", arbitrary: true }).catch((error) => error);
     const invalidCursor = await listCandidateSummaries(root, { cursor: "not_a_valid_cursor" }).catch((error) => error);
@@ -446,9 +453,23 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
     expect(firstPage.nextCursor).toMatch(/^[A-Za-z0-9_-]+$/);
     expect(secondPage.items).toHaveLength(2);
     expect(new Set([...firstPage.items, ...secondPage.items].map((candidate) => candidate.id)).size).toBe(4);
+    expect(switchedFilter).toMatchObject({ code: "INVALID_INPUT" });
+    expect(unknownCursorFailure).toMatchObject({ code: "INVALID_INPUT" });
+    expect(versionCursorFailure).toMatchObject({ code: "INVALID_INPUT" });
     expect(pendingUnpromoted.items.map((candidate) => candidate.id)).toEqual(["candidate_pending_next"]);
     expect(invalid).toMatchObject({ code: "INVALID_INPUT", pointer: "candidates/state.json" });
     expect(invalidCursor).toMatchObject({ code: "INVALID_INPUT", pointer: "candidates/state.json" });
+
+    const statePath = join(root, "candidates", "state.json");
+    const stateManifestPath = join(root, "candidates", "manifest.json");
+    const state = JSON.parse(await readFile(statePath, "utf8"));
+    state.candidates.find((candidate: { id: string }) => candidate.id === "candidate_pending_next").value = "snapshot changed outside current filter";
+    state.candidates.reverse();
+    await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    const stateManifest = JSON.parse(await readFile(stateManifestPath, "utf8"));
+    stateManifest.stateHash = hash(state);
+    await writeFile(stateManifestPath, `${JSON.stringify(stateManifest, null, 2)}\n`, "utf8");
+    expect(await listCandidateSummaries(root, { status: "accepted", promoted: true, cursor: firstPage.nextCursor }).catch((error) => error)).toMatchObject({ code: "INVALID_INPUT" });
     assertNoSensitiveContent([overview, all, deferred, firstPage, secondPage, pendingUnpromoted, invalid, invalidCursor]);
   });
 
@@ -750,7 +771,7 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
 
     const failure = await listCandidateSummaries(root).catch((error) => error);
 
-    expect(failure).toMatchObject({ code: "INVALID_PROJECT_STATE", pointer: "candidates/state.json" });
+    expect(failure).toMatchObject({ code: "INTEGRITY_CHECK_FAILED", pointer: "candidates/state.json" });
   });
 
   it("preserves exact safe pointers for missing Entity and oversized checkpoint or diagnostics files", async () => {
@@ -786,11 +807,13 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
     const cases = [
       {
         mutate: async (root: string) => rm(join(root, "research", "claims"), { recursive: true, force: true }),
-        pointer: "research/claims"
+        pointer: "research/claims",
+        code: "REQUIRED_STATE_MISSING"
       },
       {
         mutate: async (root: string) => unlink(join(root, "candidates", "state.json")),
-        pointer: "candidates/state.json"
+        pointer: "candidates/state.json",
+        code: "REQUIRED_STATE_MISSING"
       },
       {
         mutate: async (root: string) => {
@@ -798,11 +821,13 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
           const name = (await readdir(directory))[0]!;
           await writeFile(join(directory, name), `${await readFile(join(directory, name), "utf8")} `, "utf8");
         },
-        pointer: ".research/initial-baseline-approvals/audits"
+        pointer: ".research/initial-baseline-approvals/audits",
+        code: "INTEGRITY_CHECK_FAILED"
       },
       {
         mutate: async (root: string) => unlink(join(root, ".research", "baseline-candidates", "candidate_project_nvda.json")),
-        pointer: ".research/baseline-candidates"
+        pointer: ".research/baseline-candidates",
+        code: "INTEGRITY_CHECK_FAILED"
       }
     ];
     for (const example of cases) {
@@ -811,6 +836,21 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
       const failure = await readProjectOverview(root).catch((error) => error);
       expect(failure).toBeInstanceOf(ReviewConsoleReadError);
       expect(failure.pointer).toBe(example.pointer);
+      expect(failure.code).toBe(example.code);
     }
   }, 30_000);
+
+  it("truncates bounded DTO text without splitting emoji or emitting lone surrogates", async () => {
+    const { root } = await createAcceptedProject();
+    const metadataPath = join(root, "extracted", "documents", "source_nvda_10k", "metadata.json");
+    const metadata = JSON.parse(await readFile(metadataPath, "utf8"));
+    metadata.title = `${"a".repeat(1_999)}😀tail`;
+    await writeFile(metadataPath, `${JSON.stringify(metadata)}\n`, "utf8");
+    const candidateId = (await listCandidateSummaries(root)).items[0]!.id;
+
+    const detail = await readCandidateDetail(root, candidateId);
+
+    expect(detail.source.title.length).toBeLessThanOrEqual(2_000);
+    expect(detail.source.title).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
+  });
 });

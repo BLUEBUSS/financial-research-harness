@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
@@ -10,6 +10,7 @@ import {
   BaselineCandidateSchema,
   BaselineSchema,
   CandidateReviewEventSchema,
+  CandidateStatusSchema,
   ClaimSchema,
   EntitySchema,
   FactCandidateSchema,
@@ -30,6 +31,7 @@ import {
   type CommittedInitialBaselineApprovalRecord
 } from "../project/initial-baseline-approval-adapter.js";
 import { parseMarkdownObject } from "../storage/markdown-object.js";
+import { BoundedFileReadError, readBoundedProjectText } from "../storage/bounded-file.js";
 import {
   AuditEventSummarySchema,
   BaselineCandidateViewSchema,
@@ -151,7 +153,30 @@ export class ReviewConsoleReadError extends Error {
 }
 
 function bounded(value: string, limit: number): string {
-  return value.length <= limit ? value : value.slice(0, limit);
+  let result = "";
+  for (let index = 0; index < value.length;) {
+    const current = value.charCodeAt(index);
+    let unit: string;
+    if (current >= 0xd800 && current <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        unit = value.slice(index, index + 2);
+        index += 2;
+      } else {
+        unit = "�";
+        index += 1;
+      }
+    } else if (current >= 0xdc00 && current <= 0xdfff) {
+      unit = "�";
+      index += 1;
+    } else {
+      unit = value[index]!;
+      index += 1;
+    }
+    if (result.length + unit.length > limit) break;
+    result += unit;
+  }
+  return result;
 }
 
 function sha256(value: unknown): string {
@@ -188,17 +213,14 @@ function absolutePointer(projectRoot: string, target: string): string {
 }
 
 function classifyError(error: unknown): ErrorCode {
+  if (error instanceof BoundedFileReadError) return error.code;
   if (error instanceof ParsedArtifactStoreReadError) return "INTEGRITY_CHECK_FAILED";
   if (error instanceof z.ZodError || error instanceof SyntaxError) return "INVALID_PROJECT_STATE";
   const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
   if (code === "ENOENT") return "REQUIRED_STATE_MISSING";
   if (code === "PROJECT_STATE_RECOVERY_REQUIRED") return "RECOVERY_REQUIRED";
-  const message = error instanceof Error ? error.message : "";
-  if (/recovery|prepared journal/i.test(message)) return "RECOVERY_REQUIRED";
-  if (/not found/i.test(message)) return "NOT_FOUND";
-  if (/pointer|path.*(?:escape|outside|within)|portable/i.test(message)) return "POINTER_ESCAPE";
-  if (/integrity|hash|tamper|mismatch|duplicate|orphan|inconsistent|collision|unexpected|transition|changed fields|missing|incomplete/i.test(message)) return "INTEGRITY_CHECK_FAILED";
-  return "INVALID_PROJECT_STATE";
+  if (code === "PROJECT_STATE_PARSE_FAILED") return "INVALID_PROJECT_STATE";
+  return "INTEGRITY_CHECK_FAILED";
 }
 
 async function guarded<T>(pointer: string, operation: () => Promise<T>): Promise<T> {
@@ -213,19 +235,17 @@ async function guarded<T>(pointer: string, operation: () => Promise<T>): Promise
   }
 }
 
-async function readOptionalText(path: string): Promise<string | undefined> {
+async function readOptionalText(projectRoot: string, pointer: string): Promise<string | undefined> {
   try {
-    return await readBoundedText(path);
+    return await readBoundedText(projectRoot, pointer);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (error instanceof BoundedFileReadError && error.code === "REQUIRED_STATE_MISSING") return undefined;
     throw error;
   }
 }
 
-async function readBoundedText(path: string): Promise<string> {
-  const metadata = await stat(path);
-  if (!metadata.isFile() || metadata.size > MAX_PERSISTED_FILE_BYTES) throw new Error("persisted file exceeds bounded read contract");
-  return readFile(path, "utf8");
+async function readBoundedText(projectRoot: string, pointer: string): Promise<string> {
+  return readBoundedProjectText({ projectRoot, pointer, maxBytes: MAX_PERSISTED_FILE_BYTES });
 }
 
 async function readOptionalDirectory(path: string, maxEntries = MAX_BASELINE_CANDIDATE_ENTRIES): Promise<Dirent<string>[] | undefined> {
@@ -240,14 +260,14 @@ async function readOptionalDirectory(path: string, maxEntries = MAX_BASELINE_CAN
 }
 
 async function readManifest(projectRoot: string): Promise<Manifest> {
-  return StrictManifestSchema.parse(parseYaml(await readBoundedText(join(projectRoot, "research-project.yaml"))));
+  return StrictManifestSchema.parse(parseYaml(await readBoundedText(projectRoot, "research-project.yaml")));
 }
 
 async function readPrimaryEntity(projectRoot: string, manifest: Manifest) {
   const pointer = pointerForId("research/company", manifest.primaryEntityId, "md");
   return guarded(pointer, async () => {
     if (!manifest.entities.includes(manifest.primaryEntityId)) throw new Error("primary entity manifest identity mismatch");
-    const parsed = parseMarkdownObject(await readBoundedText(join(projectRoot, pointer)), StrictEntitySchema);
+    const parsed = parseMarkdownObject(await readBoundedText(projectRoot, pointer), StrictEntitySchema);
     if (parsed.object.id !== manifest.primaryEntityId) throw new Error("primary entity identity mismatch");
     return {
       id: parsed.object.id,
@@ -261,13 +281,13 @@ async function readPrimaryEntity(projectRoot: string, manifest: Manifest) {
 async function readClaims(projectRoot: string): Promise<Array<{ object: Claim; pointer: string; hash: string }>> {
   const directory = join(projectRoot, "research", "claims");
   const entries = await readOptionalDirectory(directory, 100);
-  if (!entries) throw new Error("Claim directory is missing");
+  if (!entries) throw new ReviewConsoleReadError("REQUIRED_STATE_MISSING", "research/claims");
   const claims: Array<{ object: Claim; pointer: string; hash: string }> = [];
   const ids = new Set<string>();
   for (const entry of [...entries].sort((left, right) => compareOrdinal(left.name, right.name))) {
     if (!entry.isFile() || !entry.name.endsWith(".md")) throw new Error("unexpected Claim directory entry");
     const pointer = safePointer(`research/claims/${entry.name}`);
-    const parsed = await guarded(pointer, async () => parseMarkdownObject(await readBoundedText(join(directory, entry.name)), StrictClaimSchema));
+    const parsed = await guarded(pointer, async () => parseMarkdownObject(await readBoundedText(projectRoot, pointer), StrictClaimSchema));
     PortableFileIdentifierSchema.parse(parsed.object.id);
     if (entry.name !== `${parsed.object.id}.md`) throw new Error("Claim filename identity mismatch");
     if (ids.has(parsed.object.id)) throw new Error("duplicate Claim id");
@@ -341,9 +361,7 @@ function validateReviewLineage(state: CandidateState): void {
 async function readCandidateState(projectRoot: string, projectId: string): Promise<CandidateState> {
   const statePointer = "candidates/state.json";
   const manifestPointer = "candidates/manifest.json";
-  const statePath = join(projectRoot, "candidates", "state.json");
-  const manifestPath = join(projectRoot, "candidates", "manifest.json");
-  const [stateText, manifestText] = await Promise.all([readOptionalText(statePath), readOptionalText(manifestPath)]);
+  const [stateText, manifestText] = await Promise.all([readOptionalText(projectRoot, statePointer), readOptionalText(projectRoot, manifestPointer)]);
   if (stateText === undefined && manifestText === undefined) {
     return CandidateStateSchema.parse({ kind: "candidate-state", version: 1, candidates: [], reviewEvents: [] });
   }
@@ -402,14 +420,37 @@ function compareCandidates(left: FactCandidate, right: FactCandidate): number {
     || compareOrdinal(left.id, right.id);
 }
 
-const CandidateCursorPayloadSchema = z.object({
-  version: z.literal(1),
-  candidateId: BoundedIdSchema,
-  candidateHash: z.string().regex(/^[0-9a-f]{64}$/)
+const CandidateCursorFilterSchema = z.object({
+  status: CandidateStatusSchema.optional(),
+  promoted: z.boolean().optional()
 }).strict();
 
-function encodeCandidateCursor(candidate: FactCandidate): string {
-  return Buffer.from(JSON.stringify(CandidateCursorPayloadSchema.parse({ version: 1, candidateId: candidate.id, candidateHash: candidateHash(candidate) })), "utf8").toString("base64url");
+const CandidateCursorPayloadSchema = z.object({
+  version: z.literal(2),
+  anchor: z.object({
+    candidateId: BoundedIdSchema,
+    candidateHash: z.string().regex(/^[0-9a-f]{64}$/)
+  }).strict(),
+  stateHash: z.string().regex(/^[0-9a-f]{64}$/),
+  filter: CandidateCursorFilterSchema,
+  sortVersion: z.literal("candidate-risk-period-source-v1")
+}).strict();
+
+function canonicalCandidateFilter(filter: z.infer<typeof CandidateListFilterSchema>) {
+  return CandidateCursorFilterSchema.parse({
+    ...(filter.status !== undefined ? { status: filter.status } : {}),
+    ...(filter.promoted !== undefined ? { promoted: filter.promoted } : {})
+  });
+}
+
+function encodeCandidateCursor(candidate: FactCandidate, stateHash: string, filter: z.infer<typeof CandidateCursorFilterSchema>): string {
+  return Buffer.from(JSON.stringify(CandidateCursorPayloadSchema.parse({
+    version: 2,
+    anchor: { candidateId: candidate.id, candidateHash: candidateHash(candidate) },
+    stateHash,
+    filter,
+    sortVersion: "candidate-risk-period-source-v1"
+  })), "utf8").toString("base64url");
 }
 
 function decodeCandidateCursor(cursor: string) {
@@ -516,9 +557,9 @@ async function validateLegacyBaselineCandidateArchive(projectRoot: string, proje
     const candidateId = BoundedIdSchema.parse(match[1]);
     const expectedRawHash = match[2]!;
     const [raw, auditText, summary] = await Promise.all([
-      readBoundedText(join(internalDirectory, rawEntry.name)),
-      readBoundedText(join(internalDirectory, auditEntry.name)),
-      readBoundedText(join(summaryDirectory, summaryEntry.name))
+      readBoundedText(projectRoot, `.research/baseline-candidates/archive/${rawEntry.name}`),
+      readBoundedText(projectRoot, `.research/baseline-candidates/archive/${auditEntry.name}`),
+      readBoundedText(projectRoot, `research/baseline-candidates/archive/${summaryEntry.name}`)
     ]);
     if (createHash("sha256").update(raw, "utf8").digest("hex") !== expectedRawHash) throw new Error("legacy baseline candidate raw archive hash mismatch");
     const candidate = LegacyBaselineCandidateSnapshotSchema.parse(JSON.parse(raw));
@@ -547,7 +588,7 @@ async function readBaselineViewInternal(projectRoot: string, manifest: Manifest,
         continue;
       }
       if (!entry.isFile() || !entry.name.endsWith(".json")) throw new Error("unexpected baseline candidate directory entry");
-      const parsed = StrictBaselineCandidateSchema.parse(JSON.parse(await readBoundedText(join(directory, entry.name))));
+      const parsed = StrictBaselineCandidateSchema.parse(JSON.parse(await readBoundedText(projectRoot, `.research/baseline-candidates/${entry.name}`)));
       if (entry.name !== `${parsed.id}.json` || parsed.candidateHash !== hashBaselineCandidate(parsed)) throw new Error("baseline candidate identity or integrity mismatch");
       candidates.push(parsed);
     }
@@ -584,7 +625,7 @@ async function readBaselineViewInternal(projectRoot: string, manifest: Manifest,
   }
 
   const acceptedPointer = pointerForId(".research/baselines", manifest.acceptedBaselineId, "json");
-  const accepted = StrictBaselineSchema.parse(JSON.parse(await readBoundedText(join(projectRoot, acceptedPointer))));
+  const accepted = StrictBaselineSchema.parse(JSON.parse(await readBoundedText(projectRoot, acceptedPointer)));
   if (accepted.id !== manifest.acceptedBaselineId || accepted.projectId !== manifest.id) throw new Error("accepted baseline identity mismatch");
   const records = approvals ?? await readApprovalRecords(projectRoot, manifest.id);
   const matching = records.filter((record) => record.audit.candidateId === candidate.id);
@@ -696,6 +737,8 @@ export async function listCandidateSummaries(projectRoot: string, filterInput: u
   return guarded("candidates/state.json", async () => {
     const manifest = await readManifest(projectRoot);
     const state = await readCandidateState(projectRoot, manifest.id);
+    const stateHash = sha256(state);
+    const cursorFilter = canonicalCandidateFilter(filter);
     const ordered = state.candidates
       .filter((candidate) => filter.status === undefined || candidate.status === filter.status)
       .filter((candidate) => filter.promoted === undefined || Boolean(candidate.promotedFactId) === filter.promoted)
@@ -708,7 +751,8 @@ export async function listCandidateSummaries(projectRoot: string, filterInput: u
       } catch {
         throw new ReviewConsoleReadError("INVALID_INPUT", "candidates/state.json");
       }
-      const index = ordered.findIndex((candidate) => candidate.id === cursor.candidateId && candidateHash(candidate) === cursor.candidateHash);
+      if (cursor.stateHash !== stateHash || canonicalJson(cursor.filter) !== canonicalJson(cursorFilter)) throw new ReviewConsoleReadError("INVALID_INPUT", "candidates/state.json");
+      const index = ordered.findIndex((candidate) => candidate.id === cursor.anchor.candidateId && candidateHash(candidate) === cursor.anchor.candidateHash);
       if (index < 0) throw new ReviewConsoleReadError("INVALID_INPUT", "candidates/state.json");
       start = index + 1;
     }
@@ -716,7 +760,7 @@ export async function listCandidateSummaries(projectRoot: string, filterInput: u
     const hasNext = start + pageCandidates.length < ordered.length;
     return CandidatePageSchema.parse({
       items: pageCandidates.map(candidateSummary),
-      ...(hasNext && pageCandidates.length > 0 ? { nextCursor: encodeCandidateCursor(pageCandidates.at(-1)!) } : {})
+      ...(hasNext && pageCandidates.length > 0 ? { nextCursor: encodeCandidateCursor(pageCandidates.at(-1)!, stateHash, cursorFilter) } : {})
     });
   });
 }
@@ -739,7 +783,7 @@ export async function readCandidateDetail(projectRoot: string, candidateIdInput:
       throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", "candidates/state.json");
     }
     const sourcePointer = safePointer(`extracted/documents/${PortableFileIdentifierSchema.parse(provenance.sourceDocumentId)}/metadata.json`);
-    const source = await guarded(sourcePointer, async () => StrictSourceDocumentSchema.parse(JSON.parse(await readBoundedText(join(projectRoot, sourcePointer)))));
+    const source = await guarded(sourcePointer, async () => StrictSourceDocumentSchema.parse(JSON.parse(await readBoundedText(projectRoot, sourcePointer))));
     if (source.id !== provenance.sourceDocumentId || source.contentHash !== provenance.sourceHash || source.sourceClass !== provenance.sourceClass || (source.extractedPath !== undefined && source.extractedPath !== sourcePointer)) {
       throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", sourcePointer);
     }

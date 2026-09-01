@@ -1,11 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
 import { JsonSafeValueSchema, ParsedArtifactSchema, SafeIdentifierSchema, type ParsedArtifact } from "../domain/schemas.js";
 import { withFileMutex } from "../storage/file-mutex.js";
+import { BoundedFileReadError, readBoundedProjectText, withBoundedProjectFileHandle } from "../storage/bounded-file.js";
 import { z } from "zod";
 
 const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/i);
@@ -218,17 +217,28 @@ export async function readParsedArtifacts(input: { projectRoot: string; sourceDo
   });
 }
 
-async function readBoundedExactManifest(path: string, pointer: string): Promise<ParsedArtifactManifest> {
+async function readBoundedExactManifest(projectRoot: string, pointer: string): Promise<ParsedArtifactManifest> {
   try {
-    const metadata = await stat(path);
-    if (!metadata.isFile() || metadata.size > MAX_EXACT_ARTIFACT_MANIFEST_BYTES) throw new Error("parsed artifact manifest exceeds bounded size");
-    const content = await readFile(path, "utf8");
-    if (Buffer.byteLength(content, "utf8") > MAX_EXACT_ARTIFACT_MANIFEST_BYTES) throw new Error("parsed artifact manifest exceeds bounded size");
+    const content = await readBoundedProjectText({ projectRoot, pointer, maxBytes: MAX_EXACT_ARTIFACT_MANIFEST_BYTES });
     return ParsedArtifactManifestSchema.parse(JSON.parse(content));
   } catch (error) {
     if (error instanceof ParsedArtifactStoreReadError) throw error;
+    if (error instanceof BoundedFileReadError) throw new ParsedArtifactStoreReadError(error.message, error.pointer);
     throw new ParsedArtifactStoreReadError(error instanceof Error ? error.message : "parsed artifact manifest read failed", pointer);
   }
+}
+
+function decodeCanonicalArtifactLine(line: Buffer): ParsedArtifact {
+  if (line.length === 0 || line.includes(0x0d)) throw new Error("parsed artifact JSONL requires non-empty LF-only records");
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(line);
+  } catch {
+    throw new Error("parsed artifact JSONL contains invalid UTF-8");
+  }
+  const artifact = ParsedArtifactSchema.parse(JSON.parse(text));
+  if (text !== canonicalJson(artifact)) throw new Error("parsed artifact JSONL line is not canonical JSON");
+  return artifact;
 }
 
 export async function readParsedArtifactById(input: {
@@ -242,7 +252,7 @@ export async function readParsedArtifactById(input: {
   SafeIdentifierSchema.parse(input.artifactId);
   const target = paths(input);
   return withFileMutex(target.mutex, async () => {
-    const manifest = await readBoundedExactManifest(target.manifest, target.manifestPath);
+    const manifest = await readBoundedExactManifest(input.projectRoot, target.manifestPath);
     if (manifest.sourceDocumentId !== input.sourceDocumentId
       || manifest.parserVersion !== input.parserVersion
       || (input.parserName !== undefined && manifest.parserName !== input.parserName)
@@ -250,19 +260,25 @@ export async function readParsedArtifactById(input: {
       throw new ParsedArtifactStoreReadError("parsed artifact manifest identity mismatch", target.manifestPath);
     }
     try {
-      const metadata = await stat(target.artifacts);
-      if (!metadata.isFile() || metadata.size > MAX_EXACT_ARTIFACT_JSONL_BYTES) throw new Error("parsed artifact JSONL exceeds bounded size");
-      const digest = createHash("sha256");
-      const reader = createInterface({ input: createReadStream(target.artifacts, { encoding: "utf8" }), crlfDelay: Infinity });
+      return await withBoundedProjectFileHandle({ projectRoot: input.projectRoot, pointer: target.artifactsPath, maxBytes: MAX_EXACT_ARTIFACT_JSONL_BYTES }, async ({ handle, size }) => {
+      const rawDigest = createHash("sha256");
       let bytesRead = 0;
       let count = 0;
       let previousId: string | undefined;
       let matched: ParsedArtifact | undefined;
-      for await (const line of reader) {
-        bytesRead += Buffer.byteLength(line, "utf8") + 1;
+      let pending = Buffer.alloc(0);
+      const stream = handle.createReadStream({ autoClose: false, start: 0 });
+      for await (const chunkInput of stream) {
+        const chunk = Buffer.isBuffer(chunkInput) ? chunkInput : Buffer.from(chunkInput);
+        rawDigest.update(chunk);
+        bytesRead += chunk.length;
         if (bytesRead > MAX_EXACT_ARTIFACT_JSONL_BYTES) throw new Error("parsed artifact JSONL exceeds bounded streamed bytes");
-        if (!line) throw new Error("parsed artifact JSONL contains an empty record");
-        const artifact = ParsedArtifactSchema.parse(JSON.parse(line));
+        let buffer = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
+        let lineEnd: number;
+        while ((lineEnd = buffer.indexOf(0x0a)) >= 0) {
+          const line = buffer.subarray(0, lineEnd);
+          buffer = buffer.subarray(lineEnd + 1);
+          const artifact = decodeCanonicalArtifactLine(line);
         if (artifact.sourceDocumentId !== manifest.sourceDocumentId
           || artifact.sourceHash !== manifest.inputHash
           || artifact.parserName !== manifest.parserName
@@ -272,18 +288,23 @@ export async function readParsedArtifactById(input: {
         if (previousId !== undefined && artifact.id.localeCompare(previousId) <= 0) throw new Error("parsed artifact JSONL contains duplicate or non-canonical ids");
         previousId = artifact.id;
         count += 1;
-        digest.update(`${canonicalJson(artifact)}\n`, "utf8");
         if (artifact.id === input.artifactId) {
           if (matched) throw new Error("exact parsed artifact id is duplicated");
           matched = artifact;
         }
+        }
+        pending = Buffer.from(buffer);
       }
+      if (size > 0 && pending.length > 0) throw new Error("parsed artifact JSONL must end with LF");
+      if (size === 0 && count !== 0) throw new Error("empty parsed artifact JSONL has records");
       if (count !== manifest.artifactCount) throw new Error("parsed artifact manifest count mismatch");
-      if (digest.digest("hex") !== manifest.artifactsHash) throw new Error("parsed artifact content hash mismatch");
+      if (rawDigest.digest("hex") !== manifest.artifactsHash) throw new Error("parsed artifact raw content hash mismatch");
       if (!matched) throw new Error("exact parsed artifact is missing");
       return { artifact: matched, artifactsPath: target.artifactsPath, manifestPath: target.manifestPath };
+      });
     } catch (error) {
       if (error instanceof ParsedArtifactStoreReadError) throw error;
+      if (error instanceof BoundedFileReadError) throw new ParsedArtifactStoreReadError(error.message, error.pointer);
       throw new ParsedArtifactStoreReadError(error instanceof Error ? error.message : "parsed artifact JSONL read failed", target.artifactsPath);
     }
   });

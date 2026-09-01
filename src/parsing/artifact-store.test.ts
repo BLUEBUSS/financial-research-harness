@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -121,7 +122,7 @@ describe("parsed artifact store", () => {
         artifactId: "artifact_table"
       });
       expect(exact).toMatchObject({ artifact: { id: "artifact_table", kind: "table_cell" }, artifactsPath: written.artifactsPath, manifestPath: written.manifestPath });
-      await expect(readParsedArtifactById({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", artifactId: "artifact_missing" })).rejects.toThrow(/artifact|missing|exact/i);
+      expect(await readParsedArtifactById({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", artifactId: "artifact_missing" }).catch((error) => error)).toMatchObject({ pointer: written.artifactsPath });
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -150,6 +151,35 @@ describe("parsed artifact store", () => {
       expect(failure.message).toMatch(/bounded|size|large/i);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects semantically equivalent non-canonical raw JSONL bytes even when the manifest raw hash is recomputed", async () => {
+    const mutations = [
+      (raw: string) => {
+        const object = JSON.parse(raw.trim());
+        return `${JSON.stringify(Object.fromEntries(Object.entries(object).reverse()))}\n`;
+      },
+      (raw: string) => raw.replace("{", "{ "),
+      (raw: string) => raw.replaceAll("\n", "\r\n"),
+      (raw: string) => raw.trimEnd()
+    ];
+    for (const mutate of mutations) {
+      const root = await mkdtemp(join(tmpdir(), "artifact-store-exact-raw-bytes-"));
+      try {
+        const written = await writeParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserName: "generic-html", parserVersion: "html-v1", inputHash: sourceHash, artifacts: [artifacts[0]!], warnings: [], coverage: {} });
+        const artifactsPath = join(root, written.artifactsPath);
+        const manifestPath = join(root, written.manifestPath);
+        const mutated = mutate(await readFile(artifactsPath, "utf8"));
+        await writeFile(artifactsPath, mutated, "utf8");
+        const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+        manifest.artifactsHash = createHash("sha256").update(mutated, "utf8").digest("hex");
+        await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+        const failure = await readParsedArtifactById({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", artifactId: "artifact_text" }).catch((error) => error);
+        expect(failure).toMatchObject({ pointer: written.artifactsPath });
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
     }
   });
 
@@ -300,7 +330,7 @@ describe("parsed artifact store", () => {
       const original = await readFile(artifactPath, "utf8");
       await writeFile(artifactPath, original.replace("Demand remains strong.", "Tampered but same identity."), "utf8");
       await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1" })).rejects.toThrow(/content hash/i);
-      await expect(readParsedArtifactById({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", artifactId: "artifact_text" })).rejects.toThrow(/content hash/i);
+      expect(await readParsedArtifactById({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", artifactId: "artifact_text" }).catch((error) => error)).toMatchObject({ pointer: written.artifactsPath });
     } finally {
       await rm(root, { recursive: true, force: true });
     }
