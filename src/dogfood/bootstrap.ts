@@ -3,8 +3,8 @@ import { join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { ClaimSchema, EntitySchema, RelationshipSchema, WatchpointSchema, type Claim, type Relationship, type Watchpoint } from "../domain/schemas.js";
-import { readExtractionProfile } from "../candidates/extraction-profile.js";
-import { readSourcePack } from "../ingestion/source-pack.js";
+import { parseExtractionProfile } from "../candidates/extraction-profile.js";
+import { parseSourcePack } from "../ingestion/source-pack.js";
 import { parseManifest, ProjectManifestSchema, type ProjectManifest } from "../project/manifest.js";
 import { PROJECT_AGENTS, PROJECT_DIRECTORIES } from "../project/layout.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
@@ -28,35 +28,48 @@ export interface BootstrapResult {
   createdPaths: string[];
 }
 
-async function exists(path: string): Promise<boolean> {
-  try { await access(path); return true; } catch { return false; }
+export async function pathExists(path: string, accessPath: (path: string) => Promise<void> = access): Promise<boolean> {
+  try {
+    await accessPath(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
 }
 
-async function readTemplate<T>(templateRoot: string, name: string, schema: z.ZodType<T>): Promise<T> {
-  return schema.parse(parseYaml(await readFile(join(templateRoot, name), "utf8")));
+function parseTemplate<T>(content: string, schema: z.ZodType<T>): T {
+  return schema.parse(parseYaml(content));
 }
 
-async function copyIfMissing(projectRoot: string, name: string, content: string, createdPaths: string[]): Promise<void> {
+async function copyIfMissing(projectRoot: string, name: string, content: string, createdPaths: string[], accessPath: (path: string) => Promise<void>): Promise<void> {
   const target = join(projectRoot, name);
-  if (await exists(target)) return;
+  if (await pathExists(target, accessPath)) return;
   await mkdir(resolve(target, ".."), { recursive: true });
   await writeFile(target, content, { flag: "wx" });
   createdPaths.push(name.replace(/\\/gu, "/"));
 }
 
-async function writeIfMissing<T extends { id: string }>(root: string, directory: string, object: T, body: string, schema: z.ZodType<T>, createdPaths: string[], projectRoot: string): Promise<void> {
+async function writeIfMissing<T extends { id: string }>(root: string, directory: string, object: T, body: string, schema: z.ZodType<T>, createdPaths: string[], projectRoot: string, accessPath: (path: string) => Promise<void>): Promise<void> {
   const store = new MarkdownObjectStore({ root, directory, schema });
   const path = store.pathFor(object.id);
-  if (await exists(path)) return;
+  if (await pathExists(path, accessPath)) return;
   await store.write(object, body);
   createdPaths.push(relative(projectRoot, path).replace(/\\/gu, "/"));
 }
 
-export async function bootstrapProject(input: { projectRoot: string; templateRoot: string; now?: string }): Promise<BootstrapResult> {
+export interface BootstrapDependencies {
+  readText?: (path: string) => Promise<string>;
+  accessPath?: (path: string) => Promise<void>;
+}
+
+export async function bootstrapProject(input: { projectRoot: string; templateRoot: string; now?: string }, dependencies: BootstrapDependencies = {}): Promise<BootstrapResult> {
   const projectRoot = resolve(input.projectRoot);
   const templateRoot = resolve(input.templateRoot);
+  const readText = dependencies.readText ?? ((path: string) => readFile(path, "utf8"));
+  const accessPath = dependencies.accessPath ?? access;
   const copiedTemplateNames = ["research-project.yaml", "source-pack.yaml", "extraction-profile.yaml", "watchpoints.yaml", "claims.yaml", "entities.yaml", "relationships.yaml", "README.md"] as const;
-  const copiedTemplateContents = Object.fromEntries(await Promise.all(copiedTemplateNames.map(async (name) => [name, await readFile(join(templateRoot, name), "utf8")] as const))) as Record<typeof copiedTemplateNames[number], string>;
+  const copiedTemplateContents = Object.fromEntries(await Promise.all(copiedTemplateNames.map(async (name) => [name, await readText(join(templateRoot, name))] as const))) as Record<typeof copiedTemplateNames[number], string>;
   const templateManifest = ProjectManifestSchema.parse(parseYaml(copiedTemplateContents["research-project.yaml"]));
   if (templateManifest.acceptedBaselineId) throw new Error("bootstrap template must not activate a baseline");
   let entries;
@@ -67,40 +80,41 @@ export async function bootstrapProject(input: { projectRoot: string; templateRoo
     entries = [];
   }
   const manifestPath = join(projectRoot, "research-project.yaml");
+  let existingManifest: ProjectManifest | undefined;
   if (entries.length > 0) {
-    if (!(await exists(manifestPath))) throw new Error("refusing non-empty directory without a matching research project");
-    const existing = parseManifest(await readFile(manifestPath, "utf8"));
-    if (existing.id !== templateManifest.id) throw new Error("refusing non-empty directory for a different research project");
+    if (!(await pathExists(manifestPath, accessPath))) throw new Error("refusing non-empty directory without a matching research project");
+    existingManifest = parseManifest(await readText(manifestPath));
+    if (existingManifest.id !== templateManifest.id) throw new Error("refusing non-empty directory for a different research project");
   }
 
-  await readSourcePack(join(templateRoot, "source-pack.yaml"));
-  await readExtractionProfile(join(templateRoot, "extraction-profile.yaml"));
-  const claims = await readTemplate(templateRoot, "claims.yaml", ClaimsTemplateSchema);
-  const entities = await readTemplate(templateRoot, "entities.yaml", EntitiesTemplateSchema);
-  const watchpoints = await readTemplate(templateRoot, "watchpoints.yaml", WatchpointsTemplateSchema);
-  const relationships = await readTemplate(templateRoot, "relationships.yaml", RelationshipsTemplateSchema);
+  parseSourcePack(copiedTemplateContents["source-pack.yaml"]);
+  parseExtractionProfile(copiedTemplateContents["extraction-profile.yaml"]);
+  const claims = parseTemplate(copiedTemplateContents["claims.yaml"], ClaimsTemplateSchema);
+  const entities = parseTemplate(copiedTemplateContents["entities.yaml"], EntitiesTemplateSchema);
+  const watchpoints = parseTemplate(copiedTemplateContents["watchpoints.yaml"], WatchpointsTemplateSchema);
+  const relationships = parseTemplate(copiedTemplateContents["relationships.yaml"], RelationshipsTemplateSchema);
   if (JSON.stringify(entities.entities.map((entity) => entity.id)) !== JSON.stringify(templateManifest.entities) || !templateManifest.entities.includes(templateManifest.primaryEntityId)) {
     throw new Error("entity template identities must exactly match the project manifest");
   }
   const createdPaths: string[] = [];
   await mkdir(projectRoot, { recursive: true });
   for (const directory of PROJECT_DIRECTORIES) await mkdir(join(projectRoot, directory), { recursive: true });
-  await copyIfMissing(projectRoot, "research-project.yaml", copiedTemplateContents["research-project.yaml"], createdPaths);
-  await copyIfMissing(projectRoot, "source-pack.yaml", copiedTemplateContents["source-pack.yaml"], createdPaths);
-  await copyIfMissing(projectRoot, "extraction-profile.yaml", copiedTemplateContents["extraction-profile.yaml"], createdPaths);
-  await copyIfMissing(projectRoot, "watchpoints.yaml", copiedTemplateContents["watchpoints.yaml"], createdPaths);
-  await copyIfMissing(projectRoot, "claims.yaml", copiedTemplateContents["claims.yaml"], createdPaths);
-  await copyIfMissing(projectRoot, "entities.yaml", copiedTemplateContents["entities.yaml"], createdPaths);
-  await copyIfMissing(projectRoot, "relationships.yaml", copiedTemplateContents["relationships.yaml"], createdPaths);
-  for (const entity of entities.entities) await writeIfMissing(projectRoot, "research/company", entity, `## Identity\n\n${entity.name}\n`, EntitySchema, createdPaths, projectRoot);
-  if (!(await exists(join(projectRoot, "AGENTS.md")))) {
+  await copyIfMissing(projectRoot, "research-project.yaml", copiedTemplateContents["research-project.yaml"], createdPaths, accessPath);
+  await copyIfMissing(projectRoot, "source-pack.yaml", copiedTemplateContents["source-pack.yaml"], createdPaths, accessPath);
+  await copyIfMissing(projectRoot, "extraction-profile.yaml", copiedTemplateContents["extraction-profile.yaml"], createdPaths, accessPath);
+  await copyIfMissing(projectRoot, "watchpoints.yaml", copiedTemplateContents["watchpoints.yaml"], createdPaths, accessPath);
+  await copyIfMissing(projectRoot, "claims.yaml", copiedTemplateContents["claims.yaml"], createdPaths, accessPath);
+  await copyIfMissing(projectRoot, "entities.yaml", copiedTemplateContents["entities.yaml"], createdPaths, accessPath);
+  await copyIfMissing(projectRoot, "relationships.yaml", copiedTemplateContents["relationships.yaml"], createdPaths, accessPath);
+  for (const entity of entities.entities) await writeIfMissing(projectRoot, "research/company", entity, `## Identity\n\n${entity.name}\n`, EntitySchema, createdPaths, projectRoot, accessPath);
+  if (!(await pathExists(join(projectRoot, "AGENTS.md"), accessPath))) {
     await writeFile(join(projectRoot, "AGENTS.md"), PROJECT_AGENTS, { flag: "wx" });
     createdPaths.push("AGENTS.md");
   }
-  await copyIfMissing(projectRoot, "README.md", copiedTemplateContents["README.md"], createdPaths);
-  for (const claim of claims.claims) await writeIfMissing(projectRoot, "research/claims", claim, `## Statement\n\n${claim.statement}\n\n## Open Questions\n\n${claim.openQuestions.map((question) => `- ${question}`).join("\n")}\n`, ClaimSchema, createdPaths, projectRoot);
-  for (const watchpoint of watchpoints.watchpoints) await writeIfMissing(projectRoot, "research/watchpoints", watchpoint, `## Description\n\n${watchpoint.description}\n\n## Trigger Rule\n\n${watchpoint.triggerRule ?? "Review manually."}\n`, WatchpointSchema, createdPaths, projectRoot);
-  for (const relationship of relationships.relationships) await writeIfMissing(projectRoot, "research/relationships", relationship, "## Status\n\nSignal pending verification.\n", RelationshipSchema, createdPaths, projectRoot);
-  const manifest = parseManifest(await readFile(manifestPath, "utf8"));
+  await copyIfMissing(projectRoot, "README.md", copiedTemplateContents["README.md"], createdPaths, accessPath);
+  for (const claim of claims.claims) await writeIfMissing(projectRoot, "research/claims", claim, `## Statement\n\n${claim.statement}\n\n## Open Questions\n\n${claim.openQuestions.map((question) => `- ${question}`).join("\n")}\n`, ClaimSchema, createdPaths, projectRoot, accessPath);
+  for (const watchpoint of watchpoints.watchpoints) await writeIfMissing(projectRoot, "research/watchpoints", watchpoint, `## Description\n\n${watchpoint.description}\n\n## Trigger Rule\n\n${watchpoint.triggerRule ?? "Review manually."}\n`, WatchpointSchema, createdPaths, projectRoot, accessPath);
+  for (const relationship of relationships.relationships) await writeIfMissing(projectRoot, "research/relationships", relationship, "## Status\n\nSignal pending verification.\n", RelationshipSchema, createdPaths, projectRoot, accessPath);
+  const manifest = existingManifest ?? templateManifest;
   return { projectRoot, projectId: manifest.id, createdPaths };
 }

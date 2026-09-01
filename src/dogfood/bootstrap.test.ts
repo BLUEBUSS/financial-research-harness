@@ -6,7 +6,7 @@ import { ClaimSchema, EntitySchema, RelationshipSchema, WatchpointSchema } from 
 import { readSourcePack } from "../ingestion/source-pack.js";
 import { parseManifest } from "../project/manifest.js";
 import { parseMarkdownObject } from "../storage/markdown-object.js";
-import { bootstrapProject } from "./bootstrap.js";
+import { bootstrapProject, pathExists } from "./bootstrap.js";
 
 const templateRoot = resolve("fixtures/nvda/real");
 
@@ -105,6 +105,53 @@ describe("generic dogfood bootstrap", () => {
         await rm(copyRoot, { recursive: true, force: true });
         await rm(target, { recursive: true, force: true });
       }
+    }
+  });
+
+  it("propagates non-ENOENT existence errors and injected template read failures before writes", async () => {
+    expect(await pathExists("ignored", async () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); })).toBe(false);
+    for (const code of ["EACCES", "EBUSY", "ENOTDIR"]) {
+      const accessFailure = Object.assign(new Error(`access failed: ${code}`), { code });
+      await expect(pathExists("ignored", async () => { throw accessFailure; })).rejects.toBe(accessFailure);
+    }
+
+    const target = await mkdtemp(join(tmpdir(), "dogfood-bootstrap-read-failure-"));
+    try {
+      await expect(bootstrapProject({ projectRoot: target, templateRoot }, {
+        readText: async (path) => {
+          if (path.endsWith("README.md")) throw Object.assign(new Error("read denied"), { code: "EACCES" });
+          return readFile(path, "utf8");
+        }
+      })).rejects.toThrow(/denied/i);
+      expect(await readdir(target)).toEqual([]);
+    } finally {
+      await rm(target, { recursive: true, force: true });
+    }
+  });
+
+  it("validates and copies the same cached template bytes even if the source path changes after snapshot", async () => {
+    const mutableTemplate = await mkdtemp(join(tmpdir(), "dogfood-bootstrap-snapshot-template-"));
+    const target = await mkdtemp(join(tmpdir(), "dogfood-bootstrap-snapshot-target-"));
+    try {
+      await cp(templateRoot, mutableTemplate, { recursive: true });
+      const templateNames = ["research-project.yaml", "source-pack.yaml", "extraction-profile.yaml", "watchpoints.yaml", "claims.yaml", "entities.yaml", "relationships.yaml", "README.md"];
+      const snapshot = new Map(await Promise.all(templateNames.map(async (name) => [resolve(mutableTemplate, name), await readFile(resolve(mutableTemplate, name), "utf8")] as const)));
+      let reads = 0;
+      const originalSourcePack = snapshot.get(resolve(mutableTemplate, "source-pack.yaml"))!;
+      await bootstrapProject({ projectRoot: target, templateRoot: mutableTemplate }, {
+        readText: async (path) => {
+          const value = snapshot.get(resolve(path));
+          if (value === undefined) return readFile(path, "utf8");
+          reads += 1;
+          if (reads === templateNames.length) await writeFile(resolve(mutableTemplate, "source-pack.yaml"), "mutated-after-snapshot: true\n", "utf8");
+          return value;
+        }
+      });
+      expect(await readFile(join(target, "source-pack.yaml"), "utf8")).toBe(originalSourcePack);
+      expect(await readFile(join(mutableTemplate, "source-pack.yaml"), "utf8")).not.toBe(originalSourcePack);
+    } finally {
+      await rm(mutableTemplate, { recursive: true, force: true });
+      await rm(target, { recursive: true, force: true });
     }
   });
 });

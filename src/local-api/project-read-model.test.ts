@@ -781,4 +781,36 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
       else expect(failure.pointer).toMatch(example.pointer);
     }
   }, 30_000);
+
+  it("preserves exact Overview pointers for Claims, candidate state, approvals, and Baseline state", async () => {
+    const cases = [
+      {
+        mutate: async (root: string) => rm(join(root, "research", "claims"), { recursive: true, force: true }),
+        pointer: "research/claims"
+      },
+      {
+        mutate: async (root: string) => unlink(join(root, "candidates", "state.json")),
+        pointer: "candidates/state.json"
+      },
+      {
+        mutate: async (root: string) => {
+          const directory = join(root, ".research", "initial-baseline-approvals", "audits");
+          const name = (await readdir(directory))[0]!;
+          await writeFile(join(directory, name), `${await readFile(join(directory, name), "utf8")} `, "utf8");
+        },
+        pointer: ".research/initial-baseline-approvals/audits"
+      },
+      {
+        mutate: async (root: string) => unlink(join(root, ".research", "baseline-candidates", "candidate_project_nvda.json")),
+        pointer: ".research/baseline-candidates"
+      }
+    ];
+    for (const example of cases) {
+      const { root } = await createAcceptedProject();
+      await example.mutate(root);
+      const failure = await readProjectOverview(root).catch((error) => error);
+      expect(failure).toBeInstanceOf(ReviewConsoleReadError);
+      expect(failure.pointer).toBe(example.pointer);
+    }
+  }, 30_000);
 });

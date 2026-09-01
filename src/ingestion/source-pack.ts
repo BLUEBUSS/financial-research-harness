@@ -61,6 +61,10 @@ export const SourcePackSchema = z.object({
 
 export type SourcePack = z.infer<typeof SourcePackSchema>;
 
+export function parseSourcePack(input: string | unknown): SourcePack {
+  return SourcePackSchema.parse(typeof input === "string" ? parseYaml(input) : input);
+}
+
 export async function readSourcePack(path: string): Promise<SourcePack> {
-  return SourcePackSchema.parse(parseYaml(await readFile(path, "utf8")));
+  return parseSourcePack(await readFile(path, "utf8"));
 }

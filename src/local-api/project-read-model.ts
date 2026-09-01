@@ -267,7 +267,7 @@ async function readClaims(projectRoot: string): Promise<Array<{ object: Claim; p
   for (const entry of [...entries].sort((left, right) => compareOrdinal(left.name, right.name))) {
     if (!entry.isFile() || !entry.name.endsWith(".md")) throw new Error("unexpected Claim directory entry");
     const pointer = safePointer(`research/claims/${entry.name}`);
-    const parsed = parseMarkdownObject(await readBoundedText(join(directory, entry.name)), StrictClaimSchema);
+    const parsed = await guarded(pointer, async () => parseMarkdownObject(await readBoundedText(join(directory, entry.name)), StrictClaimSchema));
     PortableFileIdentifierSchema.parse(parsed.object.id);
     if (entry.name !== `${parsed.object.id}.md`) throw new Error("Claim filename identity mismatch");
     if (ids.has(parsed.object.id)) throw new Error("duplicate Claim id");
@@ -339,20 +339,23 @@ function validateReviewLineage(state: CandidateState): void {
 }
 
 async function readCandidateState(projectRoot: string, projectId: string): Promise<CandidateState> {
+  const statePointer = "candidates/state.json";
+  const manifestPointer = "candidates/manifest.json";
   const statePath = join(projectRoot, "candidates", "state.json");
   const manifestPath = join(projectRoot, "candidates", "manifest.json");
   const [stateText, manifestText] = await Promise.all([readOptionalText(statePath), readOptionalText(manifestPath)]);
   if (stateText === undefined && manifestText === undefined) {
     return CandidateStateSchema.parse({ kind: "candidate-state", version: 1, candidates: [], reviewEvents: [] });
   }
-  if (stateText === undefined || manifestText === undefined) throw new Error("candidate state and manifest are inconsistent");
-  const state = CandidateStateSchema.parse(JSON.parse(stateText));
-  const manifest = CandidateManifestSchema.parse(JSON.parse(manifestText));
-  if (manifest.projectId !== projectId) throw new Error("candidate state project identity mismatch");
+  if (stateText === undefined) throw new ReviewConsoleReadError("REQUIRED_STATE_MISSING", statePointer);
+  if (manifestText === undefined) throw new ReviewConsoleReadError("REQUIRED_STATE_MISSING", manifestPointer);
+  const state = await guarded(statePointer, async () => CandidateStateSchema.parse(JSON.parse(stateText)));
+  const manifest = await guarded(manifestPointer, async () => CandidateManifestSchema.parse(JSON.parse(manifestText)));
+  if (manifest.projectId !== projectId) throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", manifestPointer);
   if (manifest.candidateCount !== state.candidates.length || manifest.reviewEventCount !== state.reviewEvents.length || manifest.stateHash !== sha256(state)) {
-    throw new Error("candidate state integrity check failed");
+    throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", manifestPointer);
   }
-  validateReviewLineage(state);
+  await guarded(statePointer, async () => validateReviewLineage(state));
   return state;
 }
 
@@ -817,12 +820,12 @@ export async function readProjectOverview(projectRoot: string): Promise<ProjectO
     const manifest = await readManifest(projectRoot);
     const [primaryEntity, claims, state, approvals] = await Promise.all([
       readPrimaryEntity(projectRoot, manifest),
-      readClaims(projectRoot),
-      readCandidateState(projectRoot, manifest.id),
-      readApprovalRecords(projectRoot, manifest.id)
+      guarded("research/claims", () => readClaims(projectRoot)),
+      guarded("candidates/state.json", () => readCandidateState(projectRoot, manifest.id)),
+      guarded(".research/initial-baseline-approvals/audits", () => readApprovalRecords(projectRoot, manifest.id))
     ]);
     const [baseline, baselineDogfood, updateDogfood] = await Promise.all([
-      readBaselineViewInternal(projectRoot, manifest, claims, approvals),
+      guarded(".research/baseline-candidates", () => readBaselineViewInternal(projectRoot, manifest, claims, approvals)),
       dogfoodWindow(projectRoot, manifest, state, "baseline"),
       dogfoodWindow(projectRoot, manifest, state, "update")
     ]);

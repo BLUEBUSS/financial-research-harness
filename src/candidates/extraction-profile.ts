@@ -85,6 +85,10 @@ export const ExtractionProfileSchema = z.object({
 export type ExtractionRule = z.infer<typeof ExtractionRuleSchema>;
 export type ExtractionProfile = z.infer<typeof ExtractionProfileSchema>;
 
+export function parseExtractionProfile(input: string | unknown): ExtractionProfile {
+  return ExtractionProfileSchema.parse(typeof input === "string" ? parseYaml(input) : input);
+}
+
 export async function readExtractionProfile(path: string): Promise<ExtractionProfile> {
-  return ExtractionProfileSchema.parse(parseYaml(await readFile(path, "utf8")));
+  return parseExtractionProfile(await readFile(path, "utf8"));
 }
