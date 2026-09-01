@@ -82,11 +82,28 @@ const ManifestPlanSchema = z.object({
   afterHash: sha256Hash
 }).strict();
 
-const InitialBaselineApprovalJournalSchema = z.object({
+const CommitReceiptSnapshotSchema = z.object({
+  kind: z.literal("initial_baseline_approval_commit_receipt"),
+  version: z.literal(1),
+  status: z.literal("committed"),
+  planHash: sha256Hash,
+  requestHash: sha256Hash,
+  candidateId: PortableFileIdentifierSchema,
+  candidateHash: sha256Hash,
+  manifestAfterHash: sha256Hash,
+  baselineObjectHash: sha256Hash,
+  baselineSummaryHash: sha256Hash,
+  auditHash: sha256Hash
+}).strict();
+
+const CommitReceiptSchema = CommitReceiptSnapshotSchema.safeExtend({
+  receiptHash: sha256Hash
+}).strict();
+
+const journalCommonShape = {
   kind: z.literal("initial_baseline_approval_journal"),
   version: z.literal(1),
   id: PortableFileIdentifierSchema,
-  status: z.enum(["prepared", "committed"]),
   requestHash: sha256Hash,
   planHash: sha256Hash,
   request: InitialBaselineApprovalRequestSchema,
@@ -104,9 +121,27 @@ const InitialBaselineApprovalJournalSchema = z.object({
   manifest: ManifestPlanSchema,
   audit: InitialBaselineApprovalAuditSchema,
   auditFile: StoredFilePlanSchema
+};
+
+const PreparedInitialBaselineApprovalJournalSchema = z.object({
+  ...journalCommonShape,
+  status: z.literal("prepared")
 }).strict();
 
+const CommittedInitialBaselineApprovalJournalSchema = z.object({
+  ...journalCommonShape,
+  status: z.literal("committed"),
+  commitReceipt: CommitReceiptSchema
+}).strict();
+
+const InitialBaselineApprovalJournalSchema = z.discriminatedUnion("status", [
+  PreparedInitialBaselineApprovalJournalSchema,
+  CommittedInitialBaselineApprovalJournalSchema
+]);
+
 type InitialBaselineApprovalJournal = z.infer<typeof InitialBaselineApprovalJournalSchema>;
+type PreparedInitialBaselineApprovalJournal = z.infer<typeof PreparedInitialBaselineApprovalJournalSchema>;
+type CommittedInitialBaselineApprovalJournal = z.infer<typeof CommittedInitialBaselineApprovalJournalSchema>;
 
 function hashText(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
@@ -116,16 +151,25 @@ function hashRequest(request: InitialBaselineApprovalRequest): string {
   return createHash("sha256").update(canonicalJson(request), "utf8").digest("hex");
 }
 
+function receiptHash(receiptInput: unknown): string {
+  if (!receiptInput || typeof receiptInput !== "object") throw new Error("initial baseline approval commit receipt must be an object");
+  const { receiptHash: _receiptHash, ...snapshot } = receiptInput as Record<string, unknown>;
+  const validated = CommitReceiptSnapshotSchema.parse(snapshot);
+  return createHash("sha256").update(canonicalJson(validated), "utf8").digest("hex");
+}
+
 function planSnapshot(journal: InitialBaselineApprovalJournal): unknown {
+  const record = journal as unknown as Record<string, unknown>;
   const {
     id: _id,
     status: _status,
     planHash: _planHash,
+    commitReceipt: _commitReceipt,
     audit: auditInput,
     auditFile: _auditFile,
     ...semanticPlan
-  } = journal;
-  const { id: _auditId, ...audit } = auditInput;
+  } = record;
+  const { id: _auditId, ...audit } = InitialBaselineApprovalAuditSchema.parse(auditInput);
   return { ...semanticPlan, audit };
 }
 
@@ -196,6 +240,22 @@ function assertJournalIntegrity(journalInput: unknown): InitialBaselineApprovalJ
     || journal.baseline.summaryFile.hash !== hashText(journal.baseline.summaryFile.content)
   ) {
     throw new Error("initial baseline approval Baseline files are not derived from the content-addressed Baseline semantics");
+  }
+  if (journal.status === "committed") {
+    const receipt = journal.commitReceipt;
+    if (receipt.receiptHash !== receiptHash(receipt)) throw new Error("initial baseline approval commit receipt hash is invalid");
+    if (
+      receipt.planHash !== journal.planHash
+      || receipt.requestHash !== journal.requestHash
+      || receipt.candidateId !== journal.candidate.id
+      || receipt.candidateHash !== journal.candidate.hash
+      || receipt.manifestAfterHash !== journal.manifest.afterHash
+      || receipt.baselineObjectHash !== journal.baseline.objectFile.hash
+      || receipt.baselineSummaryHash !== journal.baseline.summaryFile.hash
+      || receipt.auditHash !== journal.auditFile.hash
+    ) {
+      throw new Error("initial baseline approval commit receipt does not bind the committed journal state");
+    }
   }
   return journal;
 }
@@ -336,20 +396,55 @@ function assertReadyForManifestCommit(state: Awaited<ReturnType<typeof validateJ
   }
 }
 
+function assertReadyForCommitReceipt(state: Awaited<ReturnType<typeof validateJournalProjectState>>): void {
+  if (
+    [...state.claimStates.values()].some((claimState) => claimState !== "after")
+    || state.baselineObjectState !== "exact"
+    || state.baselineSummaryState !== "exact"
+    || state.auditState !== "exact"
+    || state.manifestState !== "after"
+  ) {
+    throw new Error("initial baseline approval commit receipt requires fully committed durable state");
+  }
+}
+
+function buildCommitReceipt(journal: PreparedInitialBaselineApprovalJournal) {
+  const snapshot = CommitReceiptSnapshotSchema.parse({
+    kind: "initial_baseline_approval_commit_receipt",
+    version: 1,
+    status: "committed",
+    planHash: journal.planHash,
+    requestHash: journal.requestHash,
+    candidateId: journal.candidate.id,
+    candidateHash: journal.candidate.hash,
+    manifestAfterHash: journal.manifest.afterHash,
+    baselineObjectHash: journal.baseline.objectFile.hash,
+    baselineSummaryHash: journal.baseline.summaryFile.hash,
+    auditHash: journal.auditFile.hash
+  });
+  return CommitReceiptSchema.parse({ ...snapshot, receiptHash: receiptHash(snapshot) });
+}
+
 async function writeCommittedJournal(
   projectRoot: string,
   journalPath: string,
-  journal: InitialBaselineApprovalJournal
+  journal: PreparedInitialBaselineApprovalJournal
 ): Promise<InitialBaselineApprovalResult> {
-  const committed = InitialBaselineApprovalJournalSchema.parse({ ...journal, status: "committed" });
+  assertReadyForCommitReceipt(await validateJournalProjectState(projectRoot, journal));
+  const committed = CommittedInitialBaselineApprovalJournalSchema.parse({
+    ...journal,
+    status: "committed",
+    commitReceipt: buildCommitReceipt(journal)
+  });
   if (committed.planHash !== planHash(committed)) throw new Error("committed journal plan hash changed unexpectedly");
+  assertJournalIntegrity(committed);
   await atomicWriteText(journalPath, `${JSON.stringify(committed, null, 2)}\n`);
   return resultFromJournal(projectRoot, journalPath, committed);
 }
 
 async function validateCommittedApprovalRecords(
   projectRoot: string,
-  journal: InitialBaselineApprovalJournal
+  journal: CommittedInitialBaselineApprovalJournal
 ): Promise<void> {
   const baselineObjectContent = await readOptionalText(absolute(projectRoot, journal.baseline.objectFile.path));
   const baselineSummaryContent = await readOptionalText(absolute(projectRoot, journal.baseline.summaryFile.path));
@@ -431,7 +526,7 @@ function buildPreparedJournal(input: {
   claims: Array<{ object: Claim; body: string }>;
   manifestContent: string;
   approvedAt: string;
-}): InitialBaselineApprovalJournal {
+}): PreparedInitialBaselineApprovalJournal {
   const requestHash = hashRequest(input.request);
   const claims = [...input.claims].sort((left, right) => compareApprovalClaimIds(left.object.id, right.object.id)).map((before) => {
     if (before.object.status !== "draft") throw new Error(`Claim ${before.object.id} must be draft for initial baseline approval`);
@@ -539,12 +634,12 @@ function buildPreparedJournal(input: {
       hash: hashText(auditContent)
     }
   };
-  const parsed = InitialBaselineApprovalJournalSchema.parse(provisional);
+  const parsed = PreparedInitialBaselineApprovalJournalSchema.parse(provisional);
   const contentHash = planHash(parsed);
   const id = PortableFileIdentifierSchema.parse(`initial_baseline_${contentHash}`);
   const finalizedAudit = InitialBaselineApprovalAuditSchema.parse({ ...audit, id });
   const finalizedAuditContent = `${JSON.stringify(finalizedAudit, null, 2)}\n`;
-  const journal = InitialBaselineApprovalJournalSchema.parse({
+  const journal = PreparedInitialBaselineApprovalJournalSchema.parse({
     ...parsed,
     id,
     planHash: contentHash,

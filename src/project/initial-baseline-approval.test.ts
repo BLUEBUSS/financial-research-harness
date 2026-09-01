@@ -186,12 +186,18 @@ function expectedApprovalContentHash(journal: Record<string, unknown>): string {
     id: _id,
     status: _status,
     planHash: _planHash,
+    commitReceipt: _commitReceipt,
     audit: auditInput,
     auditFile: _auditFile,
     ...semanticPlan
   } = journal;
   const { id: _auditId, ...audit } = auditInput as Record<string, unknown>;
   return createHash("sha256").update(canonicalJson({ ...semanticPlan, audit }), "utf8").digest("hex");
+}
+
+function expectedCommitReceiptHash(receipt: Record<string, unknown>): string {
+  const { receiptHash: _receiptHash, ...snapshot } = receipt;
+  return createHash("sha256").update(canonicalJson(snapshot), "utf8").digest("hex");
 }
 
 async function prepareInterruptedApproval(project: Awaited<ReturnType<typeof createApprovalProject>>, now: string) {
@@ -630,6 +636,89 @@ describe("recoverable initial baseline approval", () => {
         }
       })).rejects.toThrow(/unexpected|hash|recovery|state/i);
       expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a prepared journal whose status alone is flipped to committed before the manifest pointer", async () => {
+    const project = await createApprovalProject();
+    let journalPath = "";
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T02:00:00Z",
+        onStage: async (stage, context) => {
+          journalPath = context.journalPath;
+          if (stage === "before_manifest_commit") throw new Error("stop before manifest commit");
+        }
+      })).rejects.toThrow("stop before manifest commit");
+      const forged = JSON.parse(await readFile(journalPath, "utf8"));
+      expect(forged).toMatchObject({ status: "prepared" });
+      forged.status = "committed";
+      await writeFile(journalPath, `${JSON.stringify(forged, null, 2)}\n`, "utf8");
+
+      await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T03:00:00Z" })).rejects.toThrow(/receipt|committed|journal|persisted state/i);
+      forged.commitReceipt = { kind: "initial_baseline_approval_commit_receipt", version: 1, status: "committed" };
+      await writeFile(journalPath, `${JSON.stringify(forged, null, 2)}\n`, "utf8");
+      await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T03:30:00Z" })).rejects.toThrow(/receipt|committed|journal|persisted state/i);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("creates a valid commit receipt when recovering after manifest commit but before journal commit", async () => {
+    const project = await createApprovalProject();
+    let journalPath = "";
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T02:00:00Z",
+        onStage: async (stage, context) => {
+          journalPath = context.journalPath;
+          if (stage === "manifest_committed") throw new Error("stop after manifest commit");
+        }
+      })).rejects.toThrow("stop after manifest commit");
+      const prepared = JSON.parse(await readFile(journalPath, "utf8"));
+      expect(prepared.status).toBe("prepared");
+      expect(Object.prototype.hasOwnProperty.call(prepared, "commitReceipt")).toBe(false);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(project.candidate.id);
+
+      const recovered = await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T03:00:00Z" });
+      const committed = JSON.parse(await readFile(recovered.journalPath, "utf8"));
+      expect(committed.status).toBe("committed");
+      expect(committed.commitReceipt).toMatchObject({
+        status: "committed",
+        planHash: committed.planHash,
+        requestHash: committed.requestHash,
+        candidateId: committed.candidate.id,
+        candidateHash: committed.candidate.hash,
+        manifestAfterHash: committed.manifest.afterHash,
+        baselineObjectHash: committed.baseline.objectFile.hash,
+        baselineSummaryHash: committed.baseline.summaryFile.hash,
+        auditHash: committed.auditFile.hash
+      });
+      expect(committed.commitReceipt.receiptHash).toBe(expectedCommitReceiptHash(committed.commitReceipt));
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a tampered committed receipt", async () => {
+    const project = await createApprovalProject();
+    try {
+      const result = await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" });
+      const journal = JSON.parse(await readFile(result.journalPath, "utf8"));
+      journal.commitReceipt.manifestAfterHash = "a".repeat(64);
+      journal.commitReceipt.receiptHash = expectedCommitReceiptHash(journal.commitReceipt);
+      await writeFile(result.journalPath, `${JSON.stringify(journal, null, 2)}\n`, "utf8");
+
+      await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T03:00:00Z" })).rejects.toThrow(/receipt|hash|journal|persisted state/i);
     } finally {
       await rm(project.root, { recursive: true, force: true });
     }
