@@ -1,7 +1,9 @@
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { canonicalJson } from "../change/assessment-hash.js";
 import {
   ClaimSchema,
   FactSchema,
@@ -23,7 +25,7 @@ import { initializeProject } from "./initialize.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 import { BaselineStore } from "../storage/baseline-store.js";
 import { parseManifest } from "./manifest.js";
-import { approveInitialBaseline, type InitialBaselineApprovalStage } from "./initial-baseline-approval.js";
+import { approveInitialBaseline, compareApprovalClaimIds, type InitialBaselineApprovalStage } from "./initial-baseline-approval.js";
 
 const claims: Claim[] = [
   {
@@ -172,6 +174,47 @@ async function pathExists(path: string): Promise<boolean> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
+}
+
+function expectedApprovalContentHash(journal: Record<string, unknown>): string {
+  const {
+    id: _id,
+    status: _status,
+    planHash: _planHash,
+    audit: auditInput,
+    auditFile: _auditFile,
+    ...semanticPlan
+  } = journal;
+  const { id: _auditId, ...audit } = auditInput as Record<string, unknown>;
+  return createHash("sha256").update(canonicalJson({ ...semanticPlan, audit }), "utf8").digest("hex");
+}
+
+async function prepareInterruptedApproval(project: Awaited<ReturnType<typeof createApprovalProject>>, now: string) {
+  let journalPath = "";
+  await expect(approveInitialBaseline({
+    projectRoot: project.root,
+    candidateId: project.candidate.id,
+    request: project.request,
+    now,
+    onStage: async (stage, context) => {
+      journalPath = context.journalPath;
+      if (stage === "journal_prepared") throw new Error("stop after prepared journal");
+    }
+  })).rejects.toThrow("stop after prepared journal");
+  return { journalPath, journal: JSON.parse(await readFile(journalPath, "utf8")) };
+}
+
+async function writeJournalPlanFile(root: string, plan: { path: string; content: string }): Promise<void> {
+  const path = join(root, plan.path);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, plan.content, "utf8");
+}
+
+async function activateJournalClaims(
+  project: Awaited<ReturnType<typeof createApprovalProject>>,
+  journal: { claims: Array<{ after: { object: Claim; body: string } }> }
+): Promise<void> {
+  for (const entry of journal.claims) await project.store.write(entry.after.object, entry.after.body);
 }
 
 describe("initial baseline approval contracts", () => {
@@ -446,13 +489,15 @@ describe("recoverable initial baseline approval", () => {
     it(`recovers deterministically after interruption at ${stage} without double activation`, async () => {
       const project = await createApprovalProject();
       let interrupted = false;
+      let firstJournalPath = "";
       try {
         await expect(approveInitialBaseline({
           projectRoot: project.root,
           candidateId: project.candidate.id,
           request: project.request,
           now: "2026-09-01T02:00:00Z",
-          onStage: async (observed) => {
+          onStage: async (observed, context) => {
+            firstJournalPath = context.journalPath;
             if (!interrupted && observed === stage) {
               interrupted = true;
               throw new Error(`simulated interruption after ${stage}`);
@@ -468,6 +513,7 @@ describe("recoverable initial baseline approval", () => {
           request: project.request,
           now: "2026-09-01T05:00:00Z"
         });
+        expect(recovered.journalPath).toBe(firstJournalPath);
         expect(recovered.audit.approvedAt).toBe("2026-09-01T02:00:00Z");
         expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(project.candidate.id);
         expect((await project.store.read("claim_demand")).object.version).toBe(2);
@@ -504,6 +550,47 @@ describe("recoverable initial baseline approval", () => {
     }
   });
 
+  it("freshly compares each Claim before replacement instead of overwriting a hook mutation", async () => {
+    const project = await createApprovalProject();
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T02:00:00Z",
+        onStage: async (stage) => {
+          if (stage !== "first_claim_replaced") return;
+          const supply = await project.store.read("claim_supply");
+          await project.store.write({ ...supply.object, statement: "Mutated after cached preflight." }, supply.body);
+        }
+      })).rejects.toThrow(/unexpected|hash|recovery|state/i);
+      expect((await project.store.read("claim_supply")).object.statement).toBe("Mutated after cached preflight.");
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("freshly validates the complete durable state immediately before manifest commit", async () => {
+    const project = await createApprovalProject();
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T02:00:00Z",
+        onStage: async (stage) => {
+          if (stage !== "before_manifest_commit") return;
+          const demand = await project.store.read("claim_demand");
+          await project.store.write({ ...demand.object, statement: "Mutated after Claim activation." }, demand.body);
+        }
+      })).rejects.toThrow(/unexpected|hash|recovery|state/i);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
   it("fails closed on a tampered prepared journal", async () => {
     const project = await createApprovalProject();
     let journalPath = "";
@@ -529,6 +616,84 @@ describe("recoverable initial baseline approval", () => {
     }
   });
 
+  it("rejects an audit file plan that is not derived from the content-addressed audit semantics", async () => {
+    const project = await createApprovalProject();
+    try {
+      const prepared = await prepareInterruptedApproval(project, "2026-09-01T02:00:00Z");
+      prepared.journal.auditFile.content = "{}\n";
+      prepared.journal.auditFile.hash = createHash("sha256").update(prepared.journal.auditFile.content, "utf8").digest("hex");
+      await writeFile(prepared.journalPath, `${JSON.stringify(prepared.journal, null, 2)}\n`, "utf8");
+
+      await expect(approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T03:00:00Z"
+      })).rejects.toThrow(/audit|journal|derived|identity|content/i);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  for (const testCase of [
+    { name: "Baseline object only", files: ["objectFile"] as const, shouldRecover: true },
+    { name: "Baseline summary only", files: ["summaryFile"] as const, shouldRecover: false },
+    { name: "complete Baseline without audit", files: ["objectFile", "summaryFile"] as const, shouldRecover: true },
+    { name: "audit only", files: ["auditFile"] as const, shouldRecover: false }
+  ]) {
+    it(`${testCase.shouldRecover ? "recovers" : "rejects"} the ${testCase.name} partial state`, async () => {
+      const project = await createApprovalProject();
+      try {
+        const prepared = await prepareInterruptedApproval(project, "2026-09-01T02:00:00Z");
+        await activateJournalClaims(project, prepared.journal);
+        for (const file of testCase.files) {
+          const plan = file === "auditFile" ? prepared.journal.auditFile : prepared.journal.baseline[file];
+          await writeJournalPlanFile(project.root, plan);
+        }
+        const operation = approveInitialBaseline({
+          projectRoot: project.root,
+          candidateId: project.candidate.id,
+          request: project.request,
+          now: "2026-09-01T03:00:00Z"
+        });
+        if (testCase.shouldRecover) {
+          const recovered = await operation;
+          expect(recovered.journalPath).toBe(prepared.journalPath);
+          expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(project.candidate.id);
+        } else {
+          await expect(operation).rejects.toThrow(/unexpected|summary|audit|baseline|state/i);
+          expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+        }
+      } finally {
+        await rm(project.root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("fails closed when strict request-hash discovery finds two valid journals", async () => {
+    const first = await createApprovalProject();
+    const second = await createApprovalProject();
+    try {
+      const firstPrepared = await prepareInterruptedApproval(first, "2026-09-01T02:00:00Z");
+      const secondPrepared = await prepareInterruptedApproval(second, "2026-09-01T03:00:00Z");
+      expect(secondPrepared.journal.id).not.toBe(firstPrepared.journal.id);
+      const duplicatePath = join(dirname(firstPrepared.journalPath), `${secondPrepared.journal.id}.json`);
+      await writeFile(duplicatePath, await readFile(secondPrepared.journalPath, "utf8"), "utf8");
+
+      await expect(approveInitialBaseline({
+        projectRoot: first.root,
+        candidateId: first.candidate.id,
+        request: first.request,
+        now: "2026-09-01T04:00:00Z"
+      })).rejects.toThrow(/multiple|journal|request hash/i);
+      expect(parseManifest(await readFile(join(first.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(first.root, { recursive: true, force: true });
+      await rm(second.root, { recursive: true, force: true });
+    }
+  });
+
   it("is idempotent for repeated and concurrent identical requests", async () => {
     const project = await createApprovalProject();
     try {
@@ -540,10 +705,19 @@ describe("recoverable initial baseline approval", () => {
 
       expect(right).toEqual(left);
       expect(repeated).toEqual(left);
+      const journal = JSON.parse(await readFile(left.journalPath, "utf8"));
+      const contentHash = expectedApprovalContentHash(journal);
+      expect(journal.planHash).toBe(contentHash);
+      expect(left.approvalId).toBe(`initial_baseline_${contentHash}`);
+      expect(["2026-09-01T02:00:00Z", "2026-09-01T04:00:00Z"]).toContain(left.audit.approvedAt);
       expect((await project.store.read("claim_demand")).object.version).toBe(2);
       expect((await project.store.read("claim_supply")).object.version).toBe(3);
     } finally {
       await rm(project.root, { recursive: true, force: true });
     }
+  });
+
+  it("uses ordinal code-unit Claim ordering for case-sensitive identifiers", () => {
+    expect(["claim_i", "claim_I"].sort(compareApprovalClaimIds)).toEqual(["claim_I", "claim_i"]);
   });
 });
