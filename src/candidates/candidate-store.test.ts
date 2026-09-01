@@ -221,4 +221,44 @@ describe("candidate state and promotion store", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("rejects an already-archived candidate whose filename id differs from its content id", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-archive-id-swap-"));
+    try {
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const requested = candidate({ id: "candidate_archive_a" });
+      const archivedContent = candidate({ id: "candidate_archive_b" });
+      const archiveDirectory = join(root, ".research", "candidates", "archive");
+      await mkdir(archiveDirectory, { recursive: true });
+      const archivePath = join(archiveDirectory, `${requested.id}-${store.hash(archivedContent)}.json`);
+      await writeFile(archivePath, `${JSON.stringify(archivedContent)}\n`);
+      await expect(store.archivePending({ ids: [requested.id], reason: "validate archive identity", reviewer: "user" })).rejects.toThrow(/id|archive|integrity/i);
+      expect(await readFile(archivePath, "utf8")).toBe(`${JSON.stringify(archivedContent)}\n`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects both directions of an already-archived id swap without partial writes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-archive-id-swap-both-"));
+    try {
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const first = candidate({ id: "candidate_swap_a" });
+      const second = candidate({ id: "candidate_swap_b" });
+      const archiveDirectory = join(root, ".research", "candidates", "archive");
+      await mkdir(archiveDirectory, { recursive: true });
+      const firstPath = join(archiveDirectory, `${first.id}-${store.hash(second)}.json`);
+      const secondPath = join(archiveDirectory, `${second.id}-${store.hash(first)}.json`);
+      const firstContent = `${JSON.stringify(second)}\n`;
+      const secondContent = `${JSON.stringify(first)}\n`;
+      await writeFile(firstPath, firstContent);
+      await writeFile(secondPath, secondContent);
+      await expect(store.archivePending({ ids: [first.id, second.id], reason: "validate archive identity", reviewer: "user" })).rejects.toThrow(/id|archive|integrity/i);
+      expect(await readFile(firstPath, "utf8")).toBe(firstContent);
+      expect(await readFile(secondPath, "utf8")).toBe(secondContent);
+      await expect(store.list()).resolves.toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

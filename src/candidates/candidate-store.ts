@@ -66,6 +66,11 @@ function archiveDirectory(root: string): string {
   return join(root, ".research", "candidates", "archive");
 }
 
+function parseArchiveFileName(name: string): { id: string; hash: string } | undefined {
+  const match = /^(.+)-([0-9a-f]{64})\.json$/i.exec(name);
+  return match ? { id: match[1]!, hash: match[2]!.toLowerCase() } : undefined;
+}
+
 function emptyState() {
   return CandidateStateSchema.parse({ kind: "candidate-state", version: 1, candidates: [], reviewEvents: [] });
 }
@@ -244,10 +249,12 @@ export class CandidateStore {
       for (const id of input.ids) {
         const target = byId.get(id);
         if (!target) {
-          const matches = (await readdir(archiveDirectory(this.input.root)).catch(() => [])).filter((name) => name.startsWith(`${id}-`) && name.endsWith(".json"));
+          const matches = (await readdir(archiveDirectory(this.input.root)).catch(() => [])).filter((name) => parseArchiveFileName(name)?.id === id);
           if (matches.length !== 1) throw new Error(`candidate not found for archive: ${id}`);
-          const archived = FactCandidateSchema.parse(JSON.parse(await readFile(join(archiveDirectory(this.input.root), matches[0]!), "utf8")));
-          if (this.hash(archived) !== matches[0]!.slice(id.length + 1, -5)) throw new Error(`candidate archive integrity failure for ${id}`);
+          const archiveName = matches[0]!;
+          const parsedName = parseArchiveFileName(archiveName);
+          const archived = FactCandidateSchema.parse(JSON.parse(await readFile(join(archiveDirectory(this.input.root), archiveName), "utf8")));
+          if (!parsedName || parsedName.id !== id || archived.id !== id || this.hash(archived) !== parsedName.hash) throw new Error(`candidate archive identity or integrity failure for ${id}`);
           alreadyArchived.set(id, join(archiveDirectory(this.input.root), matches[0]!));
           continue;
         }
