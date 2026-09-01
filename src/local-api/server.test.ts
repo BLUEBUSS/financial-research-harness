@@ -576,6 +576,64 @@ describe("loopback local Research API", { timeout: 30_000 }, () => {
     expectSafe(artifactDetail);
   });
 
+  it("maps a damaged candidate transaction journal to recovery-required", async () => {
+    const fixture = await createFixture();
+    await expect(fixture.store.review(fixture.candidate.id, {
+      action: "accept",
+      reviewer: "owner",
+      reason: "leave committed journal",
+      expectedVersion: fixture.candidate.version,
+      expectedHash: fixture.store.hash(fixture.candidate),
+      onStateStage: async (stage) => { if (stage === "journal_committed") throw new Error("leave committed candidate journal"); }
+    })).rejects.toThrow("leave committed candidate journal");
+    const directory = join(fixture.root, ".research", "candidates", "transactions");
+    const journalName = (await readdir(directory))[0]!;
+    const journalPath = join(directory, journalName);
+    const journal = JSON.parse(await readFile(journalPath, "utf8"));
+    journal.receipt.receiptHash = "0".repeat(64);
+    await writeFile(journalPath, `${JSON.stringify(journal, null, 2)}\n`, "utf8");
+    const handle = await start(fixture);
+    const result = await call(handle, { path: "/api/candidates" });
+    expect(result.status).toBe(503);
+    expect(result.json).toMatchObject({ error: { code: "RECOVERY_REQUIRED", action: "recover", pointer: expect.stringContaining(".research/candidates/transactions") } });
+    expectSafe(result);
+  });
+
+  it("rejects a candidate review projection that diverges from the canonical state", async () => {
+    const fixture = await createFixture();
+    await writeFile(join(fixture.root, "candidates", "review.md"), `# Tampered projection\n${ERROR_SENTINEL}\n`, "utf8");
+    const handle = await start(fixture);
+    const result = await call(handle, { path: "/api/candidates" });
+    expect(result.status).toBe(503);
+    expect(result.json).toMatchObject({ error: { code: "INTEGRITY_CHECK_FAILED", action: "recover", pointer: "candidates/review.md" } });
+    expectSafe(result);
+  });
+
+  it("recovers a valid prepared candidate transaction before returning stale on an exact review retry", async () => {
+    const fixture = await createFixture();
+    const expectedHash = fixture.store.hash(fixture.candidate);
+    await expect(fixture.store.review(fixture.candidate.id, {
+      action: "accept",
+      reviewer: "owner",
+      reason: "Prepared review.",
+      expectedVersion: fixture.candidate.version,
+      expectedHash,
+      onStateStage: async (stage) => { if (stage === "state_written") throw new Error("leave candidate review prepared"); }
+    })).rejects.toThrow("leave candidate review prepared");
+    const handle = await start(fixture);
+    const retry = await call(handle, {
+      method: "POST",
+      path: `/api/candidates/${fixture.candidate.id}/review`,
+      headers: mutationHeaders(handle),
+      body: JSON.stringify({ action: "accept", reviewer: "owner", reason: "Prepared review.", expectedVersion: fixture.candidate.version, expectedHash })
+    });
+    expect(retry.status).toBe(409);
+    expect(retry.json).toMatchObject({ error: { code: "STALE_STATE", action: "refresh" } });
+    const overview = await call(handle, { path: "/api/project" });
+    expect(overview.status).toBe(200);
+    expect(overview.json).toMatchObject({ candidateLifecycle: { accepted: 1, pending: 0 } });
+  });
+
   it("approves the exact initial Baseline request and exposes only bounded activation pointers", async () => {
     const fixture = await createFixture({ baselineCandidate: true });
     const baseline = fixture.baselineCandidate!;
@@ -666,6 +724,73 @@ describe("loopback local Research API", { timeout: 30_000 }, () => {
     expect(recovered.json).toMatchObject({ acceptedBaselineId: baseline.id, auditId: expect.stringMatching(/^initial_baseline_/) });
     expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(baseline.id);
   });
+
+  it("authorizes exact prepared Baseline recovery when the planned audit already exists", async () => {
+    const fixture = await createFixture({ baselineCandidate: true });
+    const baseline = fixture.baselineCandidate!;
+    const body = {
+      expectedCandidateHash: baseline.candidateHash,
+      claimApprovals: Object.entries(baseline.claimVersions).map(([claimId, expectedVersion]) => ({ claimId, expectedVersion, expectedClaimHash: baseline.contentBindings.claims[claimId]!, expectedEvidenceStrength: "insufficient" as const })),
+      reviewer: "project_owner",
+      reason: "Recover exact persisted audit."
+    };
+    await expect(approveInitialBaseline({
+      projectRoot: fixture.root,
+      candidateId: baseline.id,
+      request: { kind: "initial_baseline_approval_request", projectId: fixture.projectId, candidateId: baseline.id, ...body },
+      onStage: async (stage) => { if (stage === "before_manifest_commit") throw new Error("leave exact audit prepared"); }
+    })).rejects.toThrow("leave exact audit prepared");
+    const handle = await start(fixture);
+    const result = await call(handle, { method: "POST", path: `/api/baseline-candidate/${baseline.id}/approve-initial`, headers: mutationHeaders(handle), body: JSON.stringify(body) });
+    expect(result.status).toBe(200);
+    expect(result.json).toMatchObject({ acceptedBaselineId: baseline.id });
+  });
+
+  for (const corruption of ["orphan-audit", "legacy-archive-tamper"] as const) {
+    it(`does not authorize prepared Baseline recovery when comprehensive preflight finds ${corruption}`, async () => {
+      const fixture = await createFixture({ baselineCandidate: true });
+      const baseline = fixture.baselineCandidate!;
+      const body = {
+        expectedCandidateHash: baseline.candidateHash,
+        claimApprovals: Object.entries(baseline.claimVersions).map(([claimId, expectedVersion]) => ({
+          claimId,
+          expectedVersion,
+          expectedClaimHash: baseline.contentBindings.claims[claimId]!,
+          expectedEvidenceStrength: "insufficient" as const
+        })),
+        reviewer: "project_owner",
+        reason: "Recover only after complete console preflight."
+      };
+      await expect(approveInitialBaseline({
+        projectRoot: fixture.root,
+        candidateId: baseline.id,
+        request: { kind: "initial_baseline_approval_request", projectId: fixture.projectId, candidateId: baseline.id, ...body },
+        onStage: async (stage) => { if (stage === "journal_prepared") throw new Error("leave prepared for console"); }
+      })).rejects.toThrow("leave prepared for console");
+      if (corruption === "orphan-audit") {
+        await mkdir(join(fixture.root, ".research", "initial-baseline-approvals", "audits"), { recursive: true });
+        await writeFile(join(fixture.root, ".research", "initial-baseline-approvals", "audits", "orphan.json"), `${JSON.stringify({ kind: "orphan", sentinel: ERROR_SENTINEL })}\n`, "utf8");
+      } else {
+        await mkdir(join(fixture.root, ".research", "baseline-candidates", "archive"), { recursive: true });
+        await writeFile(join(fixture.root, ".research", "baseline-candidates", "archive", "tampered.json"), `${ERROR_SENTINEL}\n`, "utf8");
+      }
+      const journalDirectory = join(fixture.root, ".research", "initial-baseline-approvals", "journals");
+      const journalName = (await readdir(journalDirectory))[0]!;
+      const handle = await start(fixture);
+      const result = await call(handle, {
+        method: "POST",
+        path: `/api/baseline-candidate/${baseline.id}/approve-initial`,
+        headers: mutationHeaders(handle),
+        body: JSON.stringify(body)
+      });
+      expect(result.status).toBe(503);
+      expect(result.json).toMatchObject({ error: { code: expect.stringMatching(/RECOVERY_REQUIRED|INTEGRITY_CHECK_FAILED/), action: "recover" } });
+      expectSafe(result);
+      expect(JSON.parse(await readFile(join(journalDirectory, journalName), "utf8"))).toMatchObject({ status: "prepared" });
+      expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+      expect(await readFile(join(fixture.root, "research", "claims", "claim_demand.md"), "utf8")).toContain("status: draft");
+    });
+  }
 
   it("does not treat an arbitrary Baseline read-integrity failure as an approval recovery request", async () => {
     const fixture = await createFixture({ baselineCandidate: true });

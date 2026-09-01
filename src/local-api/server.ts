@@ -23,6 +23,7 @@ import {
   readProjectOverview,
   readRecentAuditEvents,
   readReviewConsoleProjectId,
+  preflightInitialBaselineRecoveryForConsole,
   ReviewConsoleReadError
 } from "./project-read-model.js";
 
@@ -386,11 +387,16 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
         assertNoQuery(url, hasRawQuery);
         const id = candidateIdFromSegment(reviewMatch[1]!);
         const body = ReviewRequestSchema.parse(await readJsonBody(request, requestTimeoutMs));
+        const store = new CandidateStore({ root: projectRoot, projectId });
+        try {
+          await store.lifecycleSummary();
+        } catch (error) {
+          throw domainProblem(error);
+        }
         const before = await diagnoseCandidate(projectRoot, id);
         if (before.version !== body.expectedVersion || before.currentHash !== body.expectedHash) {
           throw new ApiProblem(409, "STALE_STATE", "Candidate state changed; refresh before retrying.", "refresh");
         }
-        const store = new CandidateStore({ root: projectRoot, projectId });
         try {
           const reviewed = await store.review(id, {
             action: CandidateReviewActionSchema.parse(body.action),
@@ -421,6 +427,12 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
         assertNoQuery(url, hasRawQuery);
         const id = candidateIdFromSegment(promoteMatch[1]!);
         const body = PromoteRequestSchema.parse(await readJsonBody(request, requestTimeoutMs));
+        const store = new CandidateStore({ root: projectRoot, projectId });
+        try {
+          await store.lifecycleSummary();
+        } catch (error) {
+          throw domainProblem(error);
+        }
         const detail = await diagnoseCandidate(projectRoot, id);
         if (!detail.promotedFactId && (detail.version !== body.expectedVersion || detail.currentHash !== body.expectedHash)) {
           throw new ApiProblem(409, "STALE_STATE", "Candidate state changed; refresh before retrying.", "refresh");
@@ -432,7 +444,6 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
           if (error instanceof ReviewConsoleReadError) throw readProblem(error);
           throw new ApiProblem(503, "INTEGRITY_CHECK_FAILED", "Stored research state failed integrity checks.", "recover", detail.source.pointer);
         }
-        const store = new CandidateStore({ root: projectRoot, projectId });
         try {
           const fact = await store.promote(id, {
             sourceDocument,
@@ -464,11 +475,21 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
         assertNoQuery(url, hasRawQuery);
         const candidateId = candidateIdFromSegment(approvalMatch[1]!);
         const body = InitialApprovalBodySchema.parse(await readJsonBody(request, requestTimeoutMs));
+        const domainRequest = {
+          kind: "initial_baseline_approval_request" as const,
+          projectId,
+          candidateId,
+          expectedCandidateHash: body.expectedCandidateHash,
+          claimApprovals: body.claimApprovals,
+          reviewer: body.reviewer,
+          reason: body.reason
+        };
         let current: Awaited<ReturnType<typeof readBaselineCandidateView>> | undefined;
         try {
           current = await readBaselineCandidateView(projectRoot);
         } catch (error) {
           if (!(error instanceof ReviewConsoleReadError) || error.code !== "RECOVERY_REQUIRED") throw error;
+          await preflightInitialBaselineRecoveryForConsole({ projectRoot, candidateId, request: domainRequest });
         }
         if (current) {
           if (current.state === "none" || current.candidate.id !== candidateId) throw new ApiProblem(404, "NOT_FOUND", "Baseline candidate was not found.");
@@ -485,15 +506,7 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
           const result = await approveInitialBaseline({
             projectRoot,
             candidateId,
-            request: {
-              kind: "initial_baseline_approval_request",
-              projectId,
-              candidateId,
-              expectedCandidateHash: body.expectedCandidateHash,
-              claimApprovals: body.claimApprovals,
-              reviewer: body.reviewer,
-              reason: body.reason
-            }
+            request: domainRequest
           });
           const summary = assembleInitialBaselineApprovalSummary(projectRoot, result);
           const { approvalId, ...boundedSummary } = summary;

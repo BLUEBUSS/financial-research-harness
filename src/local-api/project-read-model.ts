@@ -30,8 +30,13 @@ import {
   readCommittedInitialBaselineApprovalRecords,
   type CommittedInitialBaselineApprovalRecord
 } from "../project/initial-baseline-approval-adapter.js";
+import {
+  preflightInitialBaselineRecoveryForConsole as preflightDomainInitialBaselineRecovery,
+  type InitialBaselineConsoleRecoveryAuthorization
+} from "../project/initial-baseline-approval.js";
 import { parseMarkdownObject } from "../storage/markdown-object.js";
 import { BoundedFileReadError, readBoundedProjectText } from "../storage/bounded-file.js";
+import { assertCandidateStateTransactionHistory } from "../storage/candidate-state-transaction.js";
 import {
   AuditEventSummarySchema,
   BaselineCandidateViewSchema,
@@ -361,12 +366,20 @@ function validateReviewLineage(state: CandidateState): void {
 async function readCandidateState(projectRoot: string, projectId: string): Promise<CandidateState> {
   const statePointer = "candidates/state.json";
   const manifestPointer = "candidates/manifest.json";
-  const [stateText, manifestText] = await Promise.all([readOptionalText(projectRoot, statePointer), readOptionalText(projectRoot, manifestPointer)]);
-  if (stateText === undefined && manifestText === undefined) {
+  const viewPointer = "candidates/review.md";
+  try {
+    await assertCandidateStateTransactionHistory(projectRoot, projectId);
+  } catch (error) {
+    const pointer = typeof error === "object" && error !== null && "path" in error && typeof error.path === "string" ? error.path : ".research/candidates/transactions";
+    throw new ReviewConsoleReadError("RECOVERY_REQUIRED", safePointer(pointer));
+  }
+  const [stateText, manifestText, viewText] = await Promise.all([readOptionalText(projectRoot, statePointer), readOptionalText(projectRoot, manifestPointer), readOptionalText(projectRoot, viewPointer)]);
+  if (stateText === undefined && manifestText === undefined && viewText === undefined) {
     return CandidateStateSchema.parse({ kind: "candidate-state", version: 1, candidates: [], reviewEvents: [] });
   }
   if (stateText === undefined) throw new ReviewConsoleReadError("REQUIRED_STATE_MISSING", statePointer);
   if (manifestText === undefined) throw new ReviewConsoleReadError("REQUIRED_STATE_MISSING", manifestPointer);
+  if (viewText === undefined) throw new ReviewConsoleReadError("REQUIRED_STATE_MISSING", viewPointer);
   const state = await guarded(statePointer, async () => CandidateStateSchema.parse(JSON.parse(stateText)));
   const manifest = await guarded(manifestPointer, async () => CandidateManifestSchema.parse(JSON.parse(manifestText)));
   if (manifest.projectId !== projectId) throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", manifestPointer);
@@ -374,6 +387,14 @@ async function readCandidateState(projectRoot: string, projectId: string): Promi
     throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", manifestPointer);
   }
   await guarded(statePointer, async () => validateReviewLineage(state));
+  const expectedView = ["# Candidate review", "", ...state.candidates.map((candidate) => [
+    `## ${candidate.id} (${candidate.status})`,
+    `- predicate: ${candidate.predicate}`,
+    `- risk tier: ${candidate.riskTier}`,
+    `- source locator: ${JSON.stringify(candidate.provenance[0]?.locator)}`,
+    ...(candidate.excerpt ? [`- excerpt: ${candidate.excerpt}`] : [])
+  ].join("\n")), ""].join("\n");
+  if (viewText !== expectedView) throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", viewPointer);
   return state;
 }
 
@@ -853,6 +874,45 @@ export async function readRecentAuditEvents(projectRoot: string, limitInput: num
 
 export async function readReviewConsoleProjectId(projectRoot: string): Promise<string> {
   return guarded("research-project.yaml", async () => (await readManifest(projectRoot)).id);
+}
+
+export async function preflightInitialBaselineRecoveryForConsole(input: {
+  projectRoot: string;
+  candidateId: string;
+  request: unknown;
+}): Promise<InitialBaselineConsoleRecoveryAuthorization> {
+  let authorization: InitialBaselineConsoleRecoveryAuthorization;
+  try {
+    authorization = await preflightDomainInitialBaselineRecovery(input);
+  } catch (error) {
+    const pointer = typeof error === "object" && error !== null && "path" in error && typeof error.path === "string"
+      ? safePointer(error.path)
+      : ".research/initial-baseline-approvals/journals";
+    throw new ReviewConsoleReadError("RECOVERY_REQUIRED", pointer);
+  }
+  return guarded(authorization.journalPointer, async () => {
+    const manifest = await readManifest(input.projectRoot);
+    if (manifest.id !== authorization.projectId || manifest.acceptedBaselineId) throw new Error("prepared recovery project identity or accepted baseline state mismatch");
+    const [primaryEntity, claims, state, approvals] = await Promise.all([
+      readPrimaryEntity(input.projectRoot, manifest),
+      readClaims(input.projectRoot),
+      readCandidateState(input.projectRoot, manifest.id),
+      readCommittedInitialBaselineApprovalRecords(input.projectRoot, manifest.id, {
+        allowPrepared: { id: authorization.journalId, requestHash: authorization.requestHash, candidateId: authorization.candidateId }
+      })
+    ]);
+    if (primaryEntity.id !== manifest.primaryEntityId) throw new Error("prepared recovery primary Entity mismatch");
+    const baseline = await readBaselineViewInternal(input.projectRoot, manifest, claims, approvals);
+    if (baseline.state !== "candidate" || baseline.candidate.id !== authorization.candidateId || baseline.candidate.candidateHash !== authorization.candidateHash) {
+      throw new Error("prepared recovery baseline candidate mismatch");
+    }
+    await Promise.all(state.candidates.map((candidate) => readCandidateDetail(input.projectRoot, candidate.id)));
+    await Promise.all([
+      dogfoodWindow(input.projectRoot, manifest, state, "baseline", false),
+      dogfoodWindow(input.projectRoot, manifest, state, "update", false)
+    ]);
+    return authorization;
+  });
 }
 
 export async function readBaselineCandidateView(projectRoot: string): Promise<BaselineCandidateView> {

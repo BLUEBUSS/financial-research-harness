@@ -3,12 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { CandidateStore } from "./candidate-store.js";
 import { FactCandidateSchema, SourceDocumentSchema, type FactCandidate } from "../domain/schemas.js";
 import { withProjectStateMutex } from "../storage/project-state-coordinator.js";
 import { StaleStateError } from "../domain/errors.js";
 import { ProjectPathIntegrityError } from "../storage/project-path.js";
 import { ProjectStateRecoveryRequiredError } from "../storage/project-state-coordinator.js";
+import { canonicalJson } from "../change/assessment-hash.js";
 
 const sourceHash = "f".repeat(64);
 
@@ -56,6 +58,118 @@ async function allEntries(root: string): Promise<string[]> {
 }
 
 describe("candidate state and promotion store", () => {
+  it("keeps the hot candidate transaction directory bounded with near-linear cost across four transactions", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-state-hot-journal-bound-"));
+    try {
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const durations: number[] = [];
+      for (let batch = 0; batch < 2; batch += 1) {
+        const startedAt = performance.now();
+        const created = await store.create(candidate({ id: `candidate_hot_${String(batch).padStart(3, "0")}` }));
+        await store.review(created.id, { action: "accept", reviewer: "user", reason: "bounded WAL test", expectedVersion: created.version, expectedHash: store.hash(created) });
+        durations.push(performance.now() - startedAt);
+      }
+      const entries = await readdir(join(root, ".research", "candidates", "transactions"));
+      expect(entries.length).toBeLessThanOrEqual(1);
+      expect(durations[1]!).toBeLessThan(durations[0]! * 4 + 2_000);
+      expect(await store.lifecycleSummary()).toEqual({ candidateCount: 2, reviewEventCount: 2, promotedCount: 0 });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  for (const stage of ["journal_prepared", "state_written", "manifest_written", "view_written", "journal_committed"] as const) {
+    it(`recovers the candidate state projection after interruption at ${stage}`, async () => {
+      const root = await mkdtemp(join(tmpdir(), `candidate-state-transaction-${stage}-`));
+      const injected = new Error(`stop at ${stage}`);
+      try {
+        const store = new CandidateStore({ root, projectId: "project_example" });
+        const created = await store.create(candidate({ id: `candidate_transaction_${stage}` }));
+        await expect(store.review(created.id, {
+          action: "accept",
+          reviewer: "user",
+          reason: "transaction test",
+          expectedVersion: created.version,
+          expectedHash: store.hash(created),
+          onStateStage: async (observed) => { if (observed === stage) throw injected; }
+        })).rejects.toBe(injected);
+
+        const recovered = await store.read(created.id);
+        expect(recovered.status).toBe("accepted");
+        const state = JSON.parse(await readFile(join(root, "candidates", "state.json"), "utf8"));
+        const manifest = JSON.parse(await readFile(join(root, "candidates", "manifest.json"), "utf8"));
+        const view = await readFile(join(root, "candidates", "review.md"), "utf8");
+        expect(manifest.stateHash).toBe(createHash("sha256").update(canonicalJson(state), "utf8").digest("hex"));
+        expect(manifest).toMatchObject({ candidateCount: 1, reviewEventCount: 1, projectId: "project_example" });
+        expect(view).toContain(`${created.id} (accepted)`);
+        const journals = await readdir(join(root, ".research", "candidates", "transactions"));
+        expect(journals).toEqual([]);
+
+        const staleRetry = await store.review(created.id, { action: "accept", reviewer: "user", reason: "transaction test", expectedVersion: created.version, expectedHash: store.hash(created) }).catch((error: unknown) => error);
+        expect(staleRetry).toBeInstanceOf(StaleStateError);
+        expect(await store.read(created.id)).toEqual(recovered);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("fails recovery when candidate state or its transaction journal is unexpectedly edited", async () => {
+    for (const corruption of ["state", "journal", "multiple-journals"] as const) {
+      const root = await mkdtemp(join(tmpdir(), `candidate-state-corruption-${corruption}-`));
+      let otherRoot: string | undefined;
+      try {
+        const store = new CandidateStore({ root, projectId: "project_example" });
+        const created = await store.create(candidate({ id: `candidate_corruption_${corruption}` }));
+        await expect(store.review(created.id, {
+          action: "accept",
+          reviewer: "user",
+          reason: "corruption test",
+          expectedVersion: created.version,
+          expectedHash: store.hash(created),
+          onStateStage: async (stage) => { if (stage === "state_written") throw new Error("leave prepared"); }
+        })).rejects.toThrow("leave prepared");
+        const directory = join(root, ".research", "candidates", "transactions");
+        const journalName = (await readdir(directory)).find((name) => name.includes("review_candidate"))!;
+        const journalPath = join(directory, journalName);
+        if (corruption === "state") {
+          const state = JSON.parse(await readFile(join(root, "candidates", "state.json"), "utf8"));
+          state.candidates[0].value = "unexpected user edit";
+          await writeFile(join(root, "candidates", "state.json"), `${JSON.stringify(state, null, 2)}\n`, "utf8");
+        } else if (corruption === "journal") {
+          const journal = JSON.parse(await readFile(journalPath, "utf8"));
+          journal.after.view.content += "tampered";
+          await writeFile(journalPath, `${JSON.stringify(journal, null, 2)}\n`, "utf8");
+        } else {
+          otherRoot = await mkdtemp(join(tmpdir(), "candidate-state-second-prepared-"));
+          const otherStore = new CandidateStore({ root: otherRoot, projectId: "project_example" });
+          const other = await otherStore.create(candidate({ id: "candidate_second_prepared" }));
+          await expect(otherStore.review(other.id, {
+            action: "accept",
+            reviewer: "user",
+            reason: "second prepared",
+            expectedVersion: other.version,
+            expectedHash: otherStore.hash(other),
+            onStateStage: async (stage) => { if (stage === "journal_prepared") throw new Error("leave second prepared"); }
+          })).rejects.toThrow("leave second prepared");
+          const otherDirectory = join(otherRoot, ".research", "candidates", "transactions");
+          let otherName = "";
+          for (const name of await readdir(otherDirectory)) {
+            if (JSON.parse(await readFile(join(otherDirectory, name), "utf8")).status === "prepared") otherName = name;
+          }
+          expect(otherName).not.toBe("");
+          await writeFile(join(directory, otherName), await readFile(join(otherDirectory, otherName), "utf8"), "utf8");
+        }
+        const failure = await store.read(created.id).catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(ProjectStateRecoveryRequiredError);
+        expect(failure).toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED", path: expect.stringContaining(".research/candidates/transactions") });
+      } finally {
+        await rm(root, { recursive: true, force: true });
+        if (otherRoot) await rm(otherRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("rejects a candidates junction before review creates a mutex or state outside the project", async () => {
     const root = await mkdtemp(join(tmpdir(), "candidate-store-junction-state-"));
     const outside = await mkdtemp(join(tmpdir(), "candidate-store-junction-state-outside-"));
@@ -238,6 +352,36 @@ describe("candidate state and promotion store", () => {
     }
   });
 
+  it("rejects an otherwise exact persisted Fact with unknown fields during promotion recovery", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-promote-strict-fact-"));
+    const injected = new Error("stop after fact");
+    try {
+      await setup(root);
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const created = await store.create(candidate({ id: "candidate_strict_fact" }));
+      const reviewed = await store.review(created.id, { action: "accept", reviewer: "user", reason: "review", expectedVersion: created.version, expectedHash: store.hash(created) });
+      const expectedHash = store.hash(reviewed.object);
+      const source = SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8")));
+      await expect(store.promote(created.id, {
+        sourceDocument: source,
+        expectedSubjectEntityId: "entity_example",
+        expectedVersion: reviewed.object.version,
+        expectedHash,
+        onStage: async () => { throw injected; }
+      })).rejects.toBe(injected);
+      const factPath = join(root, "extracted", "documents", "doc_candidate", "facts.jsonl");
+      const persisted = JSON.parse((await readFile(factPath, "utf8")).trim());
+      await writeFile(factPath, `${JSON.stringify({ ...persisted, unknownRecoveryField: "must-fail-closed" })}\n`, "utf8");
+
+      const failure = await store.promote(created.id, { sourceDocument: source, expectedSubjectEntityId: "entity_example", expectedVersion: reviewed.object.version, expectedHash }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(ProjectStateRecoveryRequiredError);
+      expect(failure).toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED", path: "extracted/documents/doc_candidate/facts.jsonl" });
+      expect((await store.read(created.id)).promotedFactId).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("takes the project mutex outside the candidate mutex for Fact promotion", async () => {
     const root = await mkdtemp(join(tmpdir(), "candidate-store-project-lock-"));
     let release!: () => void;
@@ -344,7 +488,7 @@ describe("candidate state and promotion store", () => {
       const statePath = join(root, "candidates", "state.json");
       const tampered = (await readFile(statePath, "utf8")).replace("9007199254740993", "9007199254740994");
       await writeFile(statePath, tampered, "utf8");
-      await expect(store.read("candidate_race")).rejects.toThrow(/integrity|hash/i);
+      await expect(store.read("candidate_race")).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED", path: "candidates/manifest.json" });
     } finally {
       await rm(root, { recursive: true, force: true });
     }

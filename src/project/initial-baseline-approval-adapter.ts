@@ -71,6 +71,12 @@ export interface CommittedInitialBaselineApprovalRecord {
   summaryHash: string;
 }
 
+export interface AllowedPreparedInitialBaselineApproval {
+  id: string;
+  requestHash: string;
+  candidateId: string;
+}
+
 async function readBoundedApprovalFile(projectRoot: string, pointer: string): Promise<string> {
   return readBoundedProjectText({ projectRoot, pointer: SafeRelativePathSchema.parse(pointer), maxBytes: MAX_APPROVAL_FILE_BYTES });
 }
@@ -91,18 +97,31 @@ async function assertExactPlannedFile(projectRoot: string, plan: { path: string;
   }
 }
 
-export async function readCommittedInitialBaselineApprovalRecords(projectRoot: string, projectId: string): Promise<CommittedInitialBaselineApprovalRecord[]> {
+export async function readCommittedInitialBaselineApprovalRecords(
+  projectRoot: string,
+  projectId: string,
+  options: { allowPrepared?: AllowedPreparedInitialBaselineApproval } = {}
+): Promise<CommittedInitialBaselineApprovalRecord[]> {
   const journalDirectory = ".research/initial-baseline-approvals/journals";
   const auditDirectory = ".research/initial-baseline-approvals/audits";
   const [journalEntries, auditEntries] = await Promise.all([strictJsonEntries(projectRoot, journalDirectory), strictJsonEntries(projectRoot, auditDirectory)]);
   const auditsByName = new Map(auditEntries.map((entry) => [entry.name, entry]));
   const records: CommittedInitialBaselineApprovalRecord[] = [];
+  let allowedPreparedSeen = false;
   for (const entry of [...journalEntries].sort((left, right) => left.name.localeCompare(right.name))) {
     const journalContent = await readBoundedApprovalFile(projectRoot, `.research/initial-baseline-approvals/journals/${entry.name}`);
     const journal = assertJournalIntegrity(JSON.parse(journalContent), entry.name);
-    if (journal.status !== "committed") throw new ProjectStateRecoveryRequiredError(`.research/initial-baseline-approvals/journals/${entry.name}`);
     if (journal.request.projectId !== projectId) throw new Error("initial baseline approval project identity mismatch");
     const auditName = `${journal.id}.json`;
+    if (journal.status === "prepared") {
+      const allowed = options.allowPrepared;
+      if (!allowed || allowedPreparedSeen || journal.id !== allowed.id || journal.requestHash !== allowed.requestHash || journal.candidate.id !== allowed.candidateId) {
+        throw new ProjectStateRecoveryRequiredError(`.research/initial-baseline-approvals/journals/${entry.name}`);
+      }
+      allowedPreparedSeen = true;
+      if (auditsByName.delete(auditName)) await assertExactPlannedFile(projectRoot, journal.auditFile);
+      continue;
+    }
     if (!auditsByName.delete(auditName)) throw new Error("initial baseline approval audit is missing or orphaned");
     await Promise.all([
       assertExactPlannedFile(projectRoot, journal.baseline.objectFile),
@@ -122,6 +141,7 @@ export async function readCommittedInitialBaselineApprovalRecords(projectRoot: s
       summaryHash: journal.baseline.summaryFile.hash
     });
   }
+  if (options.allowPrepared && !allowedPreparedSeen) throw new ProjectStateRecoveryRequiredError(".research/initial-baseline-approvals/journals");
   if (auditsByName.size > 0) throw new Error("orphan initial baseline approval audit");
   if (new Set(records.map((record) => record.id)).size !== records.length) throw new Error("duplicate initial baseline approval id");
   return records;

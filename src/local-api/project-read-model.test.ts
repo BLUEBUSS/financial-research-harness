@@ -48,6 +48,16 @@ function hash(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
 }
 
+function candidateReviewProjection(state: { candidates: FactCandidate[] }): string {
+  return ["# Candidate review", "", ...state.candidates.map((candidate) => [
+    `## ${candidate.id} (${candidate.status})`,
+    `- predicate: ${candidate.predicate}`,
+    `- risk tier: ${candidate.riskTier}`,
+    `- source locator: ${JSON.stringify(candidate.provenance[0]?.locator)}`,
+    ...(candidate.excerpt ? [`- excerpt: ${candidate.excerpt}`] : [])
+  ].join("\n")), ""].join("\n");
+}
+
 async function writeDogfoodCheckpoint(root: string, candidateIds: string[]): Promise<void> {
   const diagnostics = `${JSON.stringify({ kind: "financial-research-dogfood-diagnostics", version: 1, warnings: [], diagnostics: [] }, null, 2)}\n`;
   const fullHash = createHash("sha256").update(diagnostics, "utf8").digest("hex");
@@ -522,6 +532,7 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
     const stateManifest = JSON.parse(await readFile(stateManifestPath, "utf8"));
     stateManifest.stateHash = hash(state);
     await writeFile(stateManifestPath, `${JSON.stringify(stateManifest, null, 2)}\n`, "utf8");
+    await writeFile(join(root, "candidates", "review.md"), candidateReviewProjection(state), "utf8");
     expect(await listCandidateSummaries(root, { status: "accepted", promoted: true, cursor: firstPage.nextCursor }).catch((error) => error)).toMatchObject({ code: "INVALID_INPUT" });
     assertNoSensitiveContent([overview, all, deferred, firstPage, secondPage, pendingUnpromoted, invalid, invalidCursor]);
   });
@@ -646,6 +657,7 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
           const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
           manifest.stateHash = hash(state);
           await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+          await writeFile(join(root, "candidates", "review.md"), candidateReviewProjection(state), "utf8");
           await writeFile(join(root, "candidate-id.txt"), candidateId, "utf8");
         },
         read: async (root) => readCandidateDetail(root, await readFile(join(root, "candidate-id.txt"), "utf8")),

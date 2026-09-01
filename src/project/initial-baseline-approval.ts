@@ -55,7 +55,8 @@ import {
   ProjectPathIntegrityError,
   readOptionalProjectText,
   readProjectText,
-  removeProjectFile
+  removeProjectFile,
+  withProjectFileMutex
 } from "../storage/project-path.js";
 
 export type InitialBaselineApprovalStage =
@@ -523,6 +524,7 @@ async function findJournalForRequest(input: {
   requestHash: string;
   request: InitialBaselineApprovalRequest;
   candidateId: string;
+  cleanupOwnedTemps?: boolean;
 }): Promise<{ journalPath: string; journal: InitialBaselineApprovalJournal } | undefined> {
   const directoryPointer = ".research/initial-baseline-approvals/journals";
   const entries = await listProjectDirectory({ projectRoot: input.projectRoot, pointer: directoryPointer, allowMissing: true });
@@ -532,6 +534,7 @@ async function findJournalForRequest(input: {
     const entryPointer = `${directoryPointer}/${entry.name}`;
     const ownedAtomicTemp = isOwnedInitialBaselineApprovalJournalTempName(entry.name);
     if (entry.isFile() && ownedAtomicTemp) {
+      if (input.cleanupOwnedTemps === false) throw new ProjectStateRecoveryRequiredError(entryPointer);
       await removeProjectFile({ projectRoot: input.projectRoot, pointer: entryPointer, allowMissing: true });
       continue;
     }
@@ -568,6 +571,43 @@ async function findJournalForRequest(input: {
     throw new Error("initial baseline approval request does not match the existing recovery journal");
   }
   return match;
+}
+
+export interface InitialBaselineConsoleRecoveryAuthorization {
+  kind: "initial-baseline-console-recovery-authorization";
+  projectId: string;
+  candidateId: string;
+  candidateHash: string;
+  requestHash: string;
+  journalId: string;
+  journalPointer: string;
+}
+
+export async function preflightInitialBaselineRecoveryForConsole(input: {
+  projectRoot: string;
+  candidateId: string;
+  request: unknown;
+}): Promise<InitialBaselineConsoleRecoveryAuthorization> {
+  return withProjectFileMutex(input.projectRoot, ".research/project-state.mutex", async () => {
+    const candidateId = PortableFileIdentifierSchema.parse(input.candidateId);
+    const request = InitialBaselineApprovalRequestSchema.parse(input.request);
+    const requestDigest = hashRequest(request);
+    const found = await asRecoveryRequired(
+      ".research/initial-baseline-approvals/journals",
+      () => findJournalForRequest({ projectRoot: input.projectRoot, requestHash: requestDigest, request, candidateId, cleanupOwnedTemps: false })
+    );
+    if (!found || found.journal.status !== "prepared") throw new ProjectStateRecoveryRequiredError(".research/initial-baseline-approvals/journals");
+    await asRecoveryRequired(journalRecoveryPath(input.projectRoot, found.journalPath), () => validateJournalProjectState(input.projectRoot, found.journal));
+    return {
+      kind: "initial-baseline-console-recovery-authorization",
+      projectId: request.projectId,
+      candidateId,
+      candidateHash: found.journal.candidate.hash,
+      requestHash: requestDigest,
+      journalId: found.journal.id,
+      journalPointer: journalRecoveryPath(input.projectRoot, found.journalPath)
+    };
+  });
 }
 
 async function recoverJournal(input: {

@@ -16,6 +16,11 @@ import {
   readProjectText,
   withProjectFileMutex
 } from "../storage/project-path.js";
+import {
+  commitCandidateStateTransaction,
+  recoverCandidateStateTransaction,
+  type CandidateStateTransactionStage
+} from "../storage/candidate-state-transaction.js";
 
 const CandidateStateSchema = z.object({
   kind: z.literal("candidate-state"),
@@ -32,6 +37,7 @@ const CandidateManifestSchema = z.object({
   stateHash: z.string().regex(/^[0-9a-f]{64}$/),
   projectId: SafeIdentifierSchema
 }).strict();
+const StrictFactSchema = FactSchema.strict();
 
 export interface CandidateReviewInput {
   action: CandidateReviewAction;
@@ -41,6 +47,7 @@ export interface CandidateReviewInput {
   expectedHash: string;
   reviewedAt?: string;
   replacement?: Record<string, unknown>;
+  onStateStage?: (stage: CandidateStateTransactionStage) => Promise<void>;
 }
 
 export interface CandidatePromotionInput {
@@ -49,6 +56,7 @@ export interface CandidatePromotionInput {
   expectedVersion?: number;
   expectedHash?: string;
   onStage?: (stage: "fact_written_before_state") => Promise<void>;
+  onStateStage?: (stage: CandidateStateTransactionStage) => Promise<void>;
 }
 
 export interface CandidateLifecycleSummary {
@@ -113,28 +121,53 @@ function candidateIdentity(candidate: FactCandidate): unknown {
 }
 
 async function readStateUnlocked(root: string, projectId: string): Promise<z.infer<typeof CandidateStateSchema>> {
-  const [stateText, manifestText] = await Promise.all([
+  await recoverCandidateStateTransaction(root, projectId);
+  const [stateText, manifestText, viewText] = await Promise.all([
     readOptionalProjectText({ projectRoot: root, pointer: candidatePointers.state, maxBytes: MAX_CANDIDATE_STATE_BYTES }),
-    readOptionalProjectText({ projectRoot: root, pointer: candidatePointers.manifest, maxBytes: 4 * 1024 * 1024 })
+    readOptionalProjectText({ projectRoot: root, pointer: candidatePointers.manifest, maxBytes: 4 * 1024 * 1024 }),
+    readOptionalProjectText({ projectRoot: root, pointer: candidatePointers.view, maxBytes: 16 * 1024 * 1024 })
   ]);
-  if (stateText === undefined && manifestText === undefined) return emptyState();
+  if (stateText === undefined && manifestText === undefined && viewText === undefined) return emptyState();
   if (stateText === undefined) throw new Error("candidate manifest exists without state; refusing incomplete state");
   if (manifestText === undefined) throw new Error("candidate state exists without manifest; refusing incomplete state");
-  const state = CandidateStateSchema.parse(JSON.parse(stateText));
-  const manifest = CandidateManifestSchema.parse(JSON.parse(manifestText));
-  if (projectId !== undefined && manifest.projectId !== projectId) throw new Error("candidate state project identity mismatch");
+  if (viewText === undefined) throw new ProjectStateRecoveryRequiredError(candidatePointers.view);
+  let state: z.infer<typeof CandidateStateSchema>;
+  let manifest: z.infer<typeof CandidateManifestSchema>;
+  try {
+    state = CandidateStateSchema.parse(JSON.parse(stateText));
+  } catch {
+    throw new ProjectStateRecoveryRequiredError(candidatePointers.state);
+  }
+  try {
+    manifest = CandidateManifestSchema.parse(JSON.parse(manifestText));
+  } catch {
+    throw new ProjectStateRecoveryRequiredError(candidatePointers.manifest);
+  }
+  if (manifest.projectId !== projectId) throw new ProjectStateRecoveryRequiredError(candidatePointers.manifest);
   if (manifest.candidateCount !== state.candidates.length || manifest.reviewEventCount !== state.reviewEvents.length || manifest.stateHash !== stateHash(state)) {
-    throw new Error("candidate state integrity check failed");
+    throw new ProjectStateRecoveryRequiredError(candidatePointers.manifest);
   }
   const ids = new Set<string>();
   for (const candidate of state.candidates) {
-    if (ids.has(candidate.id)) throw new Error("duplicate candidate id in state");
+    if (ids.has(candidate.id)) throw new ProjectStateRecoveryRequiredError(candidatePointers.state);
     ids.add(candidate.id);
   }
+  if (viewText !== reviewView(state)) throw new ProjectStateRecoveryRequiredError(candidatePointers.view);
   return state;
 }
 
-async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateStateSchema>, projectId: string): Promise<void> {
+function stateOperationId(kind: string, identity: string, payload: unknown): string {
+  const digest = createHash("sha256").update(canonicalJson(payload), "utf8").digest("hex").slice(0, 16);
+  return SafeIdentifierSchema.parse(`${kind}_${identity.slice(0, 32)}_${digest}`);
+}
+
+async function writeStateUnlocked(
+  root: string,
+  state: z.infer<typeof CandidateStateSchema>,
+  projectId: string,
+  operationId: string,
+  onStateStage?: (stage: CandidateStateTransactionStage) => Promise<void>
+): Promise<void> {
   const parsed = CandidateStateSchema.parse(state);
   const manifest = CandidateManifestSchema.parse({
     kind: "candidate-state-manifest",
@@ -144,23 +177,34 @@ async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateS
     stateHash: stateHash(parsed),
     projectId
   });
-  await atomicWriteProjectText({ projectRoot: root, pointer: candidatePointers.state, content: `${JSON.stringify(parsed, null, 2)}\n`, maxBytes: MAX_CANDIDATE_STATE_BYTES });
-  await atomicWriteProjectText({ projectRoot: root, pointer: candidatePointers.manifest, content: `${JSON.stringify(manifest, null, 2)}\n`, maxBytes: 4 * 1024 * 1024 });
-  const view = ["# Candidate review", "", ...parsed.candidates.map((candidate) => [
+  await commitCandidateStateTransaction({
+    projectRoot: root,
+    projectId,
+    operationId,
+    after: {
+      state: `${JSON.stringify(parsed, null, 2)}\n`,
+      manifest: `${JSON.stringify(manifest, null, 2)}\n`,
+      view: reviewView(parsed)
+    },
+    onStage: onStateStage
+  });
+}
+
+function reviewView(state: z.infer<typeof CandidateStateSchema>): string {
+  return ["# Candidate review", "", ...state.candidates.map((candidate) => [
     `## ${candidate.id} (${candidate.status})`,
     `- predicate: ${candidate.predicate}`,
     `- risk tier: ${candidate.riskTier}`,
     `- source locator: ${JSON.stringify(candidate.provenance[0]?.locator)}`,
     ...(candidate.excerpt ? [`- excerpt: ${candidate.excerpt}`] : [])
   ].join("\n")), ""].join("\n");
-  await atomicWriteProjectText({ projectRoot: root, pointer: candidatePointers.view, content: view, maxBytes: 16 * 1024 * 1024 });
 }
 
 async function readFacts(root: string, pointer: string): Promise<Fact[]> {
   try {
     const text = await readOptionalProjectText({ projectRoot: root, pointer, maxBytes: MAX_FACTS_BYTES });
     if (text === undefined) return [];
-    const facts = text.split(/\r?\n/).filter(Boolean).map((line) => FactSchema.parse(JSON.parse(line)));
+    const facts = text.split(/\r?\n/).filter(Boolean).map((line) => StrictFactSchema.parse(JSON.parse(line)));
     if (new Set(facts.map((fact) => fact.id)).size !== facts.length) throw new Error("duplicate Fact id");
     return facts;
   } catch (error) {
@@ -211,7 +255,7 @@ export class CandidateStore {
       const state = await readStateUnlocked(this.input.root, this.input.projectId);
       if (state.candidates.some((item) => item.id === parsed.id)) throw new Error(`candidate already exists: ${parsed.id}`);
       const next = [...state.candidates, parsed];
-      await writeStateUnlocked(this.input.root, { ...state, candidates: next }, this.input.projectId);
+      await writeStateUnlocked(this.input.root, { ...state, candidates: next }, this.input.projectId, stateOperationId("create", parsed.id, parsed));
       return parsed;
     });
   }
@@ -233,7 +277,7 @@ export class CandidateStore {
         if (!existing) additions.push(candidate);
         else if (canonicalJson(candidateIdentity(existing)) !== canonicalJson(candidateIdentity(candidate))) throw new Error(`candidate identity changed for ${candidate.id}`);
       }
-      if (additions.length > 0) await writeStateUnlocked(this.input.root, { ...state, candidates: [...state.candidates, ...additions] }, this.input.projectId);
+      if (additions.length > 0) await writeStateUnlocked(this.input.root, { ...state, candidates: [...state.candidates, ...additions] }, this.input.projectId, stateOperationId("bulk_sync", "candidates", additions));
       return [...state.candidates, ...additions];
     });
   }
@@ -292,7 +336,7 @@ export class CandidateStore {
         allAlreadyArchived = false;
       }
       if (state.candidates.some((candidate) => input.ids.includes(candidate.id))) {
-        await writeStateUnlocked(this.input.root, { ...state, candidates: state.candidates.filter((candidate) => !input.ids.includes(candidate.id)) }, this.input.projectId);
+        await writeStateUnlocked(this.input.root, { ...state, candidates: state.candidates.filter((candidate) => !input.ids.includes(candidate.id)) }, this.input.projectId, stateOperationId("archive", input.ids[0]!, input.ids));
       }
       return { status: allAlreadyArchived ? "already_archived" : "archived", archivePaths, auditPath };
     });
@@ -333,7 +377,13 @@ export class CandidateStore {
         before: current,
         after: next
       });
-      await writeStateUnlocked(this.input.root, { ...state, candidates: state.candidates.map((candidate) => candidate.id === id ? next : candidate), reviewEvents: [...state.reviewEvents, event] }, this.input.projectId);
+      await writeStateUnlocked(
+        this.input.root,
+        { ...state, candidates: state.candidates.map((candidate) => candidate.id === id ? next : candidate), reviewEvents: [...state.reviewEvents, event] },
+        this.input.projectId,
+        stateOperationId("review", id, event),
+        input.onStateStage
+      );
       return { object: next, event };
     });
   }
@@ -401,7 +451,13 @@ export class CandidateStore {
         });
         await input.onStage?.("fact_written_before_state");
       }
-      await writeStateUnlocked(this.input.root, { ...state, candidates: state.candidates.map((item) => item.id === id ? promoted : item) }, this.input.projectId);
+      await writeStateUnlocked(
+        this.input.root,
+        { ...state, candidates: state.candidates.map((item) => item.id === id ? promoted : item) },
+        this.input.projectId,
+        stateOperationId("promote", id, fact),
+        input.onStateStage
+      );
       return fact;
     }));
   }
