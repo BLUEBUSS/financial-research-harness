@@ -1,0 +1,476 @@
+import { createHash } from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { parse as parseYaml, stringify } from "yaml";
+import { z } from "zod";
+import { canonicalJson } from "../change/assessment-hash.js";
+import {
+  BaselineCandidateSchema,
+  BaselineSchema,
+  ClaimSchema,
+  InitialBaselineApprovalAuditSchema,
+  InitialBaselineApprovalRequestSchema,
+  PortableFileIdentifierSchema,
+  SafeRelativePathSchema,
+  type Baseline,
+  type BaselineCandidate,
+  type Claim,
+  type InitialBaselineApprovalAudit,
+  type InitialBaselineApprovalRequest
+} from "../domain/schemas.js";
+import { atomicWriteText } from "../storage/atomic-write.js";
+import { parseMarkdownObject, serializeMarkdownObject } from "../storage/markdown-object.js";
+import { ProjectManifestSchema } from "./manifest.js";
+import {
+  hashBaselineCandidate,
+  hashBaselineMarkdownObject,
+  preflightInitialBaselineApproval,
+  readCurrentProjectSnapshot,
+  withProjectStateMutex
+} from "./baseline-candidate.js";
+
+export type InitialBaselineApprovalStage =
+  | "journal_prepared"
+  | "first_claim_replaced"
+  | "baseline_written"
+  | "manifest_committed";
+
+export interface InitialBaselineApprovalResult {
+  approvalId: string;
+  audit: InitialBaselineApprovalAudit;
+  baseline: Baseline;
+  manifestPath: string;
+  journalPath: string;
+  auditPath: string;
+}
+
+const sha256Hash = z.string().regex(/^[0-9a-f]{64}$/i);
+const StrictClaimSchema = ClaimSchema.strict();
+const StrictBaselineSchema = BaselineSchema.strict();
+const StrictManifestSchema = ProjectManifestSchema.strict();
+const ClaimSnapshotSchema = z.object({
+  object: StrictClaimSchema,
+  body: z.string()
+}).strict();
+
+const ClaimJournalEntrySchema = z.object({
+  claimId: PortableFileIdentifierSchema,
+  path: SafeRelativePathSchema,
+  before: ClaimSnapshotSchema,
+  after: ClaimSnapshotSchema,
+  beforeHash: sha256Hash,
+  afterHash: sha256Hash
+}).strict();
+
+const StoredFilePlanSchema = z.object({
+  path: SafeRelativePathSchema,
+  content: z.string(),
+  hash: sha256Hash
+}).strict();
+type StoredFilePlan = z.infer<typeof StoredFilePlanSchema>;
+
+const ManifestPlanSchema = z.object({
+  path: SafeRelativePathSchema,
+  beforeContent: z.string(),
+  beforeHash: sha256Hash,
+  afterContent: z.string(),
+  afterHash: sha256Hash
+}).strict();
+
+const InitialBaselineApprovalJournalSchema = z.object({
+  kind: z.literal("initial_baseline_approval_journal"),
+  version: z.literal(1),
+  id: PortableFileIdentifierSchema,
+  status: z.enum(["prepared", "committed"]),
+  requestHash: sha256Hash,
+  planHash: sha256Hash,
+  request: InitialBaselineApprovalRequestSchema,
+  candidate: z.object({
+    id: PortableFileIdentifierSchema,
+    path: SafeRelativePathSchema,
+    hash: sha256Hash
+  }).strict(),
+  claims: z.array(ClaimJournalEntrySchema).min(1),
+  baseline: z.object({
+    object: StrictBaselineSchema,
+    objectFile: StoredFilePlanSchema,
+    summaryFile: StoredFilePlanSchema
+  }).strict(),
+  manifest: ManifestPlanSchema,
+  audit: InitialBaselineApprovalAuditSchema,
+  auditFile: StoredFilePlanSchema
+}).strict();
+
+type InitialBaselineApprovalJournal = z.infer<typeof InitialBaselineApprovalJournalSchema>;
+
+function hashText(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function hashRequest(request: InitialBaselineApprovalRequest): string {
+  return createHash("sha256").update(canonicalJson(request), "utf8").digest("hex");
+}
+
+function planSnapshot(journal: InitialBaselineApprovalJournal): unknown {
+  const { status: _status, planHash: _planHash, ...snapshot } = journal;
+  return snapshot;
+}
+
+function planHash(journal: InitialBaselineApprovalJournal): string {
+  return createHash("sha256").update(canonicalJson(planSnapshot(journal)), "utf8").digest("hex");
+}
+
+async function readOptionalText(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function absolute(projectRoot: string, relativePath: string): string {
+  SafeRelativePathSchema.parse(relativePath);
+  return join(projectRoot, relativePath);
+}
+
+function parseStrictManifest(content: string) {
+  return StrictManifestSchema.parse(parseYaml(content));
+}
+
+function assertExactFileState(content: string | undefined, expected: StoredFilePlan): "missing" | "exact" {
+  if (content === undefined) return "missing";
+  if (hashText(content) !== expected.hash || content !== expected.content) {
+    throw new Error(`unexpected recovery state for ${expected.path}`);
+  }
+  return "exact";
+}
+
+function assertJournalIntegrity(journalInput: unknown): InitialBaselineApprovalJournal {
+  const journal = InitialBaselineApprovalJournalSchema.parse(journalInput);
+  if (journal.planHash !== planHash(journal)) throw new Error("initial baseline approval journal hash is invalid or tampered");
+  if (journal.requestHash !== hashRequest(journal.request)) throw new Error("initial baseline approval journal request hash is invalid");
+  if (journal.id !== `initial_baseline_${journal.requestHash}`) throw new Error("initial baseline approval journal identity is invalid");
+  if (journal.candidate.hash !== journal.request.expectedCandidateHash) throw new Error("initial baseline approval journal candidate hash is inconsistent");
+  return journal;
+}
+
+function claimSnapshotFromText(content: string): { object: Claim; body: string } {
+  const parsed = parseMarkdownObject(content, StrictClaimSchema);
+  return ClaimSnapshotSchema.parse(parsed);
+}
+
+async function validateJournalProjectState(projectRoot: string, journal: InitialBaselineApprovalJournal): Promise<{
+  claimStates: Map<string, "before" | "after">;
+  baselineObjectState: "missing" | "exact";
+  baselineSummaryState: "missing" | "exact";
+  auditState: "missing" | "exact";
+  manifestState: "before" | "after";
+}> {
+  const candidateText = await readFile(absolute(projectRoot, journal.candidate.path), "utf8");
+  const candidate = BaselineCandidateSchema.parse(JSON.parse(candidateText));
+  if (candidate.id !== journal.candidate.id || candidate.candidateHash !== journal.candidate.hash || hashBaselineCandidate(candidate) !== journal.candidate.hash) {
+    throw new Error("stale recovery state: baseline candidate changed");
+  }
+
+  const current = await readCurrentProjectSnapshot(projectRoot);
+  if (current.projectId !== journal.request.projectId || current.projectId !== candidate.projectId) {
+    throw new Error("stale recovery state: project identity changed");
+  }
+  const nonClaimCandidateState = {
+    factIds: candidate.factIds,
+    relationshipIds: candidate.relationshipIds,
+    watchpointIds: candidate.watchpointIds,
+    facts: candidate.contentBindings.facts,
+    relationships: candidate.contentBindings.relationships,
+    watchpoints: candidate.contentBindings.watchpoints
+  };
+  const nonClaimCurrentState = {
+    factIds: current.factIds,
+    relationshipIds: current.relationshipIds,
+    watchpointIds: current.watchpointIds,
+    facts: current.contentBindings.facts,
+    relationships: current.contentBindings.relationships,
+    watchpoints: current.contentBindings.watchpoints
+  };
+  if (canonicalJson(nonClaimCurrentState) !== canonicalJson(nonClaimCandidateState)) {
+    throw new Error("stale recovery state: current Fact, Relationship, or Watchpoint snapshot changed");
+  }
+
+  const expectedClaimIds = journal.claims.map((entry) => entry.claimId).sort();
+  if (canonicalJson(Object.keys(current.claimVersions).sort()) !== canonicalJson(expectedClaimIds)) {
+    throw new Error("unexpected recovery state: current Claim set changed");
+  }
+  const claimStates = new Map<string, "before" | "after">();
+  for (const entry of journal.claims) {
+    const content = await readFile(absolute(projectRoot, entry.path), "utf8");
+    const snapshot = claimSnapshotFromText(content);
+    if (snapshot.object.id !== entry.claimId) throw new Error(`unexpected recovery Claim identity for ${entry.claimId}`);
+    const hash = hashBaselineMarkdownObject(snapshot);
+    if (hash === entry.beforeHash) claimStates.set(entry.claimId, "before");
+    else if (hash === entry.afterHash) claimStates.set(entry.claimId, "after");
+    else throw new Error(`unexpected recovery Claim hash for ${entry.claimId}`);
+  }
+
+  const baselineObjectState = assertExactFileState(
+    await readOptionalText(absolute(projectRoot, journal.baseline.objectFile.path)),
+    journal.baseline.objectFile
+  );
+  const baselineSummaryState = assertExactFileState(
+    await readOptionalText(absolute(projectRoot, journal.baseline.summaryFile.path)),
+    journal.baseline.summaryFile
+  );
+  const auditState = assertExactFileState(
+    await readOptionalText(absolute(projectRoot, journal.auditFile.path)),
+    journal.auditFile
+  );
+  if (baselineSummaryState === "exact" && baselineObjectState !== "exact") {
+    throw new Error("unexpected recovery state: Baseline summary exists without its object");
+  }
+  if (auditState === "exact" && (baselineObjectState !== "exact" || baselineSummaryState !== "exact")) {
+    throw new Error("unexpected recovery state: approval audit exists before complete Baseline persistence");
+  }
+  if (baselineObjectState === "exact" && [...claimStates.values()].some((state) => state !== "after")) {
+    throw new Error("unexpected recovery state: Baseline exists before all Claims are active");
+  }
+
+  const manifestContent = await readFile(absolute(projectRoot, journal.manifest.path), "utf8");
+  parseStrictManifest(manifestContent);
+  const manifestHash = hashText(manifestContent);
+  const manifestState = manifestHash === journal.manifest.beforeHash && manifestContent === journal.manifest.beforeContent
+    ? "before"
+    : manifestHash === journal.manifest.afterHash && manifestContent === journal.manifest.afterContent
+      ? "after"
+      : undefined;
+  if (!manifestState) throw new Error("unexpected recovery state: manifest does not match journal before/after hash");
+  if (manifestState === "after" && (
+    [...claimStates.values()].some((state) => state !== "after")
+    || baselineObjectState !== "exact"
+    || baselineSummaryState !== "exact"
+    || auditState !== "exact"
+  )) {
+    throw new Error("unexpected recovery state: accepted Baseline pointer precedes durable approval state");
+  }
+  if (journal.status === "committed" && manifestState !== "after") {
+    throw new Error("unexpected recovery state: committed journal has no accepted Baseline pointer");
+  }
+
+  return { claimStates, baselineObjectState, baselineSummaryState, auditState, manifestState };
+}
+
+async function writePlannedFile(projectRoot: string, plan: StoredFilePlan): Promise<void> {
+  const path = absolute(projectRoot, plan.path);
+  await mkdir(dirname(path), { recursive: true });
+  await atomicWriteText(path, plan.content);
+}
+
+async function recoverForward(
+  projectRoot: string,
+  journalPath: string,
+  journal: InitialBaselineApprovalJournal,
+  onStage?: (stage: InitialBaselineApprovalStage, context: { journalPath: string }) => Promise<void>
+): Promise<InitialBaselineApprovalResult> {
+  const state = await validateJournalProjectState(projectRoot, journal);
+  if (journal.status === "committed") return resultFromJournal(projectRoot, journalPath, journal);
+
+  for (let index = 0; index < journal.claims.length; index += 1) {
+    const entry = journal.claims[index];
+    if (state.claimStates.get(entry.claimId) === "before") {
+      await atomicWriteText(absolute(projectRoot, entry.path), serializeMarkdownObject(entry.after.object, entry.after.body));
+    }
+    if (index === 0) await onStage?.("first_claim_replaced", { journalPath });
+  }
+
+  if (state.baselineObjectState === "missing") await writePlannedFile(projectRoot, journal.baseline.objectFile);
+  if (state.baselineSummaryState === "missing") await writePlannedFile(projectRoot, journal.baseline.summaryFile);
+  await onStage?.("baseline_written", { journalPath });
+  if (state.auditState === "missing") await writePlannedFile(projectRoot, journal.auditFile);
+  if (state.manifestState === "before") {
+    await atomicWriteText(absolute(projectRoot, journal.manifest.path), journal.manifest.afterContent);
+  }
+  await onStage?.("manifest_committed", { journalPath });
+
+  const committed = InitialBaselineApprovalJournalSchema.parse({ ...journal, status: "committed" });
+  if (committed.planHash !== planHash(committed)) throw new Error("committed journal plan hash changed unexpectedly");
+  await atomicWriteText(journalPath, `${JSON.stringify(committed, null, 2)}\n`);
+  return resultFromJournal(projectRoot, journalPath, committed);
+}
+
+function resultFromJournal(
+  projectRoot: string,
+  journalPath: string,
+  journal: InitialBaselineApprovalJournal
+): InitialBaselineApprovalResult {
+  return {
+    approvalId: journal.id,
+    audit: journal.audit,
+    baseline: journal.baseline.object,
+    manifestPath: absolute(projectRoot, journal.manifest.path),
+    journalPath,
+    auditPath: absolute(projectRoot, journal.auditFile.path)
+  };
+}
+
+function buildPreparedJournal(input: {
+  candidate: BaselineCandidate;
+  request: InitialBaselineApprovalRequest;
+  claims: Array<{ object: Claim; body: string }>;
+  manifestContent: string;
+  approvedAt: string;
+}): InitialBaselineApprovalJournal {
+  const requestHash = hashRequest(input.request);
+  const id = PortableFileIdentifierSchema.parse(`initial_baseline_${requestHash}`);
+  const claims = [...input.claims].sort((left, right) => left.object.id.localeCompare(right.object.id)).map((before) => {
+    if (before.object.status !== "draft") throw new Error(`Claim ${before.object.id} must be draft for initial baseline approval`);
+    const after = ClaimSnapshotSchema.parse({
+      object: {
+        ...before.object,
+        status: "active",
+        version: before.object.version + 1,
+        userConfirmedAt: input.approvedAt,
+        updatedAt: input.approvedAt
+      },
+      body: before.body
+    });
+    return ClaimJournalEntrySchema.parse({
+      claimId: before.object.id,
+      path: `research/claims/${before.object.id}.md`,
+      before,
+      after,
+      beforeHash: hashBaselineMarkdownObject(before),
+      afterHash: hashBaselineMarkdownObject(after)
+    });
+  });
+  const claimVersions = Object.fromEntries(claims.map((entry) => [entry.claimId, entry.after.object.version]));
+  const baseline = StrictBaselineSchema.parse({
+    id: input.candidate.id,
+    projectId: input.candidate.projectId,
+    acceptedAt: input.approvedAt,
+    claimVersions,
+    factIds: input.candidate.factIds,
+    relationshipIds: input.candidate.relationshipIds,
+    watchpointIds: input.candidate.watchpointIds
+  });
+  const baselineObjectContent = `${JSON.stringify(baseline, null, 2)}\n`;
+  const baselineSummaryContent = `# Accepted baseline\n\nApproved from candidate ${input.candidate.id}.\n\nClaims: ${claims.length}\nFacts: ${baseline.factIds.length}\nRelationships: ${baseline.relationshipIds.length}\nWatchpoints: ${baseline.watchpointIds.length}\n`;
+  const audit = InitialBaselineApprovalAuditSchema.parse({
+    kind: "initial_baseline_approval_audit",
+    id,
+    projectId: input.candidate.projectId,
+    candidateId: input.candidate.id,
+    candidateHash: input.candidate.candidateHash,
+    claimTransitions: claims.map((entry) => ({
+      claimId: entry.claimId,
+      beforeVersion: entry.before.object.version,
+      afterVersion: entry.after.object.version,
+      beforeStatus: "draft",
+      afterStatus: "active",
+      beforeHash: entry.beforeHash,
+      afterHash: entry.afterHash,
+      beforeEvidenceStrength: entry.before.object.evidenceStrength,
+      afterEvidenceStrength: entry.after.object.evidenceStrength
+    })),
+    reviewer: input.request.reviewer,
+    reason: input.request.reason,
+    approvedAt: input.approvedAt
+  });
+  const auditContent = `${JSON.stringify(audit, null, 2)}\n`;
+  const manifest = parseStrictManifest(input.manifestContent);
+  if (manifest.id !== input.candidate.projectId) throw new Error("initial baseline approval project does not match manifest");
+  if (manifest.acceptedBaselineId) throw new Error("project already has an accepted Baseline");
+  const manifestAfter = StrictManifestSchema.parse({
+    ...manifest,
+    acceptedBaselineId: baseline.id,
+    updatedAt: input.approvedAt
+  });
+  const manifestAfterContent = stringify(manifestAfter);
+  const provisional = {
+    kind: "initial_baseline_approval_journal" as const,
+    version: 1 as const,
+    id,
+    status: "prepared" as const,
+    requestHash,
+    planHash: "0".repeat(64),
+    request: input.request,
+    candidate: {
+      id: input.candidate.id,
+      path: input.candidate.candidatePath,
+      hash: input.candidate.candidateHash
+    },
+    claims,
+    baseline: {
+      object: baseline,
+      objectFile: {
+        path: `.research/baselines/${baseline.id}.json`,
+        content: baselineObjectContent,
+        hash: hashText(baselineObjectContent)
+      },
+      summaryFile: {
+        path: `research/baselines/${baseline.id}.md`,
+        content: baselineSummaryContent,
+        hash: hashText(baselineSummaryContent)
+      }
+    },
+    manifest: {
+      path: "research-project.yaml",
+      beforeContent: input.manifestContent,
+      beforeHash: hashText(input.manifestContent),
+      afterContent: manifestAfterContent,
+      afterHash: hashText(manifestAfterContent)
+    },
+    audit,
+    auditFile: {
+      path: `.research/initial-baseline-approvals/audits/${id}.json`,
+      content: auditContent,
+      hash: hashText(auditContent)
+    }
+  };
+  const parsed = InitialBaselineApprovalJournalSchema.parse(provisional);
+  return InitialBaselineApprovalJournalSchema.parse({ ...parsed, planHash: planHash(parsed) });
+}
+
+export async function approveInitialBaseline(input: {
+  projectRoot: string;
+  candidateId: string;
+  request: unknown;
+  now?: string;
+  onStage?: (
+    stage: InitialBaselineApprovalStage,
+    context: { journalPath: string }
+  ) => Promise<void>;
+}): Promise<InitialBaselineApprovalResult> {
+  return withProjectStateMutex(input.projectRoot, async () => {
+    const candidateId = PortableFileIdentifierSchema.parse(input.candidateId);
+    const request = InitialBaselineApprovalRequestSchema.parse(input.request);
+    const requestHash = hashRequest(request);
+    const approvalId = PortableFileIdentifierSchema.parse(`initial_baseline_${requestHash}`);
+    const journalPath = join(input.projectRoot, ".research", "initial-baseline-approvals", "journals", `${approvalId}.json`);
+    const existingJournalText = await readOptionalText(journalPath);
+    if (existingJournalText !== undefined) {
+      const journal = assertJournalIntegrity(JSON.parse(existingJournalText));
+      if (journal.requestHash !== requestHash || canonicalJson(journal.request) !== canonicalJson(request) || journal.candidate.id !== candidateId) {
+        throw new Error("initial baseline approval request does not match the existing recovery journal");
+      }
+      return recoverForward(input.projectRoot, journalPath, journal, input.onStage);
+    }
+
+    const preflight = await preflightInitialBaselineApproval({
+      projectRoot: input.projectRoot,
+      candidateId,
+      request
+    });
+    const manifestPath = join(input.projectRoot, "research-project.yaml");
+    const manifestContent = await readFile(manifestPath, "utf8");
+    const journal = buildPreparedJournal({
+      candidate: preflight.candidate,
+      request: preflight.request,
+      claims: preflight.claims,
+      manifestContent,
+      approvedAt: input.now ?? new Date().toISOString()
+    });
+    await mkdir(dirname(journalPath), { recursive: true });
+    await atomicWriteText(journalPath, `${JSON.stringify(journal, null, 2)}\n`);
+    await input.onStage?.("journal_prepared", { journalPath });
+    return recoverForward(input.projectRoot, journalPath, journal, input.onStage);
+  });
+}

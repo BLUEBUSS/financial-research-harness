@@ -4,14 +4,14 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CandidateStore } from "../../src/candidates/candidate-store.js";
 import { readExtractionProfile } from "../../src/candidates/extraction-profile.js";
-import { ClaimSchema, ResearchChangeSchema, SourceDocumentSchema } from "../../src/domain/schemas.js";
+import { BaselineCandidateSchema, ClaimSchema, ResearchChangeSchema, SourceDocumentSchema } from "../../src/domain/schemas.js";
 import { SourcePackSchema } from "../../src/ingestion/source-pack.js";
 import { assembleContext } from "../../src/context/assemble-context.js";
 import { readParsedArtifacts } from "../../src/parsing/artifact-store.js";
 import { parseMarkdownObject } from "../../src/storage/markdown-object.js";
 import { MarkdownObjectStore } from "../../src/storage/object-store.js";
 import { parseManifest } from "../../src/project/manifest.js";
-import { promoteBaselineCandidate } from "../../src/project/baseline-candidate.js";
+import { approveInitialBaseline } from "../../src/project/initial-baseline-approval.js";
 import { ProposalStore } from "../../src/proposal/proposal-store.js";
 import { bootstrapProject } from "../../src/dogfood/bootstrap.js";
 import { readDogfoodCheckpoint, runDogfood } from "../../src/dogfood/run.js";
@@ -50,6 +50,34 @@ async function promotePending(root: string, reviewer: string): Promise<void> {
     const reviewed = await store.review(candidate.id, { action, reviewer, reason: `offline fixture decision ${action}`, expectedVersion: candidate.version, expectedHash: store.hash(candidate), ...(action === "modify" ? { replacement: { value: candidate.value, excerpt: candidate.excerpt } } : {}) });
     if (action !== "reject" && action !== "defer") await store.promote(candidate.id, { sourceDocument: SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", candidate.provenance[0]!.sourceDocumentId, "metadata.json"), "utf8"))), expectedSubjectEntityId: reviewed.object.subjectEntityId! });
   }
+}
+
+async function approveDogfoodBaseline(root: string, now: string): Promise<void> {
+  const candidate = BaselineCandidateSchema.parse(JSON.parse(await readFile(join(root, ".research", "baseline-candidates", "candidate_project_nvda.json"), "utf8")));
+  const claimStore = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
+  const claimApprovals = await Promise.all(Object.keys(candidate.claimVersions).sort().map(async (claimId) => {
+    const claim = (await claimStore.read(claimId)).object;
+    return {
+      claimId,
+      expectedVersion: candidate.claimVersions[claimId]!,
+      expectedClaimHash: candidate.contentBindings.claims[claimId]!,
+      expectedEvidenceStrength: claim.evidenceStrength
+    };
+  }));
+  await approveInitialBaseline({
+    projectRoot: root,
+    candidateId: candidate.id,
+    request: {
+      kind: "initial_baseline_approval_request",
+      projectId: candidate.projectId,
+      candidateId: candidate.id,
+      expectedCandidateHash: candidate.candidateHash,
+      claimApprovals,
+      reviewer: "offline_fixture_reviewer",
+      reason: "Activate the complete synthetic initial hypothesis set."
+    },
+    now
+  });
 }
 
 async function resolveCandidateLocator(root: string, candidate: import("../../src/domain/schemas.js").FactCandidate): Promise<boolean> {
@@ -106,7 +134,7 @@ describe("parser-first offline dogfood", () => {
       expect(afterFacts.status).toBe("baseline_awaiting_user_promotion");
       expect(afterFacts.factCount).toBeGreaterThanOrEqual(8);
       expect(afterFacts.acceptedBaselineId).toBeUndefined();
-      await promoteBaselineCandidate({ projectRoot: root, candidateId: "candidate_project_nvda", now: "2026-09-01T00:02:00Z" });
+      await approveDogfoodBaseline(root, "2026-09-01T00:02:00Z");
       expect(parseManifest(await readFile(join(root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe("candidate_project_nvda");
 
       const update = await runDogfood({ projectRoot: root, window: "update", sourcePack: pack, profile, fetcher, pdfLoader, now: "2026-09-01T00:03:00Z" });

@@ -8,9 +8,10 @@ import { canonicalJson } from "../change/assessment-hash.js";
 import { CandidateStore } from "../candidates/candidate-store.js";
 import { ExtractionProfileSchema } from "../candidates/extraction-profile.js";
 import { SourcePackSchema } from "../ingestion/source-pack.js";
-import { FactSchema } from "../domain/schemas.js";
+import { BaselineCandidateSchema, ClaimSchema, FactSchema } from "../domain/schemas.js";
 import { readParsedArtifacts } from "../parsing/artifact-store.js";
-import { promoteBaselineCandidate } from "../project/baseline-candidate.js";
+import { approveInitialBaseline } from "../project/initial-baseline-approval.js";
+import { MarkdownObjectStore } from "../storage/object-store.js";
 import { bootstrapProject } from "./bootstrap.js";
 import { runDogfood, readDogfoodCheckpoint } from "./run.js";
 
@@ -46,6 +47,34 @@ async function bootstrapOffline(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "dogfood-run-"));
   await bootstrapProject({ projectRoot: root, templateRoot, now: "2026-08-31T00:00:00Z" });
   return root;
+}
+
+async function approveDogfoodBaseline(root: string, now: string): Promise<void> {
+  const candidate = BaselineCandidateSchema.parse(JSON.parse(await readFile(join(root, ".research", "baseline-candidates", "candidate_project_nvda.json"), "utf8")));
+  const claimStore = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
+  const claimApprovals = await Promise.all(Object.keys(candidate.claimVersions).sort().map(async (claimId) => {
+    const claim = (await claimStore.read(claimId)).object;
+    return {
+      claimId,
+      expectedVersion: candidate.claimVersions[claimId]!,
+      expectedClaimHash: candidate.contentBindings.claims[claimId]!,
+      expectedEvidenceStrength: claim.evidenceStrength
+    };
+  }));
+  await approveInitialBaseline({
+    projectRoot: root,
+    candidateId: candidate.id,
+    request: {
+      kind: "initial_baseline_approval_request",
+      projectId: candidate.projectId,
+      candidateId: candidate.id,
+      expectedCandidateHash: candidate.candidateHash,
+      claimApprovals,
+      reviewer: "offline_fixture_reviewer",
+      reason: "Activate the complete synthetic initial hypothesis set."
+    },
+    now
+  });
 }
 
 describe("offline dogfood orchestration", () => {
@@ -130,7 +159,7 @@ describe("offline dogfood orchestration", () => {
       expect(baseline.status).toBe("baseline_awaiting_user_promotion");
       expect(baseline.acceptedBaselineId).toBeUndefined();
       await expect(access(join(root, ".research", "baseline-candidates", "candidate_project_nvda.json"))).resolves.toBeUndefined();
-      await promoteBaselineCandidate({ projectRoot: root, candidateId: "candidate_project_nvda", now: "2026-08-31T03:00:00Z" });
+      await approveDogfoodBaseline(root, "2026-08-31T03:00:00Z");
       const updateFirst = await runDogfood({ projectRoot: root, window: "update", sourcePack: pack, profile, fetcher, now: "2026-08-31T04:00:00Z" });
       expect(updateFirst.status).toBe("update_pending_review");
       const updateCandidates = await store.list("pending_review");
@@ -179,7 +208,7 @@ describe("offline dogfood orchestration", () => {
         await store.promote(item.id, { sourceDocument: JSON.parse(await readFile(join(root, "extracted", "documents", item.provenance[0]!.sourceDocumentId, "metadata.json"), "utf8")), expectedSubjectEntityId: reviewed.object.subjectEntityId! });
       }
       await runDogfood({ projectRoot: root, window: "baseline", sourcePack: pack, profile, fetcher, now: "2026-08-31T01:00:00Z" });
-      await promoteBaselineCandidate({ projectRoot: root, candidateId: "candidate_project_nvda", now: "2026-08-31T02:00:00Z" });
+      await approveDogfoodBaseline(root, "2026-08-31T02:00:00Z");
       const pending = await runDogfood({ projectRoot: root, window: "update", sourcePack: pack, profile, fetcher, now: "2026-08-31T03:00:00Z" });
       expect(pending.status).toBe("update_pending_review");
       for (const item of await store.list("pending_review")) {

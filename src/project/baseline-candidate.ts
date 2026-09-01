@@ -155,7 +155,7 @@ async function readObjectBindings<T extends { id: string }>(
   return { ids: ids.sort(), bindings };
 }
 
-interface CurrentProjectSnapshot {
+export interface CurrentProjectSnapshot {
   projectId: string;
   claimVersions: Record<string, number>;
   factIds: string[];
@@ -165,7 +165,7 @@ interface CurrentProjectSnapshot {
   claims: Array<{ object: ReturnType<typeof StrictClaimBindingSchema.parse>; body: string }>;
 }
 
-async function readCurrentProjectSnapshot(projectRoot: string): Promise<CurrentProjectSnapshot> {
+export async function readCurrentProjectSnapshot(projectRoot: string): Promise<CurrentProjectSnapshot> {
   const manifest = parseManifest(await readFile(join(projectRoot, "research-project.yaml"), "utf8"));
   const claimsRoot = join(projectRoot, "research", "claims");
   const claimEntries = await readDirectoryOrEmpty(claimsRoot);

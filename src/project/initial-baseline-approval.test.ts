@@ -1,11 +1,14 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ClaimSchema,
+  FactSchema,
   InitialBaselineApprovalAuditSchema,
   InitialBaselineApprovalRequestSchema,
+  RelationshipSchema,
+  WatchpointSchema,
   type Claim,
   type BaselineCandidate,
   type InitialBaselineApprovalRequest
@@ -18,19 +21,27 @@ import {
 } from "./baseline-candidate.js";
 import { initializeProject } from "./initialize.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
+import { BaselineStore } from "../storage/baseline-store.js";
+import { parseManifest } from "./manifest.js";
+import { approveInitialBaseline, type InitialBaselineApprovalStage } from "./initial-baseline-approval.js";
 
 const claims: Claim[] = [
   {
     id: "claim_demand",
     title: "Demand",
     statement: "Demand remains durable.",
+    horizon: "3 years",
     status: "draft",
     evidenceStrength: "insufficient",
+    userConviction: "medium",
+    convictionReason: "Initial working hypothesis.",
     evidenceLinks: [],
+    counterEvidence: ["Customer budgets may slow."],
     risks: [],
     catalysts: [],
     invalidationConditions: [],
     openQuestions: [],
+    challengeStatus: "recommended",
     version: 1,
     updatedAt: "2026-09-01T00:00:00Z"
   },
@@ -113,6 +124,54 @@ async function createPreflightProject() {
   for (const snapshot of claimSnapshots) await store.write(snapshot.object, snapshot.body);
   const built = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-09-01T01:00:00Z" });
   return { root, store, candidate: built, request: request({}, built) };
+}
+
+async function createApprovalProject() {
+  const project = await createPreflightProject();
+  const fact = FactSchema.parse({
+    id: "fact_revenue",
+    subjectEntityId: "entity_acme",
+    predicate: "revenue",
+    value: "SOURCE_BODY_SENTINEL_MUST_NOT_ENTER_APPROVAL_RECORDS",
+    unit: "USD",
+    period: "FY2026",
+    sourceDocumentId: "source_primary",
+    sourceLocator: "xbrl:Revenue:context_1:1",
+    extractionStatus: "reviewed"
+  });
+  await mkdir(join(project.root, "extracted", "documents", "source_primary"), { recursive: true });
+  await writeFile(join(project.root, "extracted", "documents", "source_primary", "facts.jsonl"), `${JSON.stringify(fact)}\n`, "utf8");
+  const relationshipStore = new MarkdownObjectStore({ root: project.root, directory: "research/relationships", schema: RelationshipSchema });
+  await relationshipStore.write({
+    id: "relationship_customer",
+    fromEntityId: "entity_acme",
+    toEntityId: "entity_customer",
+    type: "customer",
+    status: "primary_verified",
+    evidenceLinks: []
+  }, "# Customer relationship\n");
+  const watchpointStore = new MarkdownObjectStore({ root: project.root, directory: "research/watchpoints", schema: WatchpointSchema });
+  await watchpointStore.write({
+    id: "watchpoint_demand",
+    title: "Demand",
+    description: "Monitor demand.",
+    relatedClaimIds: ["claim_demand"],
+    kind: "monitor",
+    match: { entityIds: ["entity_acme"] },
+    status: "active"
+  }, "# Demand watchpoint\n");
+  const built = await buildBaselineCandidate({ projectRoot: project.root, candidateId: "candidate_approval", now: "2026-09-01T01:30:00Z" });
+  return { ...project, candidate: built, request: request({}, built) };
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 describe("initial baseline approval contracts", () => {
@@ -258,5 +317,233 @@ describe("initial baseline approval contracts", () => {
     const base = hashBaselineCandidate(candidateSnapshot);
     expect(() => hashBaselineCandidate({ ...candidateSnapshot, approvedAt: "2026-09-01T02:00:00Z" })).toThrow(/unrecognized|unknown|strict/i);
     expect(hashBaselineCandidate(candidate)).toBe(base);
+  });
+});
+
+describe("recoverable initial baseline approval", () => {
+  it("activates the exact draft Claim set once and commits a post-activation accepted Baseline", async () => {
+    const project = await createApprovalProject();
+    try {
+      const before = await Promise.all(claims.map((claim) => project.store.read(claim.id)));
+      const result = await approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T02:00:00Z"
+      });
+
+      const after = await Promise.all(claims.map((claim) => project.store.read(claim.id)));
+      for (let index = 0; index < before.length; index += 1) {
+        expect(after[index].object).toEqual({
+          ...before[index].object,
+          status: "active",
+          version: before[index].object.version + 1,
+          userConfirmedAt: "2026-09-01T02:00:00Z",
+          updatedAt: "2026-09-01T02:00:00Z"
+        });
+        expect(after[index].body).toBe(before[index].body);
+      }
+      expect(result.audit).toMatchObject({
+        id: result.approvalId,
+        candidateHash: project.candidate.candidateHash,
+        reviewer: "project_owner",
+        reason: project.request.reason,
+        approvedAt: "2026-09-01T02:00:00Z"
+      });
+      expect(result.audit.claimTransitions).toHaveLength(2);
+      expect(result.audit.claimTransitions.every((transition) => transition.beforeStatus === "draft" && transition.afterStatus === "active")).toBe(true);
+      expect(result.audit.claimTransitions.every((transition) => transition.afterVersion === transition.beforeVersion + 1)).toBe(true);
+      expect(result.audit.claimTransitions.every((transition) => transition.beforeHash !== transition.afterHash)).toBe(true);
+      expect(result.audit.claimTransitions.every((transition) => transition.beforeEvidenceStrength === transition.afterEvidenceStrength)).toBe(true);
+
+      const accepted = await new BaselineStore({ root: project.root }).read(project.candidate.id);
+      expect(accepted.object).toEqual(result.baseline);
+      expect(accepted.object.claimVersions).toEqual({ claim_demand: 2, claim_supply: 3 });
+      expect(accepted.object.factIds).toEqual(["fact_revenue"]);
+      expect(accepted.object.relationshipIds).toEqual(["relationship_customer"]);
+      expect(accepted.object.watchpointIds).toEqual(["watchpoint_demand"]);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(project.candidate.id);
+      const journalText = await readFile(result.journalPath, "utf8");
+      const auditText = await readFile(result.auditPath, "utf8");
+      expect(JSON.parse(journalText)).toMatchObject({ status: "committed" });
+      expect(InitialBaselineApprovalAuditSchema.parse(JSON.parse(auditText))).toEqual(result.audit);
+      expect(`${journalText}\n${auditText}`).not.toMatch(/SOURCE_BODY_SENTINEL|User-Agent|FRH_SEC_USER_AGENT/i);
+      expect(await readFile(join(project.root, "research", "baselines", `${project.candidate.id}.md`), "utf8")).not.toMatch(/Demand remains durable|User-Agent|source body/i);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for non-draft Claims, an existing accepted Baseline, and unknown persisted fields", async () => {
+    const cases: Array<{
+      mutate: (project: Awaited<ReturnType<typeof createApprovalProject>>) => Promise<void>;
+      expectedPointer?: string;
+    }> = [
+      { mutate: async (project) => {
+        const snapshot = await project.store.read("claim_demand");
+        await project.store.write({ ...snapshot.object, status: "active" }, snapshot.body);
+      } },
+      { mutate: async (project) => {
+        const path = join(project.root, "research-project.yaml");
+        await writeFile(path, `${await readFile(path, "utf8")}acceptedBaselineId: baseline_existing\n`, "utf8");
+      }, expectedPointer: "baseline_existing" },
+      { mutate: async (project) => {
+        const path = project.store.pathFor("claim_demand");
+        const content = await readFile(path, "utf8");
+        await writeFile(path, content.replace("status: draft", "unknownPersistedField: forbidden\nstatus: draft"), "utf8");
+      } }
+    ];
+
+    for (const testCase of cases) {
+      const project = await createApprovalProject();
+      try {
+        await testCase.mutate(project);
+        await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" })).rejects.toThrow(/draft|accepted|unknown|unrecognized|stale|binding/i);
+        expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(testCase.expectedPointer);
+      } finally {
+        await rm(project.root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("rejects stale Fact, Relationship, Watchpoint, project, and candidate state before writing a journal", async () => {
+    const mutations: Array<(project: Awaited<ReturnType<typeof createApprovalProject>>) => Promise<InitialBaselineApprovalRequest>> = [
+      async (project) => {
+        const path = join(project.root, "extracted", "documents", "source_primary", "facts.jsonl");
+        const fact = JSON.parse((await readFile(path, "utf8")).trim());
+        await writeFile(path, `${JSON.stringify({ ...fact, value: "101" })}\n`, "utf8");
+        return project.request;
+      },
+      async (project) => {
+        const store = new MarkdownObjectStore({ root: project.root, directory: "research/relationships", schema: RelationshipSchema });
+        const current = await store.read("relationship_customer");
+        await store.write({ ...current.object, status: "disputed" }, current.body);
+        return project.request;
+      },
+      async (project) => {
+        const store = new MarkdownObjectStore({ root: project.root, directory: "research/watchpoints", schema: WatchpointSchema });
+        const current = await store.read("watchpoint_demand");
+        await store.write({ ...current.object, description: "Changed." }, current.body);
+        return project.request;
+      },
+      async (project) => ({ ...project.request, projectId: "project_other" }),
+      async (project) => ({ ...project.request, expectedCandidateHash: "a".repeat(64) })
+    ];
+
+    for (const mutate of mutations) {
+      const project = await createApprovalProject();
+      try {
+        const mutatedRequest = await mutate(project);
+        await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: mutatedRequest, now: "2026-09-01T02:00:00Z" })).rejects.toThrow(/stale|project|candidate|content|snapshot|binding/i);
+        expect(await pathExists(join(project.root, ".research", "initial-baseline-approvals"))).toBe(false);
+      } finally {
+        await rm(project.root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  for (const stage of ["journal_prepared", "first_claim_replaced", "baseline_written", "manifest_committed"] as const satisfies readonly InitialBaselineApprovalStage[]) {
+    it(`recovers deterministically after interruption at ${stage} without double activation`, async () => {
+      const project = await createApprovalProject();
+      let interrupted = false;
+      try {
+        await expect(approveInitialBaseline({
+          projectRoot: project.root,
+          candidateId: project.candidate.id,
+          request: project.request,
+          now: "2026-09-01T02:00:00Z",
+          onStage: async (observed) => {
+            if (!interrupted && observed === stage) {
+              interrupted = true;
+              throw new Error(`simulated interruption after ${stage}`);
+            }
+          }
+        })).rejects.toThrow(`simulated interruption after ${stage}`);
+
+        const manifestAfterFailure = parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8"));
+        if (stage !== "manifest_committed") expect(manifestAfterFailure.acceptedBaselineId).toBeUndefined();
+        const recovered = await approveInitialBaseline({
+          projectRoot: project.root,
+          candidateId: project.candidate.id,
+          request: project.request,
+          now: "2026-09-01T05:00:00Z"
+        });
+        expect(recovered.audit.approvedAt).toBe("2026-09-01T02:00:00Z");
+        expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(project.candidate.id);
+        expect((await project.store.read("claim_demand")).object.version).toBe(2);
+        expect((await project.store.read("claim_supply")).object.version).toBe(3);
+        expect(JSON.parse(await readFile(recovered.journalPath, "utf8"))).toMatchObject({ status: "committed" });
+      } finally {
+        await rm(project.root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("fails closed when recovery encounters a Claim state outside journal before/after hashes", async () => {
+    const project = await createApprovalProject();
+    try {
+      let resultJournalPath = "";
+      await expect(approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T02:00:00Z",
+        onStage: async (stage, context) => {
+          resultJournalPath = context.journalPath;
+          if (stage === "first_claim_replaced") throw new Error("simulated interruption");
+        }
+      })).rejects.toThrow("simulated interruption");
+      const supply = await project.store.read("claim_supply");
+      await project.store.write({ ...supply.object, statement: "Unexpected recovery mutation." }, supply.body);
+
+      await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T03:00:00Z" })).rejects.toThrow(/unexpected|hash|recovery|state/i);
+      expect(JSON.parse(await readFile(resultJournalPath, "utf8"))).toMatchObject({ status: "prepared" });
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on a tampered prepared journal", async () => {
+    const project = await createApprovalProject();
+    let journalPath = "";
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T02:00:00Z",
+        onStage: async (stage, context) => {
+          journalPath = context.journalPath;
+          if (stage === "journal_prepared") throw new Error("simulated interruption");
+        }
+      })).rejects.toThrow("simulated interruption");
+      const journal = JSON.parse(await readFile(journalPath, "utf8"));
+      journal.audit.reason = "tampered";
+      await writeFile(journalPath, `${JSON.stringify(journal, null, 2)}\n`, "utf8");
+
+      await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T03:00:00Z" })).rejects.toThrow(/journal|hash|tamper/i);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("is idempotent for repeated and concurrent identical requests", async () => {
+    const project = await createApprovalProject();
+    try {
+      const [left, right] = await Promise.all([
+        approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" }),
+        approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T04:00:00Z" })
+      ]);
+      const repeated = await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T06:00:00Z" });
+
+      expect(right).toEqual(left);
+      expect(repeated).toEqual(left);
+      expect((await project.store.read("claim_demand")).object.version).toBe(2);
+      expect((await project.store.read("claim_supply")).object.version).toBe(3);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
   });
 });
