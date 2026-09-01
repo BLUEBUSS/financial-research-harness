@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -208,6 +208,39 @@ describe("local research CLI", () => {
       expect(replay.output + replay.error).not.toContain(partialSentinel);
     } finally {
       await rm(prepared.root, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks a changed CLI request until the sole prepared approval is recovered", async () => {
+    const fixture = await createInitialApprovalFixture("research-cli-unique-prepared-");
+    const originalReason = "Original prepared approval";
+    const changedReason = "CLI_CHANGED_REASON_SECRET_MUST_NOT_LEAK";
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: fixture.root,
+        candidateId: fixture.candidate.id,
+        request: initialApprovalRequest(fixture, originalReason),
+        onStage: async (stage) => {
+          if (stage === "journal_prepared") throw new Error("leave CLI prepared journal");
+        }
+      })).rejects.toThrow("leave CLI prepared journal");
+      const journalsRoot = join(fixture.root, ".research", "initial-baseline-approvals", "journals");
+
+      const changed = await run(initialApprovalArgs(fixture, changedReason));
+      expect(changed.code).toBe(1);
+      expect(changed.error).toBe("INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED\n");
+      expect(changed.output + changed.error).not.toContain(changedReason);
+      expect(await readdir(journalsRoot)).toHaveLength(1);
+      expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+
+      expect((await run(initialApprovalArgs(fixture, originalReason))).code).toBe(0);
+      const postCommit = await run(initialApprovalArgs(fixture, changedReason));
+      expect(postCommit.code).toBe(1);
+      expect(postCommit.error).toBe("INITIAL_BASELINE_APPROVAL_REJECTED\n");
+      expect(await readdir(journalsRoot)).toHaveLength(1);
+      expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(fixture.candidate.id);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
     }
   });
 

@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -318,6 +318,52 @@ describe("research-core MCP server", () => {
       expect(JSON.stringify(replay)).not.toContain(partialSentinel);
     } finally {
       await rm(prepared.root, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks changed MCP requests until the sole prepared approval is recovered", async () => {
+    const fixture = await createMcpInitialApprovalFixture();
+    const { client } = await connectedClient();
+    const originalReason = "Original MCP prepared approval";
+    const changedReviewer = "MCP_CHANGED_REVIEWER_SECRET_MUST_NOT_LEAK";
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: fixture.root,
+        candidateId: fixture.candidate.id,
+        request: mcpInitialApprovalRequest(fixture, originalReason),
+        onStage: async (stage) => {
+          if (stage === "journal_prepared") throw new Error("leave MCP prepared journal");
+        }
+      })).rejects.toThrow("leave MCP prepared journal");
+      const journalsRoot = join(fixture.root, ".research", "initial-baseline-approvals", "journals");
+
+      for (const mutation of [
+        { reviewer: changedReviewer },
+        { candidateId: "candidate_other" }
+      ]) {
+        const changed = await client.callTool({
+          name: "research_initial_baseline_approve",
+          arguments: { ...mcpInitialApprovalArguments(fixture, originalReason), ...mutation }
+        });
+        expect(changed.isError).toBe(true);
+        expect(changed.content).toEqual([{ type: "text", text: "Error: INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED" }]);
+        expect(JSON.stringify(changed)).not.toContain(changedReviewer);
+        expect(await readdir(journalsRoot)).toHaveLength(1);
+        expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+      }
+
+      const recovered = await client.callTool({ name: "research_initial_baseline_approve", arguments: mcpInitialApprovalArguments(fixture, originalReason) });
+      expect(recovered.isError).not.toBe(true);
+      const postCommit = await client.callTool({
+        name: "research_initial_baseline_approve",
+        arguments: { ...mcpInitialApprovalArguments(fixture, originalReason), reason: "post-commit new request" }
+      });
+      expect(postCommit.isError).toBe(true);
+      expect(postCommit.content).toEqual([{ type: "text", text: "Error: INITIAL_BASELINE_APPROVAL_REJECTED" }]);
+      expect(await readdir(journalsRoot)).toHaveLength(1);
+      expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(fixture.candidate.id);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
     }
   });
 

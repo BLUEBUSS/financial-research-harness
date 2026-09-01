@@ -530,7 +530,8 @@ async function findJournalForRequest(input: {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  const matches: Array<{ journalPath: string; journal: InitialBaselineApprovalJournal }> = [];
+  const prepared: Array<{ journalPath: string; journal: InitialBaselineApprovalJournal }> = [];
+  const committedMatches: Array<{ journalPath: string; journal: InitialBaselineApprovalJournal }> = [];
   for (const entry of [...entries].sort((left, right) => compareApprovalClaimIds(left.name, right.name))) {
     const entryPath = join(directory, entry.name);
     const ownedAtomicTemp = isOwnedInitialBaselineApprovalJournalTempName(entry.name);
@@ -544,10 +545,28 @@ async function findJournalForRequest(input: {
     const journalPath = entryPath;
     const journalContent = await readFile(journalPath, "utf8");
     const journal = parsePersistedProjectState("InitialBaselineApprovalJournal", `.research/initial-baseline-approvals/journals/${entry.name}`, () => assertJournalIntegrity(JSON.parse(journalContent), entry.name));
-    if (journal.requestHash === input.requestHash) matches.push({ journalPath, journal });
+    const located = { journalPath, journal };
+    if (journal.status === "prepared") prepared.push(located);
+    else if (journal.requestHash === input.requestHash) committedMatches.push(located);
   }
-  if (matches.length > 1) throw new Error("multiple initial baseline approval journals match the same request hash");
-  const match = matches[0];
+  if (prepared.length > 1) {
+    throw new ProjectStateRecoveryRequiredError(".research/initial-baseline-approvals/journals");
+  }
+  const pending = prepared[0];
+  if (pending) {
+    if (
+      pending.journal.requestHash !== input.requestHash
+      || canonicalJson(pending.journal.request) !== canonicalJson(input.request)
+      || pending.journal.candidate.id !== input.candidateId
+    ) {
+      throw new ProjectStateRecoveryRequiredError(journalRecoveryPath(input.projectRoot, pending.journalPath));
+    }
+    return pending;
+  }
+  if (committedMatches.length > 1) {
+    throw new ProjectStateRecoveryRequiredError(".research/initial-baseline-approvals/journals");
+  }
+  const match = committedMatches[0];
   if (!match) return undefined;
   if (canonicalJson(match.journal.request) !== canonicalJson(input.request) || match.journal.candidate.id !== input.candidateId) {
     throw new Error("initial baseline approval request does not match the existing recovery journal");

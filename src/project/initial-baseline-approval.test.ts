@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1058,6 +1058,90 @@ describe("recoverable initial baseline approval", () => {
       expect(failure).toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
       expect((failure as { path: string }).path).toMatch(/^\.research\/initial-baseline-approvals\/journals\//);
     } finally {
+      await rm(prepared.root, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces one prepared approval transaction before committed replay or new requests", async () => {
+    const project = await createApprovalProject();
+    const injection = new Error("leave one prepared journal");
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T02:00:00Z",
+        onStage: async (stage) => {
+          if (stage === "journal_prepared") throw injection;
+        }
+      })).rejects.toBe(injection);
+      const journalsRoot = join(project.root, ".research", "initial-baseline-approvals", "journals");
+      expect(await readdir(journalsRoot)).toHaveLength(1);
+
+      for (const changed of [
+        { request: { ...project.request, reason: "different reason" }, candidateId: project.candidate.id },
+        { request: { ...project.request, reviewer: "different_reviewer" }, candidateId: project.candidate.id },
+        { request: { ...project.request, candidateId: "candidate_other" }, candidateId: "candidate_other" }
+      ]) {
+        await expect(approveInitialBaseline({
+          projectRoot: project.root,
+          candidateId: changed.candidateId,
+          request: changed.request,
+          now: "2026-09-01T03:00:00Z"
+        })).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+        expect(await readdir(journalsRoot)).toHaveLength(1);
+        expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+      }
+
+      await expect(approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T04:00:00Z"
+      })).resolves.toMatchObject({ baseline: { id: project.candidate.id } });
+      const laterFailure = await approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: { ...project.request, reason: "post-commit new request" },
+        now: "2026-09-01T05:00:00Z"
+      }).catch((error: unknown) => error);
+      expect((laterFailure as { code?: string }).code).not.toBe("PROJECT_STATE_RECOVERY_REQUIRED");
+      expect(await readdir(journalsRoot)).toHaveLength(1);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(project.candidate.id);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("prioritizes an unrelated prepared journal over a matching committed replay", async () => {
+    const committed = await createApprovalProject();
+    const prepared = await createApprovalProject();
+    let preparedJournalPath = "";
+    try {
+      await approveInitialBaseline({ projectRoot: committed.root, candidateId: committed.candidate.id, request: committed.request, now: "2026-09-01T02:00:00Z" });
+      await expect(approveInitialBaseline({
+        projectRoot: prepared.root,
+        candidateId: prepared.candidate.id,
+        request: { ...prepared.request, reason: "unrelated prepared request" },
+        now: "2026-09-01T03:00:00Z",
+        onStage: async (stage, context) => {
+          preparedJournalPath = context.journalPath;
+          if (stage === "journal_prepared") throw new Error("leave unrelated prepared journal");
+        }
+      })).rejects.toThrow("leave unrelated prepared journal");
+      const committedJournalRoot = join(committed.root, ".research", "initial-baseline-approvals", "journals");
+      const copiedPath = join(committedJournalRoot, preparedJournalPath.split(/[\\/]/).at(-1)!);
+      await writeFile(copiedPath, await readFile(preparedJournalPath, "utf8"), "utf8");
+
+      await expect(approveInitialBaseline({
+        projectRoot: committed.root,
+        candidateId: committed.candidate.id,
+        request: committed.request,
+        now: "2026-09-01T04:00:00Z"
+      })).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+      expect(await readdir(committedJournalRoot)).toHaveLength(2);
+    } finally {
+      await rm(committed.root, { recursive: true, force: true });
       await rm(prepared.root, { recursive: true, force: true });
     }
   });
