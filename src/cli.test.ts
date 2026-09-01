@@ -115,6 +115,30 @@ describe("local research CLI", () => {
     }
   });
 
+  it("rejects privileged Review Console ports before starting a listener", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-cli-ui-port-"));
+    try {
+      await initializeProject({ root, id: "project_ui_port", name: "UI Port Research", primaryEntity: { id: "entity_ui_port", type: "company", name: "UI", aliases: [], identifiers: {} } });
+      for (const port of ["1", "80", "1023"]) {
+        const launches: unknown[] = [];
+        const errors: string[] = [];
+        const code = await runCli(["ui", root, "--port", port], {
+          stdout: () => undefined,
+          stderr: (value) => errors.push(value),
+          launchLocalApi: async (input) => {
+            launches.push(input);
+            return { url: "http://127.0.0.1:43123", address: { address: "127.0.0.1", family: "IPv4", port: 43123 }, close: async () => undefined };
+          }
+        });
+        expect(code, port).toBe(1);
+        expect(launches, port).toEqual([]);
+        expect(errors.join(""), port).toContain("port");
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("writes a safe initial approval input error to process stderr with default IO", async () => {
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {

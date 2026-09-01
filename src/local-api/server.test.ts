@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -246,7 +246,7 @@ interface ResponseResult {
 async function call(handle: LocalResearchApiHandle, input: {
   method?: string;
   path: string;
-  headers?: Record<string, string>;
+  headers?: Record<string, string | string[]>;
   body?: string;
   chunks?: string[];
 }): Promise<ResponseResult> {
@@ -355,6 +355,45 @@ describe("loopback local Research API", { timeout: 30_000 }, () => {
       body: JSON.stringify({ action: "accept", reviewer: "owner", reason: "Reviewed", expectedVersion: 1, expectedHash: fixture.store.hash(fixture.candidate) })
     });
     expect(crossSite.status).toBe(403);
+  });
+
+  it("rejects cross-site, same-site, comma-joined, and duplicate Sec-Fetch-Site values on every GET surface", async () => {
+    const fixture = await createFixture();
+    const handle = await start(fixture);
+    for (const value of ["cross-site", "same-site", "same-origin, cross-site"]) {
+      const result = await call(handle, { path: "/api/project", headers: { "Sec-Fetch-Site": value } });
+      expect(result.status, value).toBe(403);
+      expect(result.headers["access-control-allow-origin"]).toBeUndefined();
+    }
+    const duplicate = await call(handle, { path: "/", headers: { "Sec-Fetch-Site": ["same-origin", "none"] } });
+    expect(duplicate.status).toBe(403);
+    await expect(call(handle, { path: "/api/project", headers: { "Sec-Fetch-Site": "none" } })).resolves.toMatchObject({ status: 200 });
+    await expect(call(handle, { path: "/api/project", headers: { "Sec-Fetch-Site": "same-origin" } })).resolves.toMatchObject({ status: 200 });
+    await expect(call(handle, { path: "/api/project" })).resolves.toMatchObject({ status: 200 });
+  });
+
+  it("rejects a raw empty query marker on no-query routes", async () => {
+    const fixture = await createFixture();
+    const handle = await start(fixture);
+    const results = await Promise.all([
+      call(handle, { path: "/api/project?" }),
+      call(handle, { path: `/api/candidates/${fixture.candidate.id}?` }),
+      call(handle, { path: "/api/baseline-candidate?" })
+    ]);
+    expect(results.map((result) => result.status)).toEqual([400, 400, 400]);
+  });
+
+  it("rejects privileged production ports while retaining port zero for tests", async () => {
+    const fixture = await createFixture();
+    for (const port of [1, 80, 1023]) {
+      const outcome = await startLocalResearchApi({ projectRoot: fixture.root, port, testOnlySessionToken: TEST_TOKEN }).catch((error: unknown) => error);
+      if (typeof outcome === "object" && outcome !== null && "close" in outcome) await (outcome as LocalResearchApiHandle).close();
+      expect(outcome, String(port)).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toBe("LOCAL_API_PORT_INVALID");
+    }
+    const ephemeral = await startLocalResearchApi({ projectRoot: fixture.root, port: 0, testOnlySessionToken: TEST_TOKEN });
+    handles.push(ephemeral);
+    expect(ephemeral.address.port).toBeGreaterThan(1023);
   });
 
   it("requires an in-memory session, exact Origin, JSON media type, strict bodies, and a 256 KiB ceiling", async () => {
@@ -482,6 +521,33 @@ describe("loopback local Research API", { timeout: 30_000 }, () => {
     expectSafe(result);
     expect((await fixture.store.read(fixture.candidate.id)).promotedFactId).toBe(`fact_${fixture.candidate.id}`);
     expect(await readFile(join(fixture.root, "extracted", "documents", fixture.source.id, "facts.jsonl"), "utf8")).toContain(`fact_${fixture.candidate.id}`);
+
+    const replay = await call(handle, {
+      method: "POST",
+      path: `/api/candidates/${fixture.candidate.id}/promote`,
+      headers: mutationHeaders(handle),
+      body: JSON.stringify({ expectedVersion: reviewed.object.version, expectedHash: fixture.store.hash(reviewed.object) })
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.json).toEqual(result.json);
+    expect((await readFile(join(fixture.root, "extracted", "documents", fixture.source.id, "facts.jsonl"), "utf8")).split(/\r?\n/).filter(Boolean)).toHaveLength(1);
+  });
+
+  it("maps inconsistent Fact promotion recovery state to a bounded 503", async () => {
+    const fixture = await createFixture();
+    const reviewed = await fixture.store.review(fixture.candidate.id, { action: "accept", reviewer: "owner", reason: "Reviewed.", expectedVersion: 1, expectedHash: fixture.store.hash(fixture.candidate) });
+    const factPath = join(fixture.root, "extracted", "documents", fixture.source.id, "facts.jsonl");
+    await writeFile(factPath, `${JSON.stringify({ id: `fact_${fixture.candidate.id}`, subjectEntityId: "entity_acme", predicate: "revenue", value: "conflicting", unit: "iso4217:USD", period: "FY2026", sourceDocumentId: fixture.source.id, sourceLocator: "conflicting", extractionStatus: "reviewed" })}\n`, "utf8");
+    const handle = await start(fixture);
+    const result = await call(handle, {
+      method: "POST",
+      path: `/api/candidates/${fixture.candidate.id}/promote`,
+      headers: mutationHeaders(handle),
+      body: JSON.stringify({ expectedVersion: reviewed.object.version, expectedHash: fixture.store.hash(reviewed.object) })
+    });
+    expect(result.status).toBe(503);
+    expect(result.json).toMatchObject({ error: { code: "RECOVERY_REQUIRED", action: "recover", pointer: `extracted/documents/${fixture.source.id}/facts.jsonl` } });
+    expectSafe(result);
   });
 
   it("fails closed with fixed safe errors when source or candidate state is tampered", async () => {
@@ -599,6 +665,31 @@ describe("loopback local Research API", { timeout: 30_000 }, () => {
     expect(recovered.status, recovered.text).toBe(200);
     expect(recovered.json).toMatchObject({ acceptedBaselineId: baseline.id, auditId: expect.stringMatching(/^initial_baseline_/) });
     expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(baseline.id);
+  });
+
+  it("does not treat an arbitrary Baseline read-integrity failure as an approval recovery request", async () => {
+    const fixture = await createFixture({ baselineCandidate: true });
+    const baseline = fixture.baselineCandidate!;
+    const candidatePath = join(fixture.root, baseline.candidatePath);
+    const tampered = JSON.parse(await readFile(candidatePath, "utf8"));
+    tampered.builtAt = ERROR_SENTINEL;
+    await writeFile(candidatePath, `${JSON.stringify(tampered, null, 2)}\n`, "utf8");
+    const handle = await start(fixture);
+    const result = await call(handle, {
+      method: "POST",
+      path: `/api/baseline-candidate/${baseline.id}/approve-initial`,
+      headers: mutationHeaders(handle),
+      body: JSON.stringify({
+        expectedCandidateHash: baseline.candidateHash,
+        claimApprovals: Object.entries(baseline.claimVersions).map(([claimId, expectedVersion]) => ({ claimId, expectedVersion, expectedClaimHash: baseline.contentBindings.claims[claimId], expectedEvidenceStrength: "insufficient" })),
+        reviewer: "project_owner",
+        reason: "Must not bypass read integrity."
+      })
+    });
+    expect(result.status).toBe(503);
+    expect(result.json).toMatchObject({ error: { code: "INTEGRITY_CHECK_FAILED" } });
+    expectSafe(result);
+    await expect(readdir(join(fixture.root, ".research", "initial-baseline-approvals", "journals"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("survives an aborted client and closes idempotently without exposing the token", async () => {

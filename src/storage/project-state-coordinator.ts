@@ -1,7 +1,12 @@
-import { readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { withFileMutex } from "./file-mutex.js";
 import { assertJournalIntegrity } from "./initial-baseline-approval-journal.js";
+import {
+  listProjectDirectory,
+  ProjectPathIntegrityError,
+  readProjectText,
+  removeProjectFile,
+  withProjectFileMutex
+} from "./project-path.js";
 
 export function isOwnedInitialBaselineApprovalJournalTempName(name: string): boolean {
   return /^initial_baseline_[0-9a-f]{64}\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/i.test(name);
@@ -14,7 +19,7 @@ export function projectStateMutexPath(projectRoot: string): string {
 // Production domain writes take this project mutex before any subsystem mutex.
 // Never call either coordinator while already holding the same project mutex.
 function withCoordinatedProjectState<T>(projectRoot: string, operation: () => Promise<T>, allowPrepared: boolean): Promise<T> {
-  return withFileMutex(projectStateMutexPath(projectRoot), async () => {
+  return withProjectFileMutex(projectRoot, ".research/project-state.mutex", async () => {
     await assertNoPendingInitialBaselineApproval(projectRoot, allowPrepared);
     return operation();
   });
@@ -43,25 +48,23 @@ function recoveryRequired(path: string): never {
 
 async function assertNoPendingInitialBaselineApproval(projectRoot: string, allowPrepared: boolean): Promise<void> {
   const relativeDirectory = ".research/initial-baseline-approvals/journals";
-  const directory = join(projectRoot, relativeDirectory);
   let entries;
   try {
-    entries = await readdir(directory, { withFileTypes: true });
+    entries = await listProjectDirectory({ projectRoot, pointer: relativeDirectory, allowMissing: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if (error instanceof ProjectPathIntegrityError) throw error;
     recoveryRequired(relativeDirectory);
   }
   for (const entry of entries) {
     const relativePath = `${relativeDirectory}/${entry.name}`;
-    const absolutePath = join(directory, entry.name);
     if (entry.isFile() && isOwnedInitialBaselineApprovalJournalTempName(entry.name)) {
-      await rm(absolutePath, { force: true });
+      await removeProjectFile({ projectRoot, pointer: relativePath, allowMissing: true });
       continue;
     }
     if (!entry.isFile() || !entry.name.endsWith(".json")) recoveryRequired(relativePath);
     let journal;
     try {
-      journal = assertJournalIntegrity(JSON.parse(await readFile(absolutePath, "utf8")), entry.name);
+      journal = assertJournalIntegrity(JSON.parse(await readProjectText({ projectRoot, pointer: relativePath, maxBytes: 16 * 1024 * 1024 })), entry.name);
     } catch {
       recoveryRequired(relativePath);
     }

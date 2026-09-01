@@ -688,7 +688,7 @@ async function readBaselineViewInternal(projectRoot: string, manifest: Manifest,
   });
 }
 
-async function dogfoodWindow(projectRoot: string, manifest: Manifest, state: CandidateState, window: "baseline" | "update") {
+async function dogfoodWindow(projectRoot: string, manifest: Manifest, state: CandidateState, window: "baseline" | "update", acceptedBaselineValidated: boolean) {
   const checkpointPointer = safePointer(`.research/dogfood/${window}.checkpoint.json`);
   const checkpoint = await guarded(checkpointPointer, () => readDogfoodCheckpoint(projectRoot, window, { maxBytes: 4 * 1024 * 1024 }));
   if (!checkpoint) return undefined;
@@ -715,14 +715,14 @@ async function dogfoodWindow(projectRoot: string, manifest: Manifest, state: Can
   };
   if (canonicalJson(recomputedDiagnostics) !== canonicalJson(checkpointSummary)) throw new Error("dogfood diagnostic summary integrity mismatch");
   return DogfoodWindowSummarySchema.parse({
-    stage: checkpoint.stage,
+    stage: window === "baseline" && acceptedBaselineValidated ? "baseline_complete" : checkpoint.stage,
     sourceCoverage: { selected: coverage.sourcesSelected },
     parserCoverage: { html: coverage.htmlParses, xbrl: coverage.xbrlParses, pdf: coverage.pdfParses, artifacts: coverage.parsedArtifacts },
     parserVersions: checkpoint.parserVersions,
     warningCount: checkpoint.diagnostics.warningCount,
     diagnosticCount: checkpoint.diagnostics.diagnosticCount,
     diagnosticCounts: checkpoint.diagnostics.counts,
-    nextRequiredAction: bounded(checkpoint.nextRequiredAction, 2_000),
+    nextRequiredAction: window === "baseline" && acceptedBaselineValidated ? "Run the update window." : bounded(checkpoint.nextRequiredAction, 2_000),
     diagnosticsPointer
   });
 }
@@ -872,10 +872,11 @@ export async function readProjectOverview(projectRoot: string): Promise<ProjectO
       guarded("candidates/state.json", () => readCandidateState(projectRoot, manifest.id)),
       guarded(".research/initial-baseline-approvals/audits", () => readApprovalRecords(projectRoot, manifest.id))
     ]);
-    const [baseline, baselineDogfood, updateDogfood] = await Promise.all([
-      guarded(".research/baseline-candidates", () => readBaselineViewInternal(projectRoot, manifest, claims, approvals)),
-      dogfoodWindow(projectRoot, manifest, state, "baseline"),
-      dogfoodWindow(projectRoot, manifest, state, "update")
+    const baseline = await guarded(".research/baseline-candidates", () => readBaselineViewInternal(projectRoot, manifest, claims, approvals));
+    const acceptedBaselineValidated = baseline.state === "accepted";
+    const [baselineDogfood, updateDogfood] = await Promise.all([
+      dogfoodWindow(projectRoot, manifest, state, "baseline", acceptedBaselineValidated),
+      dogfoodWindow(projectRoot, manifest, state, "update", acceptedBaselineValidated)
     ]);
     const audits = auditSummaries(state, approvals, 1);
     const lifecycle = {

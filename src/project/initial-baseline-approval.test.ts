@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -33,7 +33,9 @@ import { CandidateStore } from "../candidates/candidate-store.js";
 import { ProposalStore } from "../proposal/proposal-store.js";
 import { parseManifest } from "./manifest.js";
 import { approveInitialBaseline, compareApprovalClaimIds, type InitialBaselineApprovalStage } from "./initial-baseline-approval.js";
-import { PersistedProjectStateError, withProjectStateMutex } from "../storage/project-state-coordinator.js";
+import { PersistedProjectStateError, ProjectStateRecoveryRequiredError, withProjectStateMutex } from "../storage/project-state-coordinator.js";
+import { StaleStateError } from "../domain/errors.js";
+import { ProjectPathIntegrityError } from "../storage/project-path.js";
 
 const claims: Claim[] = [
   {
@@ -184,6 +186,20 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
+async function linkDirectory(target: string, path: string): Promise<void> {
+  await symlink(target, path, process.platform === "win32" ? "junction" : "dir");
+}
+
+async function recursiveEntries(root: string): Promise<string[]> {
+  const entries = await readdir(root, { withFileTypes: true });
+  const result: string[] = [];
+  for (const entry of entries) {
+    result.push(entry.name);
+    if (entry.isDirectory()) result.push(...(await recursiveEntries(join(root, entry.name))).map((name) => `${entry.name}/${name}`));
+  }
+  return result.sort();
+}
+
 function expectedApprovalContentHash(journal: Record<string, unknown>): string {
   const {
     id: _id,
@@ -301,7 +317,9 @@ describe("initial baseline approval contracts", () => {
   it("rejects stale candidate identity, versions, and hashes", async () => {
     const project = await createPreflightProject();
     try {
-      await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: request({ expectedCandidateHash: "c".repeat(64) }, project.candidate) })).rejects.toThrow(/candidate.*hash|stale/i);
+      const staleCandidate = await preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: request({ expectedCandidateHash: "c".repeat(64) }, project.candidate) }).catch((error: unknown) => error);
+      expect(staleCandidate).toBeInstanceOf(StaleStateError);
+      expect(staleCandidate).toMatchObject({ code: "STALE_STATE", pointer: `.research/baseline-candidates/${project.candidate.id}.json` });
       await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: request({ candidateId: "candidate_other" }, project.candidate) })).rejects.toThrow(/candidate/i);
       await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: request({
         claimApprovals: project.request.claimApprovals.map((approval) => approval.claimId === "claim_demand"
@@ -437,6 +455,35 @@ describe("initial baseline approval contracts", () => {
 });
 
 describe("recoverable initial baseline approval", () => {
+  for (const pointer of [
+    "research/claims",
+    ".research/initial-baseline-approvals",
+    ".research/baselines",
+    "research/baselines"
+  ]) {
+    it(`rejects a static junction at ${pointer} without writing outside the project`, async () => {
+      const project = await createApprovalProject();
+      const outside = await mkdtemp(join(tmpdir(), "initial-approval-junction-outside-"));
+      try {
+        const target = join(project.root, ...pointer.split("/"));
+        if (await pathExists(target)) await rename(target, `${target}.original`);
+        await mkdir(dirname(target), { recursive: true });
+        await linkDirectory(outside, target);
+        const failure = await approveInitialBaseline({
+          projectRoot: project.root,
+          candidateId: project.candidate.id,
+          request: project.request,
+          now: "2026-09-01T02:00:00Z"
+        }).catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(ProjectPathIntegrityError);
+        expect(await recursiveEntries(outside)).toEqual([]);
+      } finally {
+        await rm(project.root, { recursive: true, force: true });
+        await rm(outside, { recursive: true, force: true });
+      }
+    });
+  }
+
   it("activates the exact draft Claim set once and commits a post-activation accepted Baseline", async () => {
     const project = await createApprovalProject();
     try {
@@ -615,7 +662,9 @@ describe("recoverable initial baseline approval", () => {
       const supply = await project.store.read("claim_supply");
       await project.store.write({ ...supply.object, statement: "Unexpected recovery mutation." }, supply.body);
 
-      await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T03:00:00Z" })).rejects.toThrow(/unexpected|hash|recovery|state/i);
+      const recovery = await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T03:00:00Z" }).catch((error: unknown) => error);
+      expect(recovery).toBeInstanceOf(ProjectStateRecoveryRequiredError);
+      expect(recovery).toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
       expect(JSON.parse(await readFile(resultJournalPath, "utf8"))).toMatchObject({ status: "prepared" });
       expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
     } finally {

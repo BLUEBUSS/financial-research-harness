@@ -5,10 +5,17 @@ import { z } from "zod";
 import { canonicalJson } from "../change/assessment-hash.js";
 import { CandidateReviewActionSchema, FactSchema, CandidateReviewEventSchema, FactCandidateSchema, SafeIdentifierSchema, SourceDocumentSchema, type CandidateReviewAction, type CandidateReviewEvent, type Fact, type FactCandidate, type SourceDocument } from "../domain/schemas.js";
 import { validateFact } from "../evidence/fact-gate.js";
-import { withFileMutex } from "../storage/file-mutex.js";
 import { atomicWriteText } from "../storage/atomic-write.js";
-import { withProjectStateMutex } from "../storage/project-state-coordinator.js";
+import { ProjectStateRecoveryRequiredError, withProjectStateMutex } from "../storage/project-state-coordinator.js";
 import { actionStatus, candidateTransition } from "./review.js";
+import { StaleStateError } from "../domain/errors.js";
+import {
+  atomicWriteProjectText,
+  ProjectPathIntegrityError,
+  readOptionalProjectText,
+  readProjectText,
+  withProjectFileMutex
+} from "../storage/project-path.js";
 
 const CandidateStateSchema = z.object({
   kind: z.literal("candidate-state"),
@@ -41,6 +48,7 @@ export interface CandidatePromotionInput {
   expectedSubjectEntityId: string;
   expectedVersion?: number;
   expectedHash?: string;
+  onStage?: (stage: "fact_written_before_state") => Promise<void>;
 }
 
 export interface CandidateLifecycleSummary {
@@ -55,14 +63,18 @@ export interface CandidateArchiveResult {
   auditPath: string;
 }
 
-function statePaths(root: string) {
-  return {
-    directory: join(root, "candidates"),
-    state: join(root, "candidates", "state.json"),
-    manifest: join(root, "candidates", "manifest.json"),
-    view: join(root, "candidates", "review.md"),
-    mutex: join(root, "candidates", "state.mutex")
-  };
+const candidatePointers = {
+  state: "candidates/state.json",
+  manifest: "candidates/manifest.json",
+  view: "candidates/review.md",
+  mutex: ".research/mutexes/candidate-state.sqlite"
+} as const;
+
+const MAX_CANDIDATE_STATE_BYTES = 64 * 1024 * 1024;
+const MAX_FACTS_BYTES = 64 * 1024 * 1024;
+
+function withCandidateMutex<T>(root: string, operation: () => Promise<T>): Promise<T> {
+  return withProjectFileMutex(root, candidatePointers.mutex, operation);
 }
 
 function archiveDirectory(root: string): string {
@@ -101,29 +113,13 @@ function candidateIdentity(candidate: FactCandidate): unknown {
 }
 
 async function readStateUnlocked(root: string, projectId: string): Promise<z.infer<typeof CandidateStateSchema>> {
-  const paths = statePaths(root);
-  let stateText: string;
-  let manifestText: string;
-  try {
-    stateText = await readFile(paths.state, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      try {
-        await readFile(paths.manifest, "utf8");
-        throw new Error("candidate manifest exists without state; refusing incomplete state");
-      } catch (manifestError) {
-        if ((manifestError as NodeJS.ErrnoException).code === "ENOENT") return emptyState();
-        throw manifestError;
-      }
-    }
-    throw error;
-  }
-  try {
-    manifestText = await readFile(paths.manifest, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("candidate state exists without manifest; refusing incomplete state");
-    throw error;
-  }
+  const [stateText, manifestText] = await Promise.all([
+    readOptionalProjectText({ projectRoot: root, pointer: candidatePointers.state, maxBytes: MAX_CANDIDATE_STATE_BYTES }),
+    readOptionalProjectText({ projectRoot: root, pointer: candidatePointers.manifest, maxBytes: 4 * 1024 * 1024 })
+  ]);
+  if (stateText === undefined && manifestText === undefined) return emptyState();
+  if (stateText === undefined) throw new Error("candidate manifest exists without state; refusing incomplete state");
+  if (manifestText === undefined) throw new Error("candidate state exists without manifest; refusing incomplete state");
   const state = CandidateStateSchema.parse(JSON.parse(stateText));
   const manifest = CandidateManifestSchema.parse(JSON.parse(manifestText));
   if (projectId !== undefined && manifest.projectId !== projectId) throw new Error("candidate state project identity mismatch");
@@ -139,7 +135,6 @@ async function readStateUnlocked(root: string, projectId: string): Promise<z.inf
 }
 
 async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateStateSchema>, projectId: string): Promise<void> {
-  const paths = statePaths(root);
   const parsed = CandidateStateSchema.parse(state);
   const manifest = CandidateManifestSchema.parse({
     kind: "candidate-state-manifest",
@@ -149,9 +144,8 @@ async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateS
     stateHash: stateHash(parsed),
     projectId
   });
-  await mkdir(paths.directory, { recursive: true });
-  await atomicWriteText(paths.state, `${JSON.stringify(parsed, null, 2)}\n`);
-  await atomicWriteText(paths.manifest, `${JSON.stringify(manifest, null, 2)}\n`);
+  await atomicWriteProjectText({ projectRoot: root, pointer: candidatePointers.state, content: `${JSON.stringify(parsed, null, 2)}\n`, maxBytes: MAX_CANDIDATE_STATE_BYTES });
+  await atomicWriteProjectText({ projectRoot: root, pointer: candidatePointers.manifest, content: `${JSON.stringify(manifest, null, 2)}\n`, maxBytes: 4 * 1024 * 1024 });
   const view = ["# Candidate review", "", ...parsed.candidates.map((candidate) => [
     `## ${candidate.id} (${candidate.status})`,
     `- predicate: ${candidate.predicate}`,
@@ -159,16 +153,19 @@ async function writeStateUnlocked(root: string, state: z.infer<typeof CandidateS
     `- source locator: ${JSON.stringify(candidate.provenance[0]?.locator)}`,
     ...(candidate.excerpt ? [`- excerpt: ${candidate.excerpt}`] : [])
   ].join("\n")), ""].join("\n");
-  await atomicWriteText(paths.view, view);
+  await atomicWriteProjectText({ projectRoot: root, pointer: candidatePointers.view, content: view, maxBytes: 16 * 1024 * 1024 });
 }
 
-async function readFacts(path: string): Promise<Fact[]> {
+async function readFacts(root: string, pointer: string): Promise<Fact[]> {
   try {
-    const text = await readFile(path, "utf8");
-    return text.split(/\r?\n/).filter(Boolean).map((line) => FactSchema.parse(JSON.parse(line)));
+    const text = await readOptionalProjectText({ projectRoot: root, pointer, maxBytes: MAX_FACTS_BYTES });
+    if (text === undefined) return [];
+    const facts = text.split(/\r?\n/).filter(Boolean).map((line) => FactSchema.parse(JSON.parse(line)));
+    if (new Set(facts.map((fact) => fact.id)).size !== facts.length) throw new Error("duplicate Fact id");
+    return facts;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
+    if (error instanceof ProjectPathIntegrityError) throw error;
+    throw new ProjectStateRecoveryRequiredError(pointer);
   }
 }
 
@@ -182,7 +179,7 @@ export class CandidateStore {
   }
 
   async read(id: string): Promise<FactCandidate> {
-    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+    return withCandidateMutex(this.input.root, async () => {
       const candidate = (await readStateUnlocked(this.input.root, this.input.projectId)).candidates.find((item) => item.id === id);
       if (!candidate) throw new Error(`candidate not found: ${id}`);
       return candidate;
@@ -190,27 +187,27 @@ export class CandidateStore {
   }
 
   async list(status?: FactCandidate["status"]): Promise<FactCandidate[]> {
-    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+    return withCandidateMutex(this.input.root, async () => {
       const candidates = (await readStateUnlocked(this.input.root, this.input.projectId)).candidates;
       return status ? candidates.filter((candidate) => candidate.status === status) : candidates;
     });
   }
 
   async lifecycleSummary(): Promise<CandidateLifecycleSummary> {
-    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+    return withCandidateMutex(this.input.root, async () => {
       const state = await readStateUnlocked(this.input.root, this.input.projectId);
       return { candidateCount: state.candidates.length, reviewEventCount: state.reviewEvents.length, promotedCount: state.candidates.filter((candidate) => candidate.promotedFactId).length };
     });
   }
 
   async reviews(candidateId: string): Promise<CandidateReviewEvent[]> {
-    return withFileMutex(statePaths(this.input.root).mutex, async () => (await readStateUnlocked(this.input.root, this.input.projectId)).reviewEvents.filter((event) => event.candidateId === candidateId));
+    return withCandidateMutex(this.input.root, async () => (await readStateUnlocked(this.input.root, this.input.projectId)).reviewEvents.filter((event) => event.candidateId === candidateId));
   }
 
   async create(candidate: FactCandidate): Promise<FactCandidate> {
     const parsed = FactCandidateSchema.parse(candidate);
     if (parsed.status !== "pending_review") throw new Error("new candidates must start pending_review");
-    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+    return withCandidateMutex(this.input.root, async () => {
       const state = await readStateUnlocked(this.input.root, this.input.projectId);
       if (state.candidates.some((item) => item.id === parsed.id)) throw new Error(`candidate already exists: ${parsed.id}`);
       const next = [...state.candidates, parsed];
@@ -227,7 +224,7 @@ export class CandidateStore {
       if (inputIds.has(candidate.id)) throw new Error(`duplicate candidate id in bulk sync: ${candidate.id}`);
       inputIds.add(candidate.id);
     }
-    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+    return withCandidateMutex(this.input.root, async () => {
       const state = await readStateUnlocked(this.input.root, this.input.projectId);
       const existingById = new Map(state.candidates.map((candidate) => [candidate.id, candidate]));
       const additions: FactCandidate[] = [];
@@ -244,7 +241,7 @@ export class CandidateStore {
   async archivePending(input: { ids: string[]; reason: string; reviewer: string; now?: string }): Promise<CandidateArchiveResult> {
     if (input.ids.length === 0 || new Set(input.ids).size !== input.ids.length) throw new Error("archive requires unique pending candidate ids");
     if (!input.reason.trim() || !input.reviewer.trim()) throw new Error("archive reason and reviewer are required");
-    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+    return withCandidateMutex(this.input.root, async () => {
       const state = await readStateUnlocked(this.input.root, this.input.projectId);
       const byId = new Map(state.candidates.map((candidate) => [candidate.id, candidate]));
       const targetCandidates: FactCandidate[] = [];
@@ -304,11 +301,11 @@ export class CandidateStore {
   async review(id: string, input: CandidateReviewInput): Promise<{ object: FactCandidate; event: CandidateReviewEvent }> {
     if (!input.reviewer.trim() || !input.reason.trim()) throw new Error("reviewer and reason are required");
     if (!Number.isInteger(input.expectedVersion) || !/^[0-9a-f]{64}$/i.test(input.expectedHash)) throw new Error("expected candidate version and hash are required");
-    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+    return withCandidateMutex(this.input.root, async () => {
       const state = await readStateUnlocked(this.input.root, this.input.projectId);
       const current = state.candidates.find((candidate) => candidate.id === id);
       if (!current) throw new Error(`candidate not found: ${id}`);
-      if (current.version !== input.expectedVersion || this.hash(current) !== input.expectedHash) throw new Error("stale candidate version or hash");
+      if (current.version !== input.expectedVersion || this.hash(current) !== input.expectedHash) throw new StaleStateError("candidates/state.json");
       if (current.promotedFactId) throw new Error("promoted candidate cannot be reviewed");
       const action = CandidateReviewActionSchema.parse(input.action);
       const nextStatus = actionStatus(action);
@@ -343,22 +340,27 @@ export class CandidateStore {
 
   async promote(id: string, input?: CandidatePromotionInput): Promise<Fact> {
     // Fixed lock order: project state outer, candidate state inner.
-    return withProjectStateMutex(this.input.root, () => withFileMutex(statePaths(this.input.root).mutex, async () => {
+    return withProjectStateMutex(this.input.root, () => withCandidateMutex(this.input.root, async () => {
       const state = await readStateUnlocked(this.input.root, this.input.projectId);
       const candidate = state.candidates.find((item) => item.id === id);
       if (!candidate) throw new Error(`candidate not found: ${id}`);
+      const candidateBeforePromotion = candidate.promotedFactId
+        ? FactCandidateSchema.parse((({ promotedFactId: _promotedFactId, ...before }) => before)(candidate))
+        : candidate;
       if (input?.expectedVersion !== undefined || input?.expectedHash !== undefined) {
         if (!input || !Number.isInteger(input.expectedVersion) || !/^[0-9a-f]{64}$/i.test(input.expectedHash ?? "")) {
           throw new Error("expected candidate version and hash must be supplied together");
         }
-        if (candidate.version !== input.expectedVersion || this.hash(candidate) !== input.expectedHash) {
-          throw new Error("stale candidate version or hash");
+        const allowedHashes = candidate.promotedFactId
+          ? new Set([this.hash(candidate), this.hash(candidateBeforePromotion)])
+          : new Set([this.hash(candidate)]);
+        if (candidate.version !== input.expectedVersion || !allowedHashes.has(input.expectedHash!)) {
+          throw new StaleStateError("candidates/state.json");
         }
       }
       if (candidate.status !== "accepted" && candidate.status !== "modified") throw new Error("candidate requires accepted or modified review before promotion");
       if (candidate.riskTier === "low") throw new Error("low-risk metadata candidates do not become Facts");
-      if (candidate.promotedFactId) throw new Error(`candidate already promoted: ${candidate.promotedFactId}`);
-      const review = state.reviewEvents.find((event) => event.candidateId === id && event.after.id === candidate.id && event.after.version === candidate.version && event.after.status === candidate.status && this.hash(event.after) === this.hash(candidate));
+      const review = state.reviewEvents.find((event) => event.candidateId === id && event.after.id === candidateBeforePromotion.id && event.after.version === candidateBeforePromotion.version && event.after.status === candidateBeforePromotion.status && this.hash(event.after) === this.hash(candidateBeforePromotion));
       if (!review) throw new Error("candidate has no matching review event");
       if (!input) throw new Error("source document is required for promotion");
       const sourceDocument = SourceDocumentSchema.parse(input.sourceDocument);
@@ -380,13 +382,25 @@ export class CandidateStore {
       });
       const gate = validateFact({ fact, sourceDocument, expectedSubjectEntityId: input.expectedSubjectEntityId });
       if (!gate.accepted) throw new Error(`fact gate rejected candidate: ${gate.errors.join("; ")}`);
-      const factsPath = join(this.input.root, "extracted", "documents", sourceDocument.id, "facts.jsonl");
-      const existingFacts = await readFacts(factsPath);
-      const existing = existingFacts.find((item) => item.id === fact.id);
-      if (existing) throw new Error("fact already exists but candidate promotion state is incomplete");
-      await mkdir(join(this.input.root, "extracted", "documents", sourceDocument.id), { recursive: true });
-      await atomicWriteText(factsPath, `${[...existingFacts, fact].sort((left, right) => left.id.localeCompare(right.id)).map((item) => JSON.stringify(item)).join("\n")}\n`);
+      const factsPointer = `extracted/documents/${SafeIdentifierSchema.parse(sourceDocument.id)}/facts.jsonl`;
+      const existingFacts = await readFacts(this.input.root, factsPointer);
+      const matching = existingFacts.filter((item) => item.id === fact.id);
+      const exactExisting = matching.length === 1 && canonicalJson(matching[0]) === canonicalJson(fact);
+      if (candidate.promotedFactId) {
+        if (candidate.promotedFactId !== fact.id || !exactExisting) throw new ProjectStateRecoveryRequiredError(factsPointer);
+        return fact;
+      }
       const promoted = FactCandidateSchema.parse({ ...candidate, promotedFactId: fact.id });
+      if (matching.length > 0 && !exactExisting) throw new ProjectStateRecoveryRequiredError(factsPointer);
+      if (!exactExisting) {
+        await atomicWriteProjectText({
+          projectRoot: this.input.root,
+          pointer: factsPointer,
+          content: `${[...existingFacts, fact].sort((left, right) => left.id.localeCompare(right.id)).map((item) => JSON.stringify(item)).join("\n")}\n`,
+          maxBytes: MAX_FACTS_BYTES
+        });
+        await input.onStage?.("fact_written_before_state");
+      }
       await writeStateUnlocked(this.input.root, { ...state, candidates: state.candidates.map((item) => item.id === id ? promoted : item) }, this.input.projectId);
       return fact;
     }));

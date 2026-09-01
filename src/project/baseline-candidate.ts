@@ -1,4 +1,3 @@
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import type { ZodType } from "zod";
@@ -23,6 +22,15 @@ import {
   withProjectStateMutex
 } from "../storage/project-state-coordinator.js";
 import { parseManifest } from "./manifest.js";
+import { StaleStateError } from "../domain/errors.js";
+import {
+  atomicWriteProjectText,
+  listProjectDirectory,
+  ProjectPathIntegrityError,
+  readOptionalProjectText,
+  readProjectText
+} from "../storage/project-path.js";
+import { BoundedFileReadError } from "../storage/bounded-file.js";
 
 const StrictClaimBindingSchema = ClaimSchema.strict();
 const StrictFactBindingSchema = FactSchema.strict();
@@ -59,22 +67,12 @@ function parseClaimMarkdownSnapshot(input: unknown): { object: ReturnType<typeof
   return { object: StrictClaimBindingSchema.parse(record.object), body: record.body };
 }
 
-async function readDirectoryOrEmpty(path: string) {
-  try {
-    return await readdir(path, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
+async function readDirectoryOrEmpty(projectRoot: string, pointer: string) {
+  return listProjectDirectory({ projectRoot, pointer, allowMissing: true });
 }
 
-async function readTextOrEmpty(path: string): Promise<string> {
-  try {
-    return await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
-    throw error;
-  }
+async function readTextOrEmpty(projectRoot: string, pointer: string): Promise<string> {
+  return await readOptionalProjectText({ projectRoot, pointer, maxBytes: 64 * 1024 * 1024 }) ?? "";
 }
 
 function validateInitialBaselineApprovalRequest(
@@ -91,7 +89,7 @@ function validateInitialBaselineApprovalRequest(
     throw new Error("initial baseline approval does not match the candidate identity");
   }
   if (request.expectedCandidateHash !== candidate.candidateHash) {
-    throw new Error("stale initial baseline approval: candidate hash changed");
+    throw new StaleStateError(candidate.candidatePath);
   }
 
   const currentClaims = new Map<string, { object: ReturnType<typeof StrictClaimBindingSchema.parse>; body: string }>();
@@ -117,17 +115,17 @@ function validateInitialBaselineApprovalRequest(
     if (!claimSnapshot) throw new Error(`current Claim ${approval.claimId} is missing`);
     const claim = claimSnapshot.object;
     if (candidate.claimVersions[approval.claimId] !== approval.expectedVersion) {
-      throw new Error(`stale initial baseline approval: Claim ${approval.claimId} version changed`);
+      throw new StaleStateError(`research/claims/${approval.claimId}.md`);
     }
     if (claim.version !== approval.expectedVersion) {
-      throw new Error(`stale initial baseline approval: current Claim ${approval.claimId} version changed`);
+      throw new StaleStateError(`research/claims/${approval.claimId}.md`);
     }
     const currentHash = hashBaselineMarkdownObject(claimSnapshot);
     if (candidate.contentBindings.claims[approval.claimId] !== currentHash || approval.expectedClaimHash !== currentHash) {
-      throw new Error(`stale initial baseline approval: Claim ${approval.claimId} hash changed`);
+      throw new StaleStateError(`research/claims/${approval.claimId}.md`);
     }
     if (claim.evidenceStrength !== approval.expectedEvidenceStrength) {
-      throw new Error(`stale initial baseline approval: Claim ${approval.claimId} evidence strength changed`);
+      throw new StaleStateError(`research/claims/${approval.claimId}.md`);
     }
   }
   return request;
@@ -139,13 +137,14 @@ async function readObjectBindings<T extends { id: string }>(
   schema: ZodType<T>,
   objectType: string
 ): Promise<{ ids: string[]; bindings: Record<string, string> }> {
-  const directoryPath = join(root, directory);
-  const entries = await readDirectoryOrEmpty(directoryPath);
+  const entries = await readDirectoryOrEmpty(root, directory);
   const ids: string[] = [];
   const bindings: Record<string, string> = {};
-  for (const entry of entries.filter((item) => item.isFile() && item.name.endsWith(".md"))) {
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) throw new ProjectPathIntegrityError(`${directory}/${entry.name}`);
+    if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
     const relativePath = `${directory}/${entry.name}`;
-    const content = await readFile(join(directoryPath, entry.name), "utf8");
+    const content = await readProjectText({ projectRoot: root, pointer: relativePath, maxBytes: 16 * 1024 * 1024 });
     const parsed = parsePersistedProjectState(objectType, relativePath, () => parseMarkdownObject(content, schema));
     const object = parsed.object;
     if (Object.prototype.hasOwnProperty.call(bindings, object.id)) throw new Error(`duplicate object id ${object.id} in ${directory}`);
@@ -166,16 +165,17 @@ export interface CurrentProjectSnapshot {
 }
 
 export async function readCurrentProjectSnapshot(projectRoot: string): Promise<CurrentProjectSnapshot> {
-  const manifestContent = await readFile(join(projectRoot, "research-project.yaml"), "utf8");
+  const manifestContent = await readProjectText({ projectRoot, pointer: "research-project.yaml", maxBytes: 16 * 1024 * 1024 });
   const manifest = parsePersistedProjectState("ProjectManifest", "research-project.yaml", () => parseManifest(manifestContent));
-  const claimsRoot = join(projectRoot, "research", "claims");
-  const claimEntries = await readDirectoryOrEmpty(claimsRoot);
+  const claimEntries = await readDirectoryOrEmpty(projectRoot, "research/claims");
   const claimVersions: Record<string, number> = {};
   const claimBindings: Record<string, string> = {};
   const claims: CurrentProjectSnapshot["claims"] = [];
-  for (const entry of claimEntries.filter((item) => item.isFile() && item.name.endsWith(".md"))) {
+  for (const entry of claimEntries) {
+    if (entry.isSymbolicLink()) throw new ProjectPathIntegrityError(`research/claims/${entry.name}`);
+    if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
     const relativePath = `research/claims/${entry.name}`;
-    const content = await readFile(join(claimsRoot, entry.name), "utf8");
+    const content = await readProjectText({ projectRoot, pointer: relativePath, maxBytes: 16 * 1024 * 1024 });
     const parsed = parsePersistedProjectState("Claim", relativePath, () => parseMarkdownObject(content, StrictClaimBindingSchema));
     const claim = parsed.object;
     PortableFileIdentifierSchema.parse(claim.id);
@@ -185,12 +185,13 @@ export async function readCurrentProjectSnapshot(projectRoot: string): Promise<C
     claims.push(parsed);
   }
 
-  const factsRoot = join(projectRoot, "extracted", "documents");
-  const documentEntries = await readDirectoryOrEmpty(factsRoot);
+  const documentEntries = await readDirectoryOrEmpty(projectRoot, "extracted/documents");
   const factIds: string[] = [];
   const factBindings: Record<string, string> = {};
-  for (const entry of documentEntries.filter((item) => item.isDirectory())) {
-    const content = await readTextOrEmpty(join(factsRoot, entry.name, "facts.jsonl"));
+  for (const entry of documentEntries) {
+    if (entry.isSymbolicLink()) throw new ProjectPathIntegrityError(`extracted/documents/${entry.name}`);
+    if (!entry.isDirectory()) continue;
+    const content = await readTextOrEmpty(projectRoot, `extracted/documents/${entry.name}/facts.jsonl`);
     for (const [index, line] of content.split(/\r?\n/).entries()) {
       if (!line) continue;
       const relativePath = `extracted/documents/${entry.name}/facts.jsonl:${index + 1}`;
@@ -246,7 +247,7 @@ async function validateBaselineCandidateAgainstCurrentProject(input: {
     contentBindings: current.contentBindings
   };
   if (canonicalJson(candidateContentSnapshot) !== canonicalJson(currentContentSnapshot)) {
-    throw new Error("stale baseline candidate: current project content snapshot changed");
+    throw new StaleStateError(candidate.candidatePath);
   }
   return { candidate, claims: current.claims };
 }
@@ -261,9 +262,9 @@ async function preflightInitialBaselineApprovalUnlocked(input: {
   claims: CurrentProjectSnapshot["claims"];
 }> {
   const candidateId = PortableFileIdentifierSchema.parse(input.candidateId);
-  const candidatePath = join(input.projectRoot, ".research", "baseline-candidates", `${candidateId}.json`);
-  const candidateContent = await readFile(candidatePath, "utf8");
-  const candidate = parsePersistedProjectState("BaselineCandidate", `.research/baseline-candidates/${candidateId}.json`, () => BaselineCandidateSchema.parse(JSON.parse(candidateContent)));
+  const candidatePointer = `.research/baseline-candidates/${candidateId}.json`;
+  const candidateContent = await readProjectText({ projectRoot: input.projectRoot, pointer: candidatePointer, maxBytes: 16 * 1024 * 1024 });
+  const candidate = parsePersistedProjectState("BaselineCandidate", candidatePointer, () => BaselineCandidateSchema.parse(JSON.parse(candidateContent)));
   if (candidate.id !== candidateId) throw new Error("baseline candidate identity does not match its path");
   const current = await validateBaselineCandidateAgainstCurrentProject({ projectRoot: input.projectRoot, candidate });
   const request = validateInitialBaselineApprovalRequest(candidate, input.request, current.claims);
@@ -291,9 +292,6 @@ async function buildBaselineCandidateUnlocked(input: {
   const id = assertSafeObjectId(input.candidateId ?? `candidate_${current.projectId}`);
 
   const candidatePath = `.research/baseline-candidates/${id}.json`;
-  const absoluteCandidatePath = join(input.projectRoot, candidatePath);
-  await mkdir(join(input.projectRoot, ".research", "baseline-candidates"), { recursive: true });
-  await mkdir(join(input.projectRoot, "research", "baseline-candidates"), { recursive: true });
   const candidateSnapshot = BaselineCandidateSnapshotSchema.parse({
     id,
     projectId: current.projectId,
@@ -311,7 +309,7 @@ async function buildBaselineCandidateUnlocked(input: {
     candidateHash: hashBaselineCandidate(candidateSnapshot)
   });
   try {
-    const existingContent = await readFile(absoluteCandidatePath, "utf8");
+    const existingContent = await readProjectText({ projectRoot: input.projectRoot, pointer: candidatePath, maxBytes: 16 * 1024 * 1024 });
     const existing = parsePersistedProjectState("BaselineCandidate", candidatePath, () => BaselineCandidateSchema.parse(JSON.parse(existingContent)));
     if (existing.candidateHash !== hashBaselineCandidate(existing)) throw new Error("existing baseline candidate hash is invalid");
     const { builtAt: _existingBuiltAt, candidateHash: _existingHash, ...existingStableSnapshot } = existing;
@@ -319,14 +317,15 @@ async function buildBaselineCandidateUnlocked(input: {
     if (canonicalJson(existingStableSnapshot) === canonicalJson(candidateStableSnapshot)) return existing;
     throw new Error("existing baseline candidate does not match the current snapshot");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (!(error instanceof BoundedFileReadError) || error.code !== "REQUIRED_STATE_MISSING") throw error;
   }
-  await writeFile(absoluteCandidatePath, `${JSON.stringify(candidate, null, 2)}\n`, "utf8");
-  await writeFile(
-    join(input.projectRoot, "research", "baseline-candidates", `${id}.md`),
-    `# Baseline Candidate\n\nStatus: candidate\n\nClaims: ${Object.keys(current.claimVersions).length}\nFacts: ${candidate.factIds.length}\n\nUser confirmation is required before this becomes an accepted baseline.\n`,
-    "utf8"
-  );
+  await atomicWriteProjectText({ projectRoot: input.projectRoot, pointer: candidatePath, content: `${JSON.stringify(candidate, null, 2)}\n`, maxBytes: 16 * 1024 * 1024 });
+  await atomicWriteProjectText({
+    projectRoot: input.projectRoot,
+    pointer: `research/baseline-candidates/${id}.md`,
+    content: `# Baseline Candidate\n\nStatus: candidate\n\nClaims: ${Object.keys(current.claimVersions).length}\nFacts: ${candidate.factIds.length}\n\nUser confirmation is required before this becomes an accepted baseline.\n`,
+    maxBytes: 16 * 1024 * 1024
+  });
   return candidate;
 }
 
@@ -345,9 +344,9 @@ export async function promoteBaselineCandidate(input: {
 }): Promise<{ id: string; acceptedAt: string; manifestPath: string }> {
   return withProjectStateMutex(input.projectRoot, async () => {
     const candidateId = PortableFileIdentifierSchema.parse(input.candidateId);
-    const candidatePath = join(input.projectRoot, ".research", "baseline-candidates", `${candidateId}.json`);
-    const candidateContent = await readFile(candidatePath, "utf8");
-    const candidate = parsePersistedProjectState("BaselineCandidate", `.research/baseline-candidates/${candidateId}.json`, () => BaselineCandidateSchema.parse(JSON.parse(candidateContent)));
+    const candidatePointer = `.research/baseline-candidates/${candidateId}.json`;
+    const candidateContent = await readProjectText({ projectRoot: input.projectRoot, pointer: candidatePointer, maxBytes: 16 * 1024 * 1024 });
+    const candidate = parsePersistedProjectState("BaselineCandidate", candidatePointer, () => BaselineCandidateSchema.parse(JSON.parse(candidateContent)));
     if (candidate.id !== candidateId) throw new Error("baseline candidate identity does not match its path");
     const manifestPath = join(input.projectRoot, "research-project.yaml");
     const validated = await validateBaselineCandidateAgainstCurrentProject({ projectRoot: input.projectRoot, candidate });

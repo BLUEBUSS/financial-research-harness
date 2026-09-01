@@ -159,7 +159,7 @@ Task 5 提供受保护的本地 HTTP 适配层；React Review Console 尚未在�
 corepack pnpm research ui <project-root> --port 43123
 ```
 
-也可使用 `corepack pnpm research:ui <project-root> --port 43123`。启动成功只输出 `127.0.0.1` URL，不输出 session token。按 `Ctrl+C` 停止；server 会关闭监听器。端口可设为 `0` 供自动化测试选择临时端口，日常使用建议保持明确端口。
+也可使用 `corepack pnpm research:ui <project-root> --port 43123`。启动成功只输出 `127.0.0.1` URL，不输出 session token。按 `Ctrl+C` 停止；server 会关闭监听器。端口 `0` 仅供自动化测试选择临时端口，实际启动端口必须在 `1024..65535`。
 
 安全边界：
 
@@ -169,5 +169,6 @@ corepack pnpm research ui <project-root> --port 43123
 - mutation 同时要求 exact loopback `Host`、exact same-origin `Origin`、允许的 `Sec-Fetch-Site`、session header、`application/json` 和不超过 256 KiB 的严格 body；
 - 不开放 CORS 或跨域 `OPTIONS`；stale、domain rejection、integrity/recovery 使用固定有界错误，不回显 parser/source 原文；
 - review、Fact promotion 和 initial Baseline approval 均调用现有 domain service，不允许浏览器直接写研究文件。
+- mutation 文件路径逐级拒绝 symlink、junction 和 reparse redirect；Fact 已落盘但 candidate state 尚未提交时，重试会核对精确 Fact 后 recover-forward，不会重复写入。
 
 当前 API surface：`GET /api/project`、`/api/candidates`、`/api/candidates/:id`、`/api/baseline-candidate`、`/api/audit/recent`，以及对应的 candidate review/promote 与 initial Baseline approval POST route。

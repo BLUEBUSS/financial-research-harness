@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile, mkdtemp } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, symlink, unlink, writeFile, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -6,6 +6,9 @@ import { describe, expect, it } from "vitest";
 import { CandidateStore } from "./candidate-store.js";
 import { FactCandidateSchema, SourceDocumentSchema, type FactCandidate } from "../domain/schemas.js";
 import { withProjectStateMutex } from "../storage/project-state-coordinator.js";
+import { StaleStateError } from "../domain/errors.js";
+import { ProjectPathIntegrityError } from "../storage/project-path.js";
+import { ProjectStateRecoveryRequiredError } from "../storage/project-state-coordinator.js";
 
 const sourceHash = "f".repeat(64);
 
@@ -38,7 +41,63 @@ async function setup(root: string): Promise<void> {
   await writeFile(join(root, "extracted", "documents", source.id, "metadata.json"), `${JSON.stringify(source)}\n`);
 }
 
+async function directoryLink(target: string, path: string): Promise<void> {
+  await symlink(target, path, process.platform === "win32" ? "junction" : "dir");
+}
+
+async function allEntries(root: string): Promise<string[]> {
+  const entries = await readdir(root, { withFileTypes: true });
+  const result: string[] = [];
+  for (const entry of entries) {
+    result.push(entry.name);
+    if (entry.isDirectory()) result.push(...(await allEntries(join(root, entry.name))).map((child) => `${entry.name}/${child}`));
+  }
+  return result.sort();
+}
+
 describe("candidate state and promotion store", () => {
+  it("rejects a candidates junction before review creates a mutex or state outside the project", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-junction-state-"));
+    const outside = await mkdtemp(join(tmpdir(), "candidate-store-junction-state-outside-"));
+    try {
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const created = await store.create(candidate());
+      await rename(join(root, "candidates"), join(root, "candidates.original"));
+      await directoryLink(outside, join(root, "candidates"));
+      const failure = await store.review(created.id, { action: "accept", reviewer: "user", reason: "review", expectedVersion: created.version, expectedHash: store.hash(created) }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(ProjectPathIntegrityError);
+      expect(await allEntries(outside)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an extracted junction before Fact promotion writes outside the project", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-junction-fact-"));
+    const outside = await mkdtemp(join(tmpdir(), "candidate-store-junction-fact-outside-"));
+    try {
+      await setup(root);
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const created = await store.create(candidate());
+      const reviewed = await store.review(created.id, { action: "accept", reviewer: "user", reason: "review", expectedVersion: created.version, expectedHash: store.hash(created) });
+      const source = SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8")));
+      await rename(join(root, "extracted"), join(root, "extracted.original"));
+      await directoryLink(outside, join(root, "extracted"));
+      const failure = await store.promote(created.id, {
+        sourceDocument: source,
+        expectedSubjectEntityId: "entity_example",
+        expectedVersion: reviewed.object.version,
+        expectedHash: store.hash(reviewed.object)
+      }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(ProjectPathIntegrityError);
+      expect(await allEntries(outside)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
   it("records review events and enforces the pending/deferred state machine", async () => {
     const root = await mkdtemp(join(tmpdir(), "candidate-store-"));
     try {
@@ -62,7 +121,9 @@ describe("candidate state and promotion store", () => {
     try {
       const store = new CandidateStore({ root, projectId: "project_example" });
       const created = await store.create(candidate());
-      await expect(store.review("candidate_example", { action: "accept", reviewer: "user_1", reason: "stale", expectedVersion: 0, expectedHash: "0".repeat(64) })).rejects.toThrow(/stale|version|hash/i);
+      const stale = await store.review("candidate_example", { action: "accept", reviewer: "user_1", reason: "stale", expectedVersion: 1, expectedHash: "0".repeat(64) }).catch((error: unknown) => error);
+      expect(stale).toBeInstanceOf(StaleStateError);
+      expect(stale).toMatchObject({ code: "STALE_STATE", pointer: "candidates/state.json" });
       const modified = await store.review("candidate_example", { action: "modify", reviewer: "user_1", reason: "Corrected value.", expectedVersion: 1, expectedHash: store.hash(created), replacement: { value: "9007199254740994" }, reviewedAt: "2025-01-02T00:00:00Z" });
       expect(modified.object).toMatchObject({ status: "modified", version: 2, value: "9007199254740994" });
       const provenanceCandidate = await store.create(candidate({ id: "candidate_provenance" }));
@@ -82,7 +143,7 @@ describe("candidate state and promotion store", () => {
       const reviewed = await store.review("candidate_example", { action: "accept", reviewer: "user_1", reason: "Confirmed.", expectedVersion: 1, expectedHash: store.hash(await store.read("candidate_example")), reviewedAt: "2025-01-02T00:00:00Z" });
       const fact = await store.promote("candidate_example", { sourceDocument: SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8"))), expectedSubjectEntityId: "entity_example" });
       expect(fact).toMatchObject({ value: "9007199254740993", unit: "USD", period: "2025-01-01", sourceDocumentId: "doc_candidate", extractionStatus: "reviewed" });
-      await expect(store.promote("candidate_example", { sourceDocument: fact.sourceDocumentId ? SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8"))) : undefined as never, expectedSubjectEntityId: "entity_example" })).rejects.toThrow(/already|promot/i);
+      await expect(store.promote("candidate_example", { sourceDocument: fact.sourceDocumentId ? SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8"))) : undefined as never, expectedSubjectEntityId: "entity_example" })).resolves.toEqual(fact);
       expect((await readFile(join(root, "extracted", "documents", "doc_candidate", "facts.jsonl"), "utf8")).split(/\r?\n/).filter(Boolean)).toHaveLength(1);
       expect(reviewed.object.status).toBe("accepted");
     } finally {
@@ -104,13 +165,74 @@ describe("candidate state and promotion store", () => {
         expectedHash: store.hash(created)
       });
       const source = SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8")));
-      await expect(store.promote(created.id, {
+      const stale = await store.promote(created.id, {
         sourceDocument: source,
         expectedSubjectEntityId: "entity_example",
         expectedVersion: reviewed.object.version,
         expectedHash: store.hash(created)
-      })).rejects.toThrow(/stale|version|hash/i);
+      }).catch((error: unknown) => error);
+      expect(stale).toBeInstanceOf(StaleStateError);
+      expect(stale).toMatchObject({ code: "STALE_STATE", pointer: "candidates/state.json" });
       await expect(readFile(join(root, "extracted", "documents", "doc_candidate", "facts.jsonl"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers forward when the Fact write committed before candidate promotion state", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-promote-recovery-"));
+    const injected = new Error("stop after durable Fact write");
+    try {
+      await setup(root);
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const created = await store.create(candidate({ id: "candidate_promote_recovery" }));
+      const reviewed = await store.review(created.id, { action: "accept", reviewer: "user", reason: "review", expectedVersion: created.version, expectedHash: store.hash(created) });
+      const expectedHash = store.hash(reviewed.object);
+      const source = SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8")));
+      await expect(store.promote(created.id, {
+        sourceDocument: source,
+        expectedSubjectEntityId: "entity_example",
+        expectedVersion: reviewed.object.version,
+        expectedHash,
+        onStage: async (stage) => {
+          if (stage === "fact_written_before_state") throw injected;
+        }
+      })).rejects.toBe(injected);
+      expect((await store.read(created.id)).promotedFactId).toBeUndefined();
+      expect((await readFile(join(root, "extracted", "documents", "doc_candidate", "facts.jsonl"), "utf8")).split(/\r?\n/).filter(Boolean)).toHaveLength(1);
+
+      const recovered = await store.promote(created.id, { sourceDocument: source, expectedSubjectEntityId: "entity_example", expectedVersion: reviewed.object.version, expectedHash });
+      expect(recovered.id).toBe(`fact_${created.id}`);
+      expect((await store.read(created.id)).promotedFactId).toBe(recovered.id);
+      await expect(store.promote(created.id, { sourceDocument: source, expectedSubjectEntityId: "entity_example", expectedVersion: reviewed.object.version, expectedHash })).resolves.toEqual(recovered);
+      expect((await readFile(join(root, "extracted", "documents", "doc_candidate", "facts.jsonl"), "utf8")).split(/\r?\n/).filter(Boolean)).toHaveLength(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies missing or conflicting Fact recovery state as recovery-required", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-promote-recovery-invalid-"));
+    try {
+      await setup(root);
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const created = await store.create(candidate({ id: "candidate_promote_invalid" }));
+      const reviewed = await store.review(created.id, { action: "accept", reviewer: "user", reason: "review", expectedVersion: created.version, expectedHash: store.hash(created) });
+      const expectedHash = store.hash(reviewed.object);
+      const source = SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8")));
+      const factPath = join(root, "extracted", "documents", "doc_candidate", "facts.jsonl");
+      await writeFile(factPath, `${JSON.stringify({ id: `fact_${created.id}`, subjectEntityId: "entity_example", predicate: "revenue", value: "different", unit: "USD", period: "2025-01-01", sourceDocumentId: "doc_candidate", sourceLocator: "different", extractionStatus: "reviewed" })}\n`, "utf8");
+      const conflict = await store.promote(created.id, { sourceDocument: source, expectedSubjectEntityId: "entity_example", expectedVersion: reviewed.object.version, expectedHash }).catch((error: unknown) => error);
+      expect(conflict).toBeInstanceOf(ProjectStateRecoveryRequiredError);
+      expect(conflict).toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED", path: "extracted/documents/doc_candidate/facts.jsonl" });
+
+      await writeFile(factPath, "", "utf8");
+      const promoted = await store.promote(created.id, { sourceDocument: source, expectedSubjectEntityId: "entity_example", expectedVersion: reviewed.object.version, expectedHash });
+      await unlink(factPath);
+      const missing = await store.promote(created.id, { sourceDocument: source, expectedSubjectEntityId: "entity_example", expectedVersion: reviewed.object.version, expectedHash }).catch((error: unknown) => error);
+      expect(missing).toBeInstanceOf(ProjectStateRecoveryRequiredError);
+      expect(missing).toMatchObject({ path: "extracted/documents/doc_candidate/facts.jsonl" });
+      expect(promoted.id).toBe(`fact_${created.id}`);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -199,8 +321,8 @@ describe("candidate state and promotion store", () => {
         store.promote("candidate_promote_race", { sourceDocument: source, expectedSubjectEntityId: "entity_example" }),
         store.promote("candidate_promote_race", { sourceDocument: source, expectedSubjectEntityId: "entity_example" })
       ]);
-      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
-      expect(results.filter((result) => result.status === "rejected")[0]).toMatchObject({ reason: expect.objectContaining({ message: expect.stringMatching(/already|promot/i) }) });
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(2);
+      expect(results.every((result) => result.status === "fulfilled" && result.value.id === "fact_candidate_promote_race")).toBe(true);
       expect((await readFile(join(root, "extracted", "documents", "doc_candidate", "facts.jsonl"), "utf8")).split(/\r?\n/).filter(Boolean)).toHaveLength(1);
     } finally {
       await rm(root, { recursive: true, force: true });

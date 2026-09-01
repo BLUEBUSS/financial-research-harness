@@ -97,7 +97,7 @@ export async function runCli(args: string[], io: CliIO = {
         if (extras.length !== 2 || extras[0] !== "--port" || !/^\d+$/.test(extras[1] ?? "")) throw new Error("usage: ui <project> [--port <n>]");
         port = Number(extras[1]);
       }
-      if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error("port must be between 0 and 65535");
+      if (!Number.isInteger(port) || port < 0 || port > 65_535 || (port !== 0 && port < 1024)) throw new Error("port must be 0 for tests or between 1024 and 65535");
       const launch = io.launchLocalApi ?? ((value: { projectRoot: string; port: number }) => launchLocalResearchApi(value));
       const handle = await launch({ projectRoot: resolve(first), port });
       write(io, { status: "listening", url: handle.url });

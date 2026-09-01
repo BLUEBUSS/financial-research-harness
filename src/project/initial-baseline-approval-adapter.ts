@@ -1,5 +1,4 @@
 import type { Dirent } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { SafeRelativePathSchema, type Baseline, type InitialBaselineApprovalAudit } from "../domain/schemas.js";
 import {
@@ -10,6 +9,7 @@ import { PersistedProjectStateError, ProjectStateRecoveryRequiredError, parsePer
 import { readBoundedProjectText } from "../storage/bounded-file.js";
 import type { InitialBaselineApprovalResult } from "./initial-baseline-approval.js";
 import { parseManifest } from "./manifest.js";
+import { listProjectDirectory } from "../storage/project-path.js";
 
 export async function readInitialBaselineApprovalProjectId(projectRoot: string): Promise<string> {
   let content: string;
@@ -75,8 +75,8 @@ async function readBoundedApprovalFile(projectRoot: string, pointer: string): Pr
   return readBoundedProjectText({ projectRoot, pointer: SafeRelativePathSchema.parse(pointer), maxBytes: MAX_APPROVAL_FILE_BYTES });
 }
 
-async function strictJsonEntries(directory: string): Promise<Dirent<string>[]> {
-  const entries = await readdir(directory, { withFileTypes: true, encoding: "utf8" });
+async function strictJsonEntries(projectRoot: string, pointer: string): Promise<Dirent<string>[]> {
+  const entries = await listProjectDirectory({ projectRoot, pointer, allowMissing: true });
   if (entries.length > MAX_APPROVAL_RECORDS) throw new Error("initial baseline approval record directory exceeds its bounded entry limit");
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) throw new Error("unexpected initial baseline approval record directory entry");
@@ -92,22 +92,9 @@ async function assertExactPlannedFile(projectRoot: string, plan: { path: string;
 }
 
 export async function readCommittedInitialBaselineApprovalRecords(projectRoot: string, projectId: string): Promise<CommittedInitialBaselineApprovalRecord[]> {
-  const journalDirectory = join(projectRoot, ".research", "initial-baseline-approvals", "journals");
-  const auditDirectory = join(projectRoot, ".research", "initial-baseline-approvals", "audits");
-  let journalEntries;
-  let auditEntries;
-  try {
-    [journalEntries, auditEntries] = await Promise.all([strictJsonEntries(journalDirectory), strictJsonEntries(auditDirectory)]);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      const [journalMissing, auditMissing] = await Promise.all([
-        stat(journalDirectory).then(() => false).catch((candidate) => (candidate as NodeJS.ErrnoException).code === "ENOENT"),
-        stat(auditDirectory).then(() => false).catch((candidate) => (candidate as NodeJS.ErrnoException).code === "ENOENT")
-      ]);
-      if (journalMissing && auditMissing) return [];
-    }
-    throw error;
-  }
+  const journalDirectory = ".research/initial-baseline-approvals/journals";
+  const auditDirectory = ".research/initial-baseline-approvals/audits";
+  const [journalEntries, auditEntries] = await Promise.all([strictJsonEntries(projectRoot, journalDirectory), strictJsonEntries(projectRoot, auditDirectory)]);
   const auditsByName = new Map(auditEntries.map((entry) => [entry.name, entry]));
   const records: CommittedInitialBaselineApprovalRecord[] = [];
   for (const entry of [...journalEntries].sort((left, right) => left.name.localeCompare(right.name))) {
@@ -129,7 +116,7 @@ export async function readCommittedInitialBaselineApprovalRecords(projectRoot: s
       candidate: journal.candidate,
       claimAfterBindings: journal.claims.map((claim) => ({ claimId: claim.claimId, version: claim.after.object.version, hash: claim.afterHash })),
       auditPointer: safeProjectPointer(projectRoot, join(projectRoot, journal.auditFile.path)),
-      journalPointer: safeProjectPointer(projectRoot, join(journalDirectory, entry.name)),
+      journalPointer: safeProjectPointer(projectRoot, join(projectRoot, journalDirectory, entry.name)),
       baselinePointer: safeProjectPointer(projectRoot, join(projectRoot, journal.baseline.objectFile.path)),
       summaryPointer: safeProjectPointer(projectRoot, join(projectRoot, journal.baseline.summaryFile.path)),
       summaryHash: journal.baseline.summaryFile.hash

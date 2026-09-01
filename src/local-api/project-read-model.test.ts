@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, unlink, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { canonicalJson } from "../change/assessment-hash.js";
 import { CandidateStore } from "../candidates/candidate-store.js";
 import {
@@ -124,9 +124,9 @@ async function writeLegacyBaselineArchive(root: string, baselineCandidate: Await
   await writeFile(join(root, summaryArchivePath), summary, "utf8");
 }
 
-async function createAcceptedProject(): Promise<{ root: string; candidates: FactCandidate[] }> {
+async function createAcceptedProjectFresh(trackRoot = true): Promise<{ root: string; candidates: FactCandidate[] }> {
   const root = await mkdtemp(join(tmpdir(), "review-console-accepted-"));
-  roots.push(root);
+  if (trackRoot) roots.push(root);
   process.env.FRH_SEC_USER_AGENT = USER_AGENT_SENTINEL;
   await initializeProject({
     root,
@@ -272,6 +272,42 @@ async function createAcceptedProject(): Promise<{ root: string; candidates: Fact
   return { root, candidates };
 }
 
+let acceptedTemplatePromise: Promise<{ root: string; candidates: FactCandidate[] }> | undefined;
+
+async function createAcceptedProject(): Promise<{ root: string; candidates: FactCandidate[] }> {
+  const template = await (acceptedTemplatePromise ??= createAcceptedProjectFresh(false));
+  process.env.FRH_SEC_USER_AGENT = USER_AGENT_SENTINEL;
+  const parent = await mkdtemp(join(tmpdir(), "review-console-accepted-clone-"));
+  roots.push(parent);
+  const root = join(parent, "project");
+  await cp(template.root, root, { recursive: true });
+  await Promise.all([
+    rm(join(root, ".research", "project-state.mutex"), { force: true }),
+    rm(join(root, ".research", "project-state.mutex-wal"), { force: true }),
+    rm(join(root, ".research", "project-state.mutex-shm"), { force: true }),
+    rm(join(root, ".research", "mutexes", "candidate-state.sqlite"), { force: true }),
+    rm(join(root, ".research", "mutexes", "candidate-state.sqlite-wal"), { force: true }),
+    rm(join(root, ".research", "mutexes", "candidate-state.sqlite-shm"), { force: true })
+  ]);
+  for (const window of ["baseline", "update"] as const) {
+    const checkpointPath = join(root, ".research", "dogfood", `${window}.checkpoint.json`);
+    try {
+      const checkpoint = JSON.parse(await readFile(checkpointPath, "utf8"));
+      const { checkpointHash: _checkpointHash, ...snapshot } = checkpoint;
+      snapshot.diagnostics.fullPath = join(root, ".research", "dogfood", "diagnostics", `${window}-${snapshot.diagnostics.fullHash}.json`);
+      await writeFile(checkpointPath, `${JSON.stringify({ ...snapshot, checkpointHash: hash(snapshot) }, null, 2)}\n`, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return { root, candidates: structuredClone(template.candidates) };
+}
+
+afterAll(async () => {
+  const template = await acceptedTemplatePromise;
+  if (template) await rm(template.root, { recursive: true, force: true });
+});
+
 function assertNoSensitiveContent(value: unknown): void {
   const text = JSON.stringify(value);
   for (const sentinel of [SOURCE_BODY_SENTINEL, ARTIFACT_BODY_SENTINEL, CLAIM_BODY_SENTINEL, JOURNAL_BODY_SENTINEL, USER_AGENT_SENTINEL]) {
@@ -281,6 +317,23 @@ function assertNoSensitiveContent(value: unknown): void {
 }
 
 describe("bounded Review Console project read model", { timeout: 30_000 }, () => {
+  it("projects an accepted initial Baseline as baseline_complete even when the last dogfood checkpoint awaited promotion", async () => {
+    const { root } = await createAcceptedProject();
+    const checkpointPath = join(root, ".research", "dogfood", "baseline.checkpoint.json");
+    const checkpoint = JSON.parse(await readFile(checkpointPath, "utf8"));
+    const { checkpointHash: _checkpointHash, ...stale } = {
+      ...checkpoint,
+      stage: "baseline_awaiting_user_promotion",
+      nextRequiredAction: "user must explicitly promote baseline candidate candidate_project_nvda"
+    };
+    await writeFile(checkpointPath, `${JSON.stringify({ ...stale, checkpointHash: hash(stale) }, null, 2)}\n`, "utf8");
+
+    const overview = await readProjectOverview(root);
+    expect(overview.project.acceptedBaselineId).toBe("candidate_project_nvda");
+    expect(overview.dogfood.baseline).toMatchObject({ stage: "baseline_complete", nextRequiredAction: "Run the update window." });
+    expect(overview.dogfood.baseline?.nextRequiredAction).not.toMatch(/promote/i);
+  });
+
   it("exports only the bounded Review Console entrypoints needed by later adapters", () => {
     expect(publicApi).toMatchObject({
       readProjectOverview: expect.any(Function),

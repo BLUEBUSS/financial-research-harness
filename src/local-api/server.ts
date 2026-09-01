@@ -181,11 +181,13 @@ function errorCode(error: unknown): string {
 
 function domainProblem(error: unknown): ApiProblem {
   const code = errorCode(error);
+  if (code === "STALE_STATE") return new ApiProblem(409, "STALE_STATE", "Research state changed; refresh before retrying.", "refresh");
   if (code === "PROJECT_STATE_RECOVERY_REQUIRED" || code === "PROJECT_STATE_PARSE_FAILED") {
     const rawPointer = typeof error === "object" && error !== null && "path" in error && typeof error.path === "string" ? error.path : undefined;
     const pointer = rawPointer && !/^(?:[A-Za-z]:[\\/]|[\\/])/.test(rawPointer) && !rawPointer.split(/[\\/]/).includes("..") ? rawPointer.replaceAll("\\", "/") : undefined;
     return new ApiProblem(503, "RECOVERY_REQUIRED", "Stored research state requires recovery.", "recover", pointer);
   }
+  if (code === "PROJECT_PATH_INTEGRITY_FAILED") return new ApiProblem(503, "INTEGRITY_CHECK_FAILED", "Stored research state failed integrity checks.", "recover");
   return new ApiProblem(422, "DOMAIN_REJECTED", "The research domain rejected this mutation.");
 }
 
@@ -202,6 +204,10 @@ function assertHost(request: IncomingMessage, authority: string): void {
 function assertGetOrigin(request: IncomingMessage, origin: string): void {
   const supplied = exactSingleHeader(request, "origin");
   if (supplied !== undefined && supplied !== origin) throw new ApiProblem(403, "ORIGIN_FORBIDDEN", "Request origin is not allowed.");
+  const fetchSiteValues = headerValues(request, "sec-fetch-site");
+  if (fetchSiteValues.length > 1 || (fetchSiteValues[0] !== undefined && fetchSiteValues[0] !== "none" && fetchSiteValues[0] !== "same-origin")) {
+    throw new ApiProblem(403, "ORIGIN_FORBIDDEN", "Cross-site reads are not allowed.");
+  }
 }
 
 function assertMutationBoundary(request: IncomingMessage, input: {
@@ -215,8 +221,8 @@ function assertMutationBoundary(request: IncomingMessage, input: {
   } else if (suppliedOrigin !== input.origin) {
     throw new ApiProblem(403, "ORIGIN_FORBIDDEN", "Mutation origin is not allowed.");
   }
-  const fetchSite = exactSingleHeader(request, "sec-fetch-site");
-  if (fetchSite !== undefined && fetchSite !== "same-origin" && fetchSite !== "same-site") {
+  const fetchSiteValues = headerValues(request, "sec-fetch-site");
+  if (fetchSiteValues.length > 1 || (fetchSiteValues[0] !== undefined && fetchSiteValues[0] !== "same-origin")) {
     throw new ApiProblem(403, "ORIGIN_FORBIDDEN", "Cross-site mutations are not allowed.");
   }
   const session = exactSingleHeader(request, "x-research-session");
@@ -224,11 +230,11 @@ function assertMutationBoundary(request: IncomingMessage, input: {
   if (!sessionMatches(session, input.expectedSessionDigest)) throw new ApiProblem(403, "SESSION_INVALID", "Research session is invalid.");
 }
 
-function parseRawPath(request: IncomingMessage): { rawPath: string; url: URL } {
+function parseRawPath(request: IncomingMessage): { rawPath: string; url: URL; hasRawQuery: boolean } {
   const raw = request.url ?? "/";
   if (raw.length > 8_192 || /[\u0000-\u001f\u007f]/.test(raw)) throw new ApiProblem(400, "INVALID_INPUT", "Request target is invalid.");
   const url = new URL(raw, "http://127.0.0.1");
-  return { rawPath: raw.split("?", 1)[0]!, url };
+  return { rawPath: raw.split("?", 1)[0]!, url, hasRawQuery: raw.includes("?") };
 }
 
 function exactQuery(url: URL, allowed: readonly string[]): Record<string, string> {
@@ -294,8 +300,8 @@ async function readJsonBody(request: IncomingMessage, timeoutMs: number): Promis
   });
 }
 
-function assertNoQuery(url: URL): void {
-  if ([...url.searchParams].length > 0) throw new ApiProblem(400, "INVALID_INPUT", "Query parameters are invalid.");
+function assertNoQuery(url: URL, hasRawQuery: boolean): void {
+  if (hasRawQuery || [...url.searchParams].length > 0) throw new ApiProblem(400, "INVALID_INPUT", "Query parameters are invalid.");
 }
 
 async function diagnoseCandidate(projectRoot: string, id: string): Promise<ReturnType<typeof readCandidateDetail>> {
@@ -316,7 +322,9 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
   } catch {
     throw new Error("LOCAL_API_PROJECT_INVALID");
   }
-  const port = z.number().int().min(0).max(65_535).parse(input.port ?? DEFAULT_PORT);
+  const portInput = z.number().int().min(0).max(65_535).parse(input.port ?? DEFAULT_PORT);
+  if (portInput !== 0 && portInput < 1024) throw new Error("LOCAL_API_PORT_INVALID");
+  const port = portInput;
   const requestTimeoutMs = z.number().int().min(100).max(120_000).parse(input.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
   const sessionToken = input.testOnlySessionToken === undefined ? randomBytes(32).toString("hex") : sha256.parse(input.testOnlySessionToken);
   const expectedSessionDigest = createHash("sha256").update(sessionToken, "utf8").digest();
@@ -327,7 +335,7 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
   const server = createServer(async (request, response) => {
     try {
       assertHost(request, authority);
-      const { rawPath, url } = parseRawPath(request);
+      const { rawPath, url, hasRawQuery } = parseRawPath(request);
       const method = request.method ?? "GET";
       if (method === "OPTIONS") throw new ApiProblem(405, "METHOD_NOT_ALLOWED", "Method is not allowed.");
       if (method === "GET") assertGetOrigin(request, origin);
@@ -335,13 +343,13 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
       else throw new ApiProblem(405, "METHOD_NOT_ALLOWED", "Method is not allowed.");
 
       if (method === "GET" && rawPath === "/") {
-        assertNoQuery(url);
+        assertNoQuery(url, hasRawQuery);
         const html = `<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="research-session" content="${sessionToken}"><title>Financial Research Review Console</title></head><body><main><h1>Financial Research Review Console</h1><p>The local API is ready.</p></main></body></html>\n`;
         send(response, 200, "text/html; charset=utf-8", html);
         return;
       }
       if (method === "GET" && rawPath === "/api/project") {
-        assertNoQuery(url);
+        assertNoQuery(url, hasRawQuery);
         sendJson(response, 200, await readProjectOverview(projectRoot));
         return;
       }
@@ -357,7 +365,7 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
         return;
       }
       if (method === "GET" && rawPath === "/api/baseline-candidate") {
-        assertNoQuery(url);
+        assertNoQuery(url, hasRawQuery);
         sendJson(response, 200, await readBaselineCandidateView(projectRoot));
         return;
       }
@@ -369,13 +377,13 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
       }
       const candidateDetailMatch = /^\/api\/candidates\/([^/]+)$/.exec(rawPath);
       if (method === "GET" && candidateDetailMatch) {
-        assertNoQuery(url);
+        assertNoQuery(url, hasRawQuery);
         sendJson(response, 200, await readCandidateDetail(projectRoot, candidateIdFromSegment(candidateDetailMatch[1]!)));
         return;
       }
       const reviewMatch = /^\/api\/candidates\/([^/]+)\/review$/.exec(rawPath);
       if (method === "POST" && reviewMatch) {
-        assertNoQuery(url);
+        assertNoQuery(url, hasRawQuery);
         const id = candidateIdFromSegment(reviewMatch[1]!);
         const body = ReviewRequestSchema.parse(await readJsonBody(request, requestTimeoutMs));
         const before = await diagnoseCandidate(projectRoot, id);
@@ -410,11 +418,11 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
       }
       const promoteMatch = /^\/api\/candidates\/([^/]+)\/promote$/.exec(rawPath);
       if (method === "POST" && promoteMatch) {
-        assertNoQuery(url);
+        assertNoQuery(url, hasRawQuery);
         const id = candidateIdFromSegment(promoteMatch[1]!);
         const body = PromoteRequestSchema.parse(await readJsonBody(request, requestTimeoutMs));
         const detail = await diagnoseCandidate(projectRoot, id);
-        if (detail.version !== body.expectedVersion || detail.currentHash !== body.expectedHash) {
+        if (!detail.promotedFactId && (detail.version !== body.expectedVersion || detail.currentHash !== body.expectedHash)) {
           throw new ApiProblem(409, "STALE_STATE", "Candidate state changed; refresh before retrying.", "refresh");
         }
         let sourceDocument;
@@ -445,7 +453,7 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
           return;
         } catch (error) {
           const current = await diagnoseCandidate(projectRoot, id);
-          if (current.version !== body.expectedVersion || current.currentHash !== body.expectedHash) {
+          if (!current.promotedFactId && (current.version !== body.expectedVersion || current.currentHash !== body.expectedHash)) {
             throw new ApiProblem(409, "STALE_STATE", "Candidate state changed; refresh before retrying.", "refresh");
           }
           throw domainProblem(error);
@@ -453,16 +461,14 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
       }
       const approvalMatch = /^\/api\/baseline-candidate\/([^/]+)\/approve-initial$/.exec(rawPath);
       if (method === "POST" && approvalMatch) {
-        assertNoQuery(url);
+        assertNoQuery(url, hasRawQuery);
         const candidateId = candidateIdFromSegment(approvalMatch[1]!);
         const body = InitialApprovalBodySchema.parse(await readJsonBody(request, requestTimeoutMs));
         let current: Awaited<ReturnType<typeof readBaselineCandidateView>> | undefined;
-        let preflightReadError: ReviewConsoleReadError | undefined;
         try {
           current = await readBaselineCandidateView(projectRoot);
         } catch (error) {
-          if (!(error instanceof ReviewConsoleReadError)) throw error;
-          preflightReadError = error;
+          if (!(error instanceof ReviewConsoleReadError) || error.code !== "RECOVERY_REQUIRED") throw error;
         }
         if (current) {
           if (current.state === "none" || current.candidate.id !== candidateId) throw new ApiProblem(404, "NOT_FOUND", "Baseline candidate was not found.");
@@ -494,7 +500,6 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
           sendJson(response, 200, { ...boundedSummary, auditId: approvalId });
           return;
         } catch (error) {
-          if (preflightReadError) throw readProblem(preflightReadError);
           throw domainProblem(error);
         }
       }

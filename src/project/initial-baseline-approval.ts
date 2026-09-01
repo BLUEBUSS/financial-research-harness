@@ -1,5 +1,4 @@
-import { mkdir, readdir, readFile, rm } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { parse as parseYaml, stringify } from "yaml";
 import { canonicalJson } from "../change/assessment-hash.js";
 import {
@@ -14,7 +13,6 @@ import {
   type InitialBaselineApprovalAudit,
   type InitialBaselineApprovalRequest
 } from "../domain/schemas.js";
-import { atomicWriteText } from "../storage/atomic-write.js";
 import {
   ClaimJournalEntrySchema,
   ClaimSnapshotSchema,
@@ -50,6 +48,15 @@ import {
   preflightInitialBaselineApproval,
   readCurrentProjectSnapshot
 } from "./baseline-candidate.js";
+import { StaleStateError } from "../domain/errors.js";
+import {
+  atomicWriteProjectText,
+  listProjectDirectory,
+  ProjectPathIntegrityError,
+  readOptionalProjectText,
+  readProjectText,
+  removeProjectFile
+} from "../storage/project-path.js";
 
 export type InitialBaselineApprovalStage =
   | "journal_prepared"
@@ -74,6 +81,7 @@ async function asRecoveryRequired<T>(
       preserve?.(error)
       || error instanceof ProjectStateRecoveryRequiredError
       || error instanceof PersistedProjectStateError
+      || error instanceof ProjectPathIntegrityError
     ) {
       throw error;
     }
@@ -96,13 +104,8 @@ export interface InitialBaselineApprovalResult {
 
 const StrictManifestSchema = ProjectManifestSchema.strict();
 
-async function readOptionalText(path: string): Promise<string | undefined> {
-  try {
-    return await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
+async function readOptionalText(projectRoot: string, pointer: string): Promise<string | undefined> {
+  return readOptionalProjectText({ projectRoot, pointer, maxBytes: 16 * 1024 * 1024 });
 }
 
 function absolute(projectRoot: string, relativePath: string): string {
@@ -131,13 +134,13 @@ async function readClaimJournalState(
   projectRoot: string,
   entry: ClaimJournalEntry
 ): Promise<"before" | "after"> {
-  const content = await readFile(absolute(projectRoot, entry.path), "utf8");
+  const content = await readProjectText({ projectRoot, pointer: entry.path, maxBytes: 16 * 1024 * 1024 });
   const snapshot = parsePersistedProjectState("Claim", entry.path, () => claimSnapshotFromText(content));
-  if (snapshot.object.id !== entry.claimId) throw new Error(`unexpected recovery Claim identity for ${entry.claimId}`);
+  if (snapshot.object.id !== entry.claimId) throw new StaleStateError(entry.path);
   const hash = hashClaimSnapshot(snapshot);
   if (hash === entry.beforeHash) return "before";
   if (hash === entry.afterHash) return "after";
-  throw new Error(`unexpected recovery Claim hash for ${entry.claimId}`);
+  throw new StaleStateError(entry.path);
 }
 
 async function validateJournalProjectState(projectRoot: string, journal: InitialBaselineApprovalJournal): Promise<{
@@ -147,10 +150,10 @@ async function validateJournalProjectState(projectRoot: string, journal: Initial
   auditState: "missing" | "exact";
   manifestState: "before" | "after";
 }> {
-  const candidateText = await readFile(absolute(projectRoot, journal.candidate.path), "utf8");
+  const candidateText = await readProjectText({ projectRoot, pointer: journal.candidate.path, maxBytes: 16 * 1024 * 1024 });
   const candidate = parsePersistedProjectState("BaselineCandidate", journal.candidate.path, () => BaselineCandidateSchema.parse(JSON.parse(candidateText)));
   if (candidate.id !== journal.candidate.id || candidate.candidateHash !== journal.candidate.hash || hashBaselineCandidate(candidate) !== journal.candidate.hash) {
-    throw new Error("stale recovery state: baseline candidate changed");
+    throw new StaleStateError(journal.candidate.path);
   }
 
   const current = await readCurrentProjectSnapshot(projectRoot);
@@ -187,15 +190,15 @@ async function validateJournalProjectState(projectRoot: string, journal: Initial
   }
 
   const baselineObjectState = assertExactFileState(
-    await readOptionalText(absolute(projectRoot, journal.baseline.objectFile.path)),
+    await readOptionalText(projectRoot, journal.baseline.objectFile.path),
     journal.baseline.objectFile
   );
   const baselineSummaryState = assertExactFileState(
-    await readOptionalText(absolute(projectRoot, journal.baseline.summaryFile.path)),
+    await readOptionalText(projectRoot, journal.baseline.summaryFile.path),
     journal.baseline.summaryFile
   );
   const auditState = assertExactFileState(
-    await readOptionalText(absolute(projectRoot, journal.auditFile.path)),
+    await readOptionalText(projectRoot, journal.auditFile.path),
     journal.auditFile
   );
   if (baselineSummaryState === "exact" && baselineObjectState !== "exact") {
@@ -208,7 +211,7 @@ async function validateJournalProjectState(projectRoot: string, journal: Initial
     throw new Error("unexpected recovery state: Baseline exists before all Claims are active");
   }
 
-  const manifestContent = await readFile(absolute(projectRoot, journal.manifest.path), "utf8");
+  const manifestContent = await readProjectText({ projectRoot, pointer: journal.manifest.path, maxBytes: 16 * 1024 * 1024 });
   parseStrictManifest(manifestContent);
   const manifestHash = hashText(manifestContent);
   const manifestState = manifestHash === journal.manifest.beforeHash && manifestContent === journal.manifest.beforeContent
@@ -233,15 +236,14 @@ async function validateJournalProjectState(projectRoot: string, journal: Initial
 }
 
 async function writePlannedFile(projectRoot: string, plan: StoredFilePlan): Promise<void> {
-  const path = absolute(projectRoot, plan.path);
-  await mkdir(dirname(path), { recursive: true });
-  await atomicWriteText(path, plan.content);
+  const written = await atomicWriteProjectText({ projectRoot, pointer: plan.path, content: plan.content, maxBytes: 16 * 1024 * 1024 });
+  if (written.contentHash !== plan.hash) throw new ProjectPathIntegrityError(plan.path);
 }
 
 async function ensurePlannedFile(projectRoot: string, plan: StoredFilePlan): Promise<void> {
-  const current = assertExactFileState(await readOptionalText(absolute(projectRoot, plan.path)), plan);
+  const current = assertExactFileState(await readOptionalText(projectRoot, plan.path), plan);
   if (current === "missing") await writePlannedFile(projectRoot, plan);
-  if (assertExactFileState(await readOptionalText(absolute(projectRoot, plan.path)), plan) !== "exact") {
+  if (assertExactFileState(await readOptionalText(projectRoot, plan.path), plan) !== "exact") {
     throw new Error(`unexpected recovery state after writing ${plan.path}`);
   }
 }
@@ -300,7 +302,7 @@ async function writeCommittedJournal(
   });
   if (committed.planHash !== planHash(committed)) throw new Error("committed journal plan hash changed unexpectedly");
   assertJournalIntegrity(committed);
-  await atomicWriteText(journalPath, `${JSON.stringify(committed, null, 2)}\n`);
+  await atomicWriteProjectText({ projectRoot, pointer: journalRecoveryPath(projectRoot, journalPath), content: `${JSON.stringify(committed, null, 2)}\n`, maxBytes: 16 * 1024 * 1024 });
   return resultFromJournal(projectRoot, journalPath, committed);
 }
 
@@ -308,9 +310,9 @@ async function validateCommittedApprovalRecords(
   projectRoot: string,
   journal: CommittedInitialBaselineApprovalJournal
 ): Promise<void> {
-  const baselineObjectContent = await readOptionalText(absolute(projectRoot, journal.baseline.objectFile.path));
-  const baselineSummaryContent = await readOptionalText(absolute(projectRoot, journal.baseline.summaryFile.path));
-  const auditContent = await readOptionalText(absolute(projectRoot, journal.auditFile.path));
+  const baselineObjectContent = await readOptionalText(projectRoot, journal.baseline.objectFile.path);
+  const baselineSummaryContent = await readOptionalText(projectRoot, journal.baseline.summaryFile.path);
+  const auditContent = await readOptionalText(projectRoot, journal.auditFile.path);
   if (
     assertExactFileState(baselineObjectContent, journal.baseline.objectFile) !== "exact"
     || assertExactFileState(baselineSummaryContent, journal.baseline.summaryFile) !== "exact"
@@ -346,7 +348,7 @@ async function recoverForward(
     const entry = journal.claims[index];
     const claimState = await readClaimJournalState(projectRoot, entry);
     if (claimState === "before") {
-      await atomicWriteText(absolute(projectRoot, entry.path), serializeMarkdownObject(entry.after.object, entry.after.body));
+      await atomicWriteProjectText({ projectRoot, pointer: entry.path, content: serializeMarkdownObject(entry.after.object, entry.after.body), maxBytes: 16 * 1024 * 1024 });
     }
     if (await readClaimJournalState(projectRoot, entry) !== "after") {
       throw new Error(`unexpected recovery Claim state after replacing ${entry.claimId}`);
@@ -360,7 +362,7 @@ async function recoverForward(
   await ensurePlannedFile(projectRoot, journal.auditFile);
   await onStage?.("before_manifest_commit", { journalPath });
   assertReadyForManifestCommit(await validateJournalProjectState(projectRoot, journal));
-  await atomicWriteText(absolute(projectRoot, journal.manifest.path), journal.manifest.afterContent);
+  await atomicWriteProjectText({ projectRoot, pointer: journal.manifest.path, content: journal.manifest.afterContent, maxBytes: 16 * 1024 * 1024 });
   const afterManifest = await validateJournalProjectState(projectRoot, journal);
   if (afterManifest.manifestState !== "after") throw new Error("manifest pointer did not commit to the approved Baseline");
   await onStage?.("manifest_committed", { journalPath });
@@ -522,29 +524,23 @@ async function findJournalForRequest(input: {
   request: InitialBaselineApprovalRequest;
   candidateId: string;
 }): Promise<{ journalPath: string; journal: InitialBaselineApprovalJournal } | undefined> {
-  const directory = join(input.projectRoot, ".research", "initial-baseline-approvals", "journals");
-  let entries;
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
+  const directoryPointer = ".research/initial-baseline-approvals/journals";
+  const entries = await listProjectDirectory({ projectRoot: input.projectRoot, pointer: directoryPointer, allowMissing: true });
   const prepared: Array<{ journalPath: string; journal: InitialBaselineApprovalJournal }> = [];
   const committedMatches: Array<{ journalPath: string; journal: InitialBaselineApprovalJournal }> = [];
   for (const entry of [...entries].sort((left, right) => compareApprovalClaimIds(left.name, right.name))) {
-    const entryPath = join(directory, entry.name);
+    const entryPointer = `${directoryPointer}/${entry.name}`;
     const ownedAtomicTemp = isOwnedInitialBaselineApprovalJournalTempName(entry.name);
     if (entry.isFile() && ownedAtomicTemp) {
-      await rm(entryPath, { force: true });
+      await removeProjectFile({ projectRoot: input.projectRoot, pointer: entryPointer, allowMissing: true });
       continue;
     }
     if (!entry.isFile() || !entry.name.endsWith(".json")) {
       throw new Error(`unexpected initial baseline approval journal directory entry ${entry.name}`);
     }
-    const journalPath = entryPath;
-    const journalContent = await readFile(journalPath, "utf8");
-    const journal = parsePersistedProjectState("InitialBaselineApprovalJournal", `.research/initial-baseline-approvals/journals/${entry.name}`, () => assertJournalIntegrity(JSON.parse(journalContent), entry.name));
+    const journalPath = absolute(input.projectRoot, entryPointer);
+    const journalContent = await readProjectText({ projectRoot: input.projectRoot, pointer: entryPointer, maxBytes: 16 * 1024 * 1024 });
+    const journal = parsePersistedProjectState("InitialBaselineApprovalJournal", entryPointer, () => assertJournalIntegrity(JSON.parse(journalContent), entry.name));
     const located = { journalPath, journal };
     if (journal.status === "prepared") prepared.push(located);
     else if (journal.requestHash === input.requestHash) committedMatches.push(located);
@@ -626,8 +622,7 @@ export async function approveInitialBaseline(input: {
       candidateId,
       request
     });
-    const manifestPath = join(input.projectRoot, "research-project.yaml");
-    const manifestContent = await readFile(manifestPath, "utf8");
+    const manifestContent = await readProjectText({ projectRoot: input.projectRoot, pointer: "research-project.yaml", maxBytes: 16 * 1024 * 1024 });
     const journal = buildPreparedJournal({
       candidate: preflight.candidate,
       request: preflight.request,
@@ -635,9 +630,9 @@ export async function approveInitialBaseline(input: {
       manifestContent,
       approvedAt: input.now ?? new Date().toISOString()
     });
-    const journalPath = join(input.projectRoot, ".research", "initial-baseline-approvals", "journals", `${journal.id}.json`);
-    await mkdir(dirname(journalPath), { recursive: true });
-    await atomicWriteText(journalPath, `${JSON.stringify(journal, null, 2)}\n`);
+    const journalPointer = `.research/initial-baseline-approvals/journals/${journal.id}.json`;
+    const journalPath = absolute(input.projectRoot, journalPointer);
+    await atomicWriteProjectText({ projectRoot: input.projectRoot, pointer: journalPointer, content: `${JSON.stringify(journal, null, 2)}\n`, maxBytes: 16 * 1024 * 1024 });
     await input.onStage?.("journal_prepared", { journalPath });
     return recoverJournal({ projectRoot: input.projectRoot, journalPath, journal, onStage: input.onStage });
   });

@@ -373,7 +373,7 @@ describe("baseline candidate builder", () => {
         await rm(target, { recursive: true, force: true });
         await writeFile(target, "not a directory", "utf8");
 
-        await expect(buildBaselineCandidate({ projectRoot: root, candidateId: `candidate_${directory}` })).rejects.toMatchObject({ code: "ENOTDIR" });
+        await expect(buildBaselineCandidate({ projectRoot: root, candidateId: `candidate_${directory}` })).rejects.toMatchObject({ code: "PROJECT_PATH_INTEGRITY_FAILED" });
       } finally {
         await rm(root, { recursive: true, force: true });
       }
@@ -386,9 +386,7 @@ describe("baseline candidate builder", () => {
       await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
       await mkdir(join(root, "extracted", "documents", "doc_1", "facts.jsonl"), { recursive: true });
 
-      await expect(buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme" })).rejects.toMatchObject({
-        code: expect.stringMatching(/EISDIR|EACCES|EPERM/)
-      });
+      await expect(buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme" })).rejects.toMatchObject({ code: "PROJECT_PATH_INTEGRITY_FAILED" });
     } finally {
       await rm(root, { recursive: true, force: true });
     }
