@@ -12,6 +12,7 @@ import {
   UpdateProposalSchema,
   PreparedDeltaSchema,
   ImpactAssessmentSchema,
+  LegacyBaselineCandidateSnapshotSchema,
   ValidatedImpactSchema,
   WatchpointSchema,
   EventIdSchema
@@ -113,6 +114,23 @@ describe("research domain schemas", () => {
         watchpointIds: []
       }).claimVersions
     ).toEqual({ claim_1: 2 });
+  });
+
+  it("keeps the legacy baseline candidate snapshot exact and separator-compatible", () => {
+    const legacy = {
+      id: "candidate_project_acme",
+      projectId: "project_acme",
+      status: "candidate" as const,
+      builtAt: "2026-09-01T00:00:00Z",
+      claimVersions: { claim_1: 1 },
+      factIds: ["fact_1"],
+      relationshipIds: [],
+      watchpointIds: [],
+      candidatePath: ".research\\baseline-candidates\\candidate_project_acme.json"
+    };
+    expect(LegacyBaselineCandidateSnapshotSchema.parse(legacy)).toEqual(legacy);
+    expect(() => LegacyBaselineCandidateSnapshotSchema.parse({ ...legacy, candidateHash: "a".repeat(64) })).toThrow(/unrecognized|key/i);
+    expect(() => LegacyBaselineCandidateSnapshotSchema.parse({ ...legacy, contentBindings: {} })).toThrow(/unrecognized|key/i);
   });
 
   it("keeps the runtime domain generic rather than encoding a reference company", () => {

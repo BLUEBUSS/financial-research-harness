@@ -1,9 +1,9 @@
-import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFile, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ParsedArtifactSchema, type ParsedArtifact } from "../domain/schemas.js";
-import { readParsedArtifacts, writeParsedArtifacts } from "./artifact-store.js";
+import { readParsedArtifactById, readParsedArtifacts, writeParsedArtifacts } from "./artifact-store.js";
 
 const sourceHash = "a".repeat(64);
 
@@ -99,6 +99,60 @@ describe("ParsedArtifact contract", () => {
 });
 
 describe("parsed artifact store", () => {
+  it("streams one exact bounded artifact without retaining or returning unrelated artifacts", async () => {
+    const root = await mkdtemp(join(tmpdir(), "artifact-store-exact-"));
+    try {
+      const written = await writeParsedArtifacts({
+        projectRoot: root,
+        sourceDocumentId: "doc_example",
+        parserName: "generic-html",
+        parserVersion: "html-v1",
+        inputHash: sourceHash,
+        artifacts: artifacts.slice(0, 2),
+        warnings: [],
+        coverage: {}
+      });
+      const exact = await readParsedArtifactById({
+        projectRoot: root,
+        sourceDocumentId: "doc_example",
+        parserName: "generic-html",
+        parserVersion: "html-v1",
+        inputHash: sourceHash,
+        artifactId: "artifact_table"
+      });
+      expect(exact).toMatchObject({ artifact: { id: "artifact_table", kind: "table_cell" }, artifactsPath: written.artifactsPath, manifestPath: written.manifestPath });
+      await expect(readParsedArtifactById({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", artifactId: "artifact_missing" })).rejects.toThrow(/artifact|missing|exact/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an oversized exact-artifact JSONL before parsing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "artifact-store-exact-oversized-"));
+    try {
+      const written = await writeParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserName: "generic-html", parserVersion: "html-v1", inputHash: sourceHash, artifacts: [artifacts[0]!], warnings: [], coverage: {} });
+      await truncate(join(root, written.artifactsPath), 64 * 1024 * 1024 + 1);
+      const failure = await readParsedArtifactById({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", artifactId: "artifact_text" }).catch((error) => error);
+      expect(failure).toMatchObject({ pointer: written.artifactsPath });
+      expect(failure.message).toMatch(/bounded|size|large/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an oversized exact-artifact manifest before JSON parsing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "artifact-store-exact-manifest-oversized-"));
+    try {
+      const written = await writeParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserName: "generic-html", parserVersion: "html-v1", inputHash: sourceHash, artifacts: [artifacts[0]!], warnings: [], coverage: {} });
+      await truncate(join(root, written.manifestPath), 4 * 1024 * 1024 + 1);
+      const failure = await readParsedArtifactById({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", artifactId: "artifact_text" }).catch((error) => error);
+      expect(failure).toMatchObject({ pointer: written.manifestPath });
+      expect(failure.message).toMatch(/bounded|size|large/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("appends artifacts and writes a manifest, while reruns remain idempotent", async () => {
     const root = await mkdtemp(join(tmpdir(), "artifact-store-"));
     try {
@@ -246,6 +300,7 @@ describe("parsed artifact store", () => {
       const original = await readFile(artifactPath, "utf8");
       await writeFile(artifactPath, original.replace("Demand remains strong.", "Tampered but same identity."), "utf8");
       await expect(readParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1" })).rejects.toThrow(/content hash/i);
+      await expect(readParsedArtifactById({ projectRoot: root, sourceDocumentId: "doc_example", parserVersion: "html-v1", artifactId: "artifact_text" })).rejects.toThrow(/content hash/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -462,6 +462,22 @@ export const BaselineCandidateSchema = BaselineCandidateSnapshotSchema.safeExten
   candidateHash: sha256Hash
 }).strict();
 
+export const LegacyBaselineCandidateSnapshotSchema = z.object({
+  id: PortableFileIdentifierSchema,
+  projectId: safeId,
+  status: z.literal("candidate"),
+  builtAt: isoLikeTimestamp,
+  claimVersions: z.record(PortableFileIdentifierSchema, z.number().int().positive()),
+  factIds: z.array(safeId),
+  relationshipIds: z.array(safeId),
+  watchpointIds: z.array(safeId),
+  candidatePath: SafeRelativePathSchema
+}).strict().superRefine((candidate, context) => {
+  requireUniqueIds(candidate.factIds, context, ["factIds"], "factIds");
+  requireUniqueIds(candidate.relationshipIds, context, ["relationshipIds"], "relationshipIds");
+  requireUniqueIds(candidate.watchpointIds, context, ["watchpointIds"], "watchpointIds");
+});
+
 const InitialBaselineApprovalProjectIdSchema = safeId.refine(
   (value) => value.length <= 128,
   "initial baseline approval project ID must be at most 128 characters"
@@ -719,6 +735,7 @@ export type CandidateReviewAction = z.infer<typeof CandidateReviewActionSchema>;
 export type CandidateReviewEvent = z.infer<typeof CandidateReviewEventSchema>;
 export type Claim = z.infer<typeof ClaimSchema>;
 export type BaselineCandidate = z.infer<typeof BaselineCandidateSchema>;
+export type LegacyBaselineCandidateSnapshot = z.infer<typeof LegacyBaselineCandidateSnapshotSchema>;
 export type InitialBaselineClaimApproval = z.infer<typeof InitialBaselineClaimApprovalSchema>;
 export type InitialBaselineApprovalRequest = z.infer<typeof InitialBaselineApprovalRequestSchema>;
 export type InitialBaselineClaimTransition = z.infer<typeof InitialBaselineClaimTransitionSchema>;

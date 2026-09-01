@@ -86,9 +86,17 @@ async function writeDogfoodCheckpoint(root: string, candidateIds: string[]): Pro
 }
 
 async function writeLegacyBaselineArchive(root: string, baselineCandidate: Awaited<ReturnType<typeof buildBaselineCandidate>>): Promise<void> {
-  const { candidateHash: _candidateHash, ...candidateSnapshot } = baselineCandidate;
-  const legacySnapshot = { ...candidateSnapshot, builtAt: "2026-09-01T01:59:00Z" };
-  const legacy = { ...legacySnapshot, candidateHash: hashBaselineCandidate(legacySnapshot) };
+  const legacy = {
+    id: baselineCandidate.id,
+    projectId: baselineCandidate.projectId,
+    status: "candidate" as const,
+    builtAt: "2026-09-01T01:59:00Z",
+    claimVersions: baselineCandidate.claimVersions,
+    factIds: baselineCandidate.factIds,
+    relationshipIds: baselineCandidate.relationshipIds,
+    watchpointIds: baselineCandidate.watchpointIds,
+    candidatePath: baselineCandidate.candidatePath.replaceAll("/", "\\")
+  };
   const raw = `${JSON.stringify(legacy, null, 2)}\n`;
   const rawHash = createHash("sha256").update(raw, "utf8").digest("hex");
   const stem = `legacy_${legacy.id}_${rawHash}`;
@@ -100,8 +108,8 @@ async function writeLegacyBaselineArchive(root: string, baselineCandidate: Await
     version: 1,
     projectId: legacy.projectId,
     candidateId: legacy.id,
-    candidateHash: legacy.candidateHash,
-    sourcePath: legacy.candidatePath,
+    candidateHash: rawHash,
+    sourcePath: baselineCandidate.candidatePath,
     archivePath,
     summaryHash: createHash("sha256").update(summary, "utf8").digest("hex"),
     summaryArchivePath,
@@ -698,14 +706,17 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
       return { artifacts: join(directory, "artifacts.jsonl"), manifest: join(directory, "manifest.json") };
     };
     const mutations = [
-      async (root: string, _candidateId: string) => {
+      { mutate: async (root: string, _candidateId: string) => {
+        await unlink((await artifactFiles(root)).manifest);
+      }, pointer: /^extracted\/id_[0-9a-f]{64}\/id_[0-9a-f]{64}\/manifest\.json$/ },
+      { mutate: async (root: string, _candidateId: string) => {
         await unlink((await artifactFiles(root)).artifacts);
-      },
-      async (root: string, _candidateId: string) => {
+      }, pointer: /^extracted\/id_[0-9a-f]{64}\/id_[0-9a-f]{64}\/artifacts\.jsonl$/ },
+      { mutate: async (root: string, _candidateId: string) => {
         const path = (await artifactFiles(root)).artifacts;
         await writeFile(path, (await readFile(path, "utf8")).replace('"occurrence":9', '"occurrence":999'), "utf8");
-      },
-      async (root: string, candidateId: string) => {
+      }, pointer: /^extracted\/id_[0-9a-f]{64}\/id_[0-9a-f]{64}\/artifacts\.jsonl$/ },
+      { mutate: async (root: string, candidateId: string) => {
         const statePath = join(root, "candidates", "state.json");
         const manifestPath = join(root, "candidates", "manifest.json");
         const state = JSON.parse(await readFile(statePath, "utf8"));
@@ -719,14 +730,16 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
         const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
         manifest.stateHash = hash(state);
         await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-      }
+      }, pointer: "candidates/state.json" }
     ];
-    for (const mutate of mutations) {
+    for (const example of mutations) {
       const { root } = await createAcceptedProject();
       const candidateId = (await listCandidateSummaries(root)).items[0]!.id;
-      await mutate(root, candidateId);
+      await example.mutate(root, candidateId);
       const failure = await readCandidateDetail(root, candidateId).catch((error) => error);
       expect(failure).toMatchObject({ code: "INTEGRITY_CHECK_FAILED" });
+      if (typeof example.pointer === "string") expect(failure.pointer).toBe(example.pointer);
+      else expect(failure.pointer).toMatch(example.pointer);
       expect(JSON.stringify(failure)).not.toContain(ARTIFACT_BODY_SENTINEL);
     }
   }, 30_000);
@@ -739,4 +752,33 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
 
     expect(failure).toMatchObject({ code: "INVALID_PROJECT_STATE", pointer: "candidates/state.json" });
   });
+
+  it("preserves exact safe pointers for missing Entity and oversized checkpoint or diagnostics files", async () => {
+    const cases = [
+      {
+        mutate: async (root: string) => unlink(join(root, "research", "company", "entity_nvidia.md")),
+        pointer: "research/company/entity_nvidia.md"
+      },
+      {
+        mutate: async (root: string) => truncate(join(root, ".research", "dogfood", "baseline.checkpoint.json"), 4 * 1024 * 1024 + 1),
+        pointer: ".research/dogfood/baseline.checkpoint.json"
+      },
+      {
+        mutate: async (root: string) => {
+          const directory = join(root, ".research", "dogfood", "diagnostics");
+          const name = (await readdir(directory))[0]!;
+          await truncate(join(directory, name), 16 * 1024 * 1024 + 1);
+        },
+        pointer: /^\.research\/dogfood\/diagnostics\/baseline-[0-9a-f]{64}\.json$/
+      }
+    ];
+    for (const example of cases) {
+      const { root } = await createAcceptedProject();
+      await example.mutate(root);
+      const failure = await readProjectOverview(root).catch((error) => error);
+      expect(failure).toBeInstanceOf(ReviewConsoleReadError);
+      if (typeof example.pointer === "string") expect(failure.pointer).toBe(example.pointer);
+      else expect(failure.pointer).toMatch(example.pointer);
+    }
+  }, 30_000);
 });

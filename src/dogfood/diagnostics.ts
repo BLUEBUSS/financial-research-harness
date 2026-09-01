@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { atomicWriteText } from "../storage/atomic-write.js";
@@ -68,8 +68,14 @@ export async function writeDiagnostics(input: { projectRoot: string; window: "ba
   return DiagnosticSummarySchema.parse({ ...aggregateDiagnostics(input), fullPath, fullHash });
 }
 
-export async function readDiagnostics(path: string): Promise<z.infer<typeof FullDiagnosticsSchema>> {
+export async function readDiagnostics(path: string, options?: { maxBytes?: number }): Promise<z.infer<typeof FullDiagnosticsSchema>> {
+  if (options?.maxBytes !== undefined) {
+    if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) throw new Error("diagnostics maxBytes must be a positive safe integer");
+    const metadata = await stat(path);
+    if (!metadata.isFile() || metadata.size > options.maxBytes) throw new Error("dogfood diagnostics exceeds bounded size");
+  }
   const content = await readFile(path, "utf8");
+  if (options?.maxBytes !== undefined && Buffer.byteLength(content, "utf8") > options.maxBytes) throw new Error("dogfood diagnostics exceeds bounded size");
   const parsed = FullDiagnosticsSchema.parse(JSON.parse(content));
   const expectedHash = path.match(/(?:baseline|update)-([0-9a-f]{64})\.json$/i)?.[1];
   const actualHash = createHash("sha256").update(content, "utf8").digest("hex");

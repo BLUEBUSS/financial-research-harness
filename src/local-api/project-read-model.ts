@@ -13,6 +13,7 @@ import {
   ClaimSchema,
   EntitySchema,
   FactCandidateSchema,
+  LegacyBaselineCandidateSnapshotSchema,
   PortableFileIdentifierSchema,
   SafeIdentifierSchema,
   SafeRelativePathSchema,
@@ -21,7 +22,7 @@ import {
 } from "../domain/schemas.js";
 import { aggregateDiagnostics, readDiagnostics } from "../dogfood/diagnostics.js";
 import { readDogfoodCheckpoint } from "../dogfood/run.js";
-import { readParsedArtifacts } from "../parsing/artifact-store.js";
+import { ParsedArtifactStoreReadError, readParsedArtifactById } from "../parsing/artifact-store.js";
 import { hashBaselineCandidate, hashBaselineMarkdownObject } from "../project/baseline-candidate.js";
 import {
   assembleInitialBaselineApprovalSummary,
@@ -187,6 +188,7 @@ function absolutePointer(projectRoot: string, target: string): string {
 }
 
 function classifyError(error: unknown): ErrorCode {
+  if (error instanceof ParsedArtifactStoreReadError) return "INTEGRITY_CHECK_FAILED";
   if (error instanceof z.ZodError || error instanceof SyntaxError) return "INVALID_PROJECT_STATE";
   const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
   if (code === "ENOENT") return "REQUIRED_STATE_MISSING";
@@ -204,6 +206,9 @@ async function guarded<T>(pointer: string, operation: () => Promise<T>): Promise
     return await operation();
   } catch (error) {
     if (error instanceof ReviewConsoleReadError) throw error;
+    if (typeof error === "object" && error !== null && "pointer" in error && typeof error.pointer === "string") {
+      throw new ReviewConsoleReadError(classifyError(error), safePointer(error.pointer));
+    }
     throw new ReviewConsoleReadError(classifyError(error), pointer);
   }
 }
@@ -240,15 +245,17 @@ async function readManifest(projectRoot: string): Promise<Manifest> {
 
 async function readPrimaryEntity(projectRoot: string, manifest: Manifest) {
   const pointer = pointerForId("research/company", manifest.primaryEntityId, "md");
-  if (!manifest.entities.includes(manifest.primaryEntityId)) throw new Error("primary entity manifest identity mismatch");
-  const parsed = parseMarkdownObject(await readBoundedText(join(projectRoot, pointer)), StrictEntitySchema);
-  if (parsed.object.id !== manifest.primaryEntityId) throw new Error("primary entity identity mismatch");
-  return {
-    id: parsed.object.id,
-    name: bounded(parsed.object.name, 2_000),
-    type: parsed.object.type,
-    pointer
-  };
+  return guarded(pointer, async () => {
+    if (!manifest.entities.includes(manifest.primaryEntityId)) throw new Error("primary entity manifest identity mismatch");
+    const parsed = parseMarkdownObject(await readBoundedText(join(projectRoot, pointer)), StrictEntitySchema);
+    if (parsed.object.id !== manifest.primaryEntityId) throw new Error("primary entity identity mismatch");
+    return {
+      id: parsed.object.id,
+      name: bounded(parsed.object.name, 2_000),
+      type: parsed.object.type,
+      pointer
+    };
+  });
 }
 
 async function readClaims(projectRoot: string): Promise<Array<{ object: Claim; pointer: string; hash: string }>> {
@@ -511,15 +518,15 @@ async function validateLegacyBaselineCandidateArchive(projectRoot: string, proje
       readBoundedText(join(summaryDirectory, summaryEntry.name))
     ]);
     if (createHash("sha256").update(raw, "utf8").digest("hex") !== expectedRawHash) throw new Error("legacy baseline candidate raw archive hash mismatch");
-    const candidate = StrictBaselineCandidateSchema.parse(JSON.parse(raw));
+    const candidate = LegacyBaselineCandidateSnapshotSchema.parse(JSON.parse(raw));
     const audit = LegacyBaselineCandidateArchiveAuditSchema.parse(JSON.parse(auditText));
     const sourcePath = pointerForId(".research/baseline-candidates", candidateId, "json");
     const archivePath = safePointer(`.research/baseline-candidates/archive/${stem}.json`);
     const summaryArchivePath = safePointer(`research/baseline-candidates/archive/${stem}.md`);
-    if (candidate.id !== candidateId || candidate.projectId !== projectId || candidate.candidateHash !== hashBaselineCandidate(candidate) || candidate.candidatePath !== sourcePath) {
+    if (candidate.id !== candidateId || candidate.projectId !== projectId || candidate.candidatePath.replaceAll("\\", "/") !== sourcePath) {
       throw new Error("legacy baseline candidate archive object identity mismatch");
     }
-    if (audit.projectId !== projectId || audit.candidateId !== candidateId || audit.candidateHash !== candidate.candidateHash || audit.sourcePath !== sourcePath || audit.archivePath !== archivePath || audit.summaryArchivePath !== summaryArchivePath || audit.summaryHash !== createHash("sha256").update(summary, "utf8").digest("hex")) {
+    if (audit.projectId !== projectId || audit.candidateId !== candidateId || audit.candidateHash !== expectedRawHash || audit.sourcePath !== sourcePath || audit.archivePath !== archivePath || audit.summaryArchivePath !== summaryArchivePath || audit.summaryHash !== createHash("sha256").update(summary, "utf8").digest("hex")) {
       throw new Error("legacy baseline candidate archive audit binding mismatch");
     }
   }
@@ -638,7 +645,8 @@ async function readBaselineViewInternal(projectRoot: string, manifest: Manifest,
 }
 
 async function dogfoodWindow(projectRoot: string, manifest: Manifest, state: CandidateState, window: "baseline" | "update") {
-  const checkpoint = await readDogfoodCheckpoint(projectRoot, window);
+  const checkpointPointer = safePointer(`.research/dogfood/${window}.checkpoint.json`);
+  const checkpoint = await guarded(checkpointPointer, () => readDogfoodCheckpoint(projectRoot, window, { maxBytes: 4 * 1024 * 1024 }));
   if (!checkpoint) return undefined;
   if (checkpoint.version !== 2) throw new ReviewConsoleReadError("UNSUPPORTED_STATE", `.research/dogfood/${window}.checkpoint.json`);
   if (checkpoint.projectId !== manifest.id) throw new Error("dogfood checkpoint project identity mismatch");
@@ -653,7 +661,7 @@ async function dogfoodWindow(projectRoot: string, manifest: Manifest, state: Can
   if (coverage.sourcesSelected !== checkpoint.sourceIds.length) throw new Error("dogfood source coverage count mismatch");
   const diagnosticsPointer = safePointer(`.research/dogfood/diagnostics/${window}-${checkpoint.diagnostics.fullHash}.json`);
   if (absolutePointer(projectRoot, checkpoint.diagnostics.fullPath) !== diagnosticsPointer) throw new Error("dogfood diagnostics pointer mismatch");
-  const fullDiagnostics = await readDiagnostics(join(projectRoot, diagnosticsPointer));
+  const fullDiagnostics = await guarded(diagnosticsPointer, () => readDiagnostics(join(projectRoot, diagnosticsPointer), { maxBytes: 16 * 1024 * 1024 }));
   const recomputedDiagnostics = aggregateDiagnostics({ warnings: fullDiagnostics.warnings, diagnostics: fullDiagnostics.diagnostics });
   const checkpointSummary = {
     warningCount: checkpoint.diagnostics.warningCount,
@@ -734,16 +742,15 @@ export async function readCandidateDetail(projectRoot: string, candidateIdInput:
     }
     const locator = provenance.locator as Record<string, unknown>;
     if (locator.sourceHash !== provenance.sourceHash) throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", sourcePointer);
-    const artifacts = await guarded(sourcePointer, () => readParsedArtifacts({
+    const exactArtifact = await guarded(sourcePointer, () => readParsedArtifactById({
       projectRoot,
       sourceDocumentId: provenance.sourceDocumentId,
       parserName: provenance.parserName,
       parserVersion: provenance.parserVersion,
-      inputHash: provenance.sourceHash
+      inputHash: provenance.sourceHash,
+      artifactId: provenance.artifactId
     }));
-    const matches = artifacts.filter((artifact) => artifact.id === provenance.artifactId);
-    if (matches.length !== 1) throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", sourcePointer);
-    const artifact = matches[0]!;
+    const artifact = exactArtifact.artifact;
     if (artifact.sourceDocumentId !== provenance.sourceDocumentId
       || artifact.sourceHash !== provenance.sourceHash
       || artifact.sourceClass !== provenance.sourceClass
