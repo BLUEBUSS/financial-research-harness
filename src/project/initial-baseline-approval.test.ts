@@ -2,13 +2,48 @@ import { describe, expect, it } from "vitest";
 import {
   InitialBaselineApprovalAuditSchema,
   InitialBaselineApprovalRequestSchema,
+  type Claim,
   type BaselineCandidate,
   type InitialBaselineApprovalRequest
 } from "../domain/schemas.js";
 import {
   hashBaselineCandidate,
+  hashBaselineObject,
   validateInitialBaselineApprovalRequest
 } from "./baseline-candidate.js";
+
+const claims: Claim[] = [
+  {
+    id: "claim_demand",
+    title: "Demand",
+    statement: "Demand remains durable.",
+    status: "draft",
+    evidenceStrength: "insufficient",
+    evidenceLinks: [],
+    risks: [],
+    catalysts: [],
+    invalidationConditions: [],
+    openQuestions: [],
+    version: 1,
+    updatedAt: "2026-09-01T00:00:00Z"
+  },
+  {
+    id: "claim_supply",
+    title: "Supply",
+    statement: "Supply conversion remains constrained.",
+    status: "draft",
+    evidenceStrength: "insufficient",
+    evidenceLinks: [],
+    risks: [],
+    catalysts: [],
+    invalidationConditions: [],
+    openQuestions: [],
+    version: 2,
+    updatedAt: "2026-09-01T00:00:00Z"
+  }
+];
+
+const claimHashes = Object.fromEntries(claims.map((claim) => [claim.id, hashBaselineObject(claim)]));
 
 const candidateSnapshot = {
   id: "candidate_acme",
@@ -19,6 +54,12 @@ const candidateSnapshot = {
   factIds: ["fact_1", "fact_2"],
   relationshipIds: ["relationship_customer"],
   watchpointIds: ["watchpoint_demand"],
+  contentBindings: {
+    claims: claimHashes,
+    facts: { fact_1: "1".repeat(64), fact_2: "2".repeat(64) },
+    relationships: { relationship_customer: "3".repeat(64) },
+    watchpoints: { watchpoint_demand: "4".repeat(64) }
+  },
   candidatePath: ".research/baseline-candidates/candidate_acme.json"
 };
 
@@ -36,13 +77,13 @@ const request = (overrides: Partial<InitialBaselineApprovalRequest> = {}): Initi
     {
       claimId: "claim_demand",
       expectedVersion: 1,
-      expectedClaimHash: "a".repeat(64),
+      expectedClaimHash: claimHashes.claim_demand,
       expectedEvidenceStrength: "insufficient"
     },
     {
       claimId: "claim_supply",
       expectedVersion: 2,
-      expectedClaimHash: "b".repeat(64),
+      expectedClaimHash: claimHashes.claim_supply,
       expectedEvidenceStrength: "insufficient"
     }
   ],
@@ -53,7 +94,7 @@ const request = (overrides: Partial<InitialBaselineApprovalRequest> = {}): Initi
 
 describe("initial baseline approval contracts", () => {
   it("accepts the exact full Claim set bound to candidate, versions, hashes, and preserved evidence strength", () => {
-    const validated = validateInitialBaselineApprovalRequest(candidate, request());
+    const validated = validateInitialBaselineApprovalRequest(candidate, request(), claims);
 
     expect(validated.claimApprovals.map((approval) => approval.claimId).sort()).toEqual(["claim_demand", "claim_supply"]);
     expect(validated.claimApprovals.every((approval) => approval.expectedEvidenceStrength === "insufficient")).toBe(true);
@@ -66,21 +107,48 @@ describe("initial baseline approval contracts", () => {
     const partial = request({ claimApprovals: [request().claimApprovals[0]] });
 
     expect(() => InitialBaselineApprovalRequestSchema.parse(duplicate)).toThrow(/duplicate|claim/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, partial)).toThrow(/complete|claim|partial/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, partial, claims)).toThrow(/complete|claim|partial/i);
   });
 
   it("rejects stale candidate identity, versions, and hashes", () => {
-    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ expectedCandidateHash: "c".repeat(64) }))).toThrow(/candidate.*hash|stale/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ candidateId: "candidate_other" }))).toThrow(/candidate/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ expectedCandidateHash: "c".repeat(64) }), claims)).toThrow(/candidate.*hash|stale/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ candidateId: "candidate_other" }), claims)).toThrow(/candidate/i);
     expect(() => validateInitialBaselineApprovalRequest(candidate, request({
       claimApprovals: request().claimApprovals.map((approval) => approval.claimId === "claim_demand"
         ? { ...approval, expectedVersion: 2 }
         : approval)
-    }))).toThrow(/version|stale/i);
+    }), claims)).toThrow(/version|stale/i);
+  });
+
+  it("rejects forged Claim hashes, stale content bindings, and evidence-strength changes", () => {
+    const forgedHash = request({
+      claimApprovals: request().claimApprovals.map((approval) => approval.claimId === "claim_demand"
+        ? { ...approval, expectedClaimHash: "f".repeat(64) }
+        : approval)
+    });
+    const forgedStrength = request({
+      claimApprovals: request().claimApprovals.map((approval) => approval.claimId === "claim_supply"
+        ? { ...approval, expectedEvidenceStrength: "weak" }
+        : approval)
+    });
+    const changedClaim = claims.map((claim) => claim.id === "claim_demand"
+      ? { ...claim, statement: "Demand content changed without a version increment." }
+      : claim);
+
+    expect(() => validateInitialBaselineApprovalRequest(candidate, forgedHash, claims)).toThrow(/claim.*hash|stale/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, forgedStrength, claims)).toThrow(/evidence.*strength|stale/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, request(), changedClaim)).toThrow(/binding|hash|stale/i);
   });
 
   it("rejects unsafe IDs, missing reviewer or reason, invalid hashes, and unknown fields", () => {
     expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), candidateId: "../candidate" })).toThrow();
+    for (const reserved of ["CON", "aux.md", "NUL.json", "COM9.txt", "lpt1.audit"]) {
+      expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), candidateId: reserved })).toThrow(/identifier|reserved|device/i);
+      expect(() => InitialBaselineApprovalRequestSchema.parse({
+        ...request(),
+        claimApprovals: [{ ...request().claimApprovals[0], claimId: reserved }, request().claimApprovals[1]]
+      })).toThrow(/identifier|reserved|device/i);
+    }
     expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), reviewer: "" })).toThrow();
     expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), reason: "" })).toThrow();
     expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), expectedCandidateHash: "bad" })).toThrow();

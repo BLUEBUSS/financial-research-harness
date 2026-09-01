@@ -6,6 +6,10 @@ const safeId = nonEmptyString.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "must be a s
 const sha256Hash = z.string().regex(/^[0-9a-f]{64}$/i, "must be a SHA-256 hex digest");
 export const CanonicalDecimalStringSchema = z.string().regex(/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/, "must be a canonical decimal string");
 export const SafeIdentifierSchema = safeId;
+export const PortableFileIdentifierSchema = safeId.refine(
+  (value) => !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(value),
+  "must not use a Windows reserved device name"
+);
 
 export const SafeRelativePathSchema = nonEmptyString.refine(
   (value) => {
@@ -419,14 +423,20 @@ function requireUniqueIds(
 }
 
 export const BaselineCandidateSnapshotSchema = z.object({
-  id: safeId,
+  id: PortableFileIdentifierSchema,
   projectId: safeId,
   status: z.literal("candidate"),
   builtAt: isoLikeTimestamp,
-  claimVersions: z.record(safeId, z.number().int().positive()),
+  claimVersions: z.record(PortableFileIdentifierSchema, z.number().int().positive()),
   factIds: z.array(safeId),
   relationshipIds: z.array(safeId),
   watchpointIds: z.array(safeId),
+  contentBindings: z.object({
+    claims: z.record(PortableFileIdentifierSchema, sha256Hash),
+    facts: z.record(safeId, sha256Hash),
+    relationships: z.record(safeId, sha256Hash),
+    watchpoints: z.record(safeId, sha256Hash)
+  }).strict(),
   candidatePath: SafeRelativePathSchema
 }).strict().superRefine((candidate, context) => {
   if (candidate.candidatePath !== `.research/baseline-candidates/${candidate.id}.json`) {
@@ -435,6 +445,17 @@ export const BaselineCandidateSnapshotSchema = z.object({
   requireUniqueIds(candidate.factIds, context, ["factIds"], "factIds");
   requireUniqueIds(candidate.relationshipIds, context, ["relationshipIds"], "relationshipIds");
   requireUniqueIds(candidate.watchpointIds, context, ["watchpointIds"], "watchpointIds");
+  const requireMatchingKeySet = (ids: string[], bindings: Record<string, string>, path: PropertyKey[], label: string) => {
+    const expected = [...ids].sort();
+    const actual = Object.keys(bindings).sort();
+    if (expected.length !== actual.length || expected.some((id, index) => id !== actual[index])) {
+      context.addIssue({ code: "custom", path, message: `${label} content binding key set must exactly match its snapshot IDs` });
+    }
+  };
+  requireMatchingKeySet(Object.keys(candidate.claimVersions), candidate.contentBindings.claims, ["contentBindings", "claims"], "Claim");
+  requireMatchingKeySet(candidate.factIds, candidate.contentBindings.facts, ["contentBindings", "facts"], "Fact");
+  requireMatchingKeySet(candidate.relationshipIds, candidate.contentBindings.relationships, ["contentBindings", "relationships"], "Relationship");
+  requireMatchingKeySet(candidate.watchpointIds, candidate.contentBindings.watchpoints, ["contentBindings", "watchpoints"], "Watchpoint");
 });
 
 export const BaselineCandidateSchema = BaselineCandidateSnapshotSchema.safeExtend({
@@ -442,7 +463,7 @@ export const BaselineCandidateSchema = BaselineCandidateSnapshotSchema.safeExten
 }).strict();
 
 export const InitialBaselineClaimApprovalSchema = z.object({
-  claimId: safeId,
+  claimId: PortableFileIdentifierSchema,
   expectedVersion: z.number().int().positive(),
   expectedClaimHash: sha256Hash,
   expectedEvidenceStrength: EvidenceStrengthSchema
@@ -451,7 +472,7 @@ export const InitialBaselineClaimApprovalSchema = z.object({
 export const InitialBaselineApprovalRequestSchema = z.object({
   kind: z.literal("initial_baseline_approval_request"),
   projectId: safeId,
-  candidateId: safeId,
+  candidateId: PortableFileIdentifierSchema,
   expectedCandidateHash: sha256Hash,
   claimApprovals: z.array(InitialBaselineClaimApprovalSchema).min(1),
   reviewer: nonBlankString,
@@ -461,7 +482,7 @@ export const InitialBaselineApprovalRequestSchema = z.object({
 });
 
 export const InitialBaselineClaimTransitionSchema = z.object({
-  claimId: safeId,
+  claimId: PortableFileIdentifierSchema,
   beforeVersion: z.number().int().positive(),
   afterVersion: z.number().int().positive(),
   beforeHash: sha256Hash,
@@ -481,7 +502,7 @@ export const InitialBaselineApprovalAuditSchema = z.object({
   kind: z.literal("initial_baseline_approval_audit"),
   id: safeId,
   projectId: safeId,
-  candidateId: safeId,
+  candidateId: PortableFileIdentifierSchema,
   candidateHash: sha256Hash,
   claimTransitions: z.array(InitialBaselineClaimTransitionSchema).min(1),
   reviewer: nonBlankString,

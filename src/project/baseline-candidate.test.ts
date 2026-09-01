@@ -52,6 +52,8 @@ describe("baseline candidate builder", () => {
 
       expect(candidate.status).toBe("candidate");
       expect(candidate.claimVersions).toEqual({ claim_acme: 1 });
+      expect(candidate.contentBindings.claims.claim_acme).toMatch(/^[0-9a-f]{64}$/);
+      expect(Object.keys(candidate.contentBindings.facts)).toEqual([]);
       expect(candidate.candidateHash).toMatch(/^[0-9a-f]{64}$/);
       expect(candidate.candidateHash).toBe(hashBaselineCandidate(candidate));
       await expect(access(join(root, candidate.candidatePath))).resolves.toBeUndefined();
@@ -120,7 +122,7 @@ describe("baseline candidate builder", () => {
       const first = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T01:00:00Z" });
       const repeated = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T02:00:00Z" });
       expect(repeated).toEqual(first);
-      await claims.write({ id: "claim_acme", title: "Demand", statement: "Demand changed.", status: "draft", evidenceStrength: "insufficient", evidenceLinks: [], risks: [], catalysts: [], invalidationConditions: [], openQuestions: [], version: 2, updatedAt: "2026-08-30T03:00:00Z" }, "# Changed claim\n");
+      await claims.write({ id: "claim_acme", title: "Demand", statement: "Demand changed without a version increment.", status: "draft", evidenceStrength: "insufficient", evidenceLinks: [], risks: [], catalysts: [], invalidationConditions: [], openQuestions: [], version: 1, updatedAt: "2026-08-30T00:00:00Z" }, "# Changed claim\n");
       await expect(buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T04:00:00Z" })).rejects.toThrow(/existing|snapshot|version|baseline/i);
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -163,13 +165,35 @@ describe("baseline candidate builder", () => {
       factIds: ["fact_1"],
       relationshipIds: ["relationship_1"],
       watchpointIds: ["watchpoint_1"],
+      contentBindings: {
+        claims: { claim_acme: "1".repeat(64) },
+        facts: { fact_1: "2".repeat(64) },
+        relationships: { relationship_1: "3".repeat(64) },
+        watchpoints: { watchpoint_1: "4".repeat(64) }
+      },
       candidatePath: ".research/baseline-candidates/candidate_acme.json",
       candidateHash: "a".repeat(64)
     };
 
     expect(BaselineCandidateSchema.parse(candidate)).toEqual(candidate);
     expect(() => BaselineCandidateSchema.parse({ ...candidate, id: "../candidate" })).toThrow();
+    for (const reserved of ["CON", "aux.md", "NUL.json", "com1.txt", "LPT9.audit"]) {
+      expect(() => BaselineCandidateSchema.parse({
+        ...candidate,
+        id: reserved,
+        candidatePath: `.research/baseline-candidates/${reserved}.json`
+      })).toThrow(/identifier|reserved|device/i);
+    }
     expect(() => BaselineCandidateSchema.parse({ ...candidate, claimVersions: { "../claim": 1 } })).toThrow();
+    expect(() => BaselineCandidateSchema.parse({
+      ...candidate,
+      claimVersions: { CON: 1 },
+      contentBindings: { ...candidate.contentBindings, claims: { CON: "1".repeat(64) } }
+    })).toThrow(/identifier|reserved|device/i);
+    expect(() => BaselineCandidateSchema.parse({
+      ...candidate,
+      contentBindings: { ...candidate.contentBindings, facts: {} }
+    })).toThrow(/binding|fact|set/i);
     expect(() => BaselineCandidateSchema.parse({ ...candidate, candidateHash: "not-a-hash" })).toThrow();
     expect(() => BaselineCandidateSchema.parse({ ...candidate, unexpected: true })).toThrow();
   });
@@ -184,6 +208,12 @@ describe("baseline candidate builder", () => {
       factIds: ["fact_2", "fact_1"],
       relationshipIds: [],
       watchpointIds: [],
+      contentBindings: {
+        claims: { claim_demand: "1".repeat(64), claim_supply: "2".repeat(64) },
+        facts: { fact_1: "3".repeat(64), fact_2: "4".repeat(64) },
+        relationships: {},
+        watchpoints: {}
+      },
       candidatePath: ".research/baseline-candidates/candidate_acme.json"
     };
     const reordered = {
@@ -191,6 +221,12 @@ describe("baseline candidate builder", () => {
       watchpointIds: snapshot.watchpointIds,
       relationshipIds: snapshot.relationshipIds,
       factIds: snapshot.factIds,
+      contentBindings: {
+        facts: { fact_2: "4".repeat(64), fact_1: "3".repeat(64) },
+        claims: { claim_supply: "2".repeat(64), claim_demand: "1".repeat(64) },
+        watchpoints: {},
+        relationships: {}
+      },
       claimVersions: { claim_demand: 1, claim_supply: 2 },
       builtAt: snapshot.builtAt,
       status: snapshot.status,
@@ -199,7 +235,19 @@ describe("baseline candidate builder", () => {
     };
 
     expect(hashBaselineCandidate(snapshot)).toBe(hashBaselineCandidate(reordered));
-    expect(hashBaselineCandidate(snapshot)).not.toBe(hashBaselineCandidate({ ...snapshot, factIds: ["fact_1"] }));
+    for (const [kind, id] of [["claims", "claim_demand"], ["facts", "fact_1"], ["relationships", "relationship_1"], ["watchpoints", "watchpoint_1"]] as const) {
+      const bindings = kind === "relationships"
+        ? { ...snapshot.contentBindings, relationships: { relationship_1: "5".repeat(64) } }
+        : kind === "watchpoints"
+          ? { ...snapshot.contentBindings, watchpoints: { watchpoint_1: "6".repeat(64) } }
+          : { ...snapshot.contentBindings, [kind]: { ...snapshot.contentBindings[kind], [id]: "f".repeat(64) } };
+      const ids = kind === "relationships"
+        ? { relationshipIds: [id] }
+        : kind === "watchpoints"
+          ? { watchpointIds: [id] }
+          : {};
+      expect(hashBaselineCandidate(snapshot)).not.toBe(hashBaselineCandidate({ ...snapshot, ...ids, contentBindings: bindings }));
+    }
 
     const root = await mkdtemp(join(tmpdir(), "research-candidate-hash-"));
     try {
