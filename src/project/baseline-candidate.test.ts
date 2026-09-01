@@ -5,7 +5,7 @@ import type { ZodType } from "zod";
 import { describe, expect, it } from "vitest";
 import { BaselineCandidateSchema, ClaimSchema, RelationshipSchema, WatchpointSchema } from "../domain/schemas.js";
 import { initializeProject } from "./initialize.js";
-import { buildBaselineCandidate, hashBaselineCandidate, promoteBaselineCandidate, validateBaselineCandidateAgainstCurrentProject } from "./baseline-candidate.js";
+import { buildBaselineCandidate, hashBaselineCandidate, preflightInitialBaselineApproval, promoteBaselineCandidate, withProjectStateMutex } from "./baseline-candidate.js";
 import { parseManifest } from "./manifest.js";
 import { writeFile } from "node:fs/promises";
 import { MarkdownObjectStore } from "../storage/object-store.js";
@@ -16,20 +16,38 @@ const relationship = { id: "relationship_acme", fromEntityId: "entity_acme", toE
 const watchpoint = { id: "watchpoint_acme", title: "Demand monitor", description: "Watch demand.", relatedClaimIds: ["claim_acme"], status: "active" as const };
 const fact = { id: "fact_acme", subjectEntityId: "entity_acme", predicate: "revenue", value: "100", unit: "USD", period: "2026-Q1", sourceDocumentId: "doc_1", sourceLocator: "page:1", extractionStatus: "reviewed" as const };
 
-async function createBoundProject(prefix: string) {
+async function createBoundProject(prefix: string, claimStatus: "draft" | "active" = "active") {
   const root = await mkdtemp(join(tmpdir(), prefix));
   await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
   const claims = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
   const relationships = new MarkdownObjectStore({ root, directory: "research/relationships", schema: RelationshipSchema });
   const watchpoints = new MarkdownObjectStore({ root, directory: "research/watchpoints", schema: WatchpointSchema });
-  await claims.write(activeClaim, "# Claim body\n");
+  const projectClaim = { ...activeClaim, status: claimStatus };
+  await claims.write(projectClaim, "# Claim body\n");
   await relationships.write(relationship, "# Relationship body\n");
   await watchpoints.write(watchpoint, "# Watchpoint body\n");
   const factsPath = join(root, "extracted", "documents", "doc_1", "facts.jsonl");
   await mkdir(join(root, "extracted", "documents", "doc_1"), { recursive: true });
   await writeFile(factsPath, `${JSON.stringify(fact)}\n`, "utf8");
   const candidate = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T01:00:00Z" });
-  return { root, candidate, claims, relationships, watchpoints, factsPath };
+  return { root, candidate, claims, relationships, watchpoints, factsPath, projectClaim };
+}
+
+function approvalRequestFor(candidate: Awaited<ReturnType<typeof buildBaselineCandidate>>) {
+  return {
+    kind: "initial_baseline_approval_request" as const,
+    projectId: candidate.projectId,
+    candidateId: candidate.id,
+    expectedCandidateHash: candidate.candidateHash,
+    claimApprovals: Object.entries(candidate.claimVersions).map(([claimId, expectedVersion]) => ({
+      claimId,
+      expectedVersion,
+      expectedClaimHash: candidate.contentBindings.claims[claimId],
+      expectedEvidenceStrength: "insufficient" as const
+    })),
+    reviewer: "project_owner",
+    reason: "Explicitly approve the complete initial Claim set."
+  };
 }
 
 async function expectBodyOnlyChangeToInvalidateCandidate<T extends { id: string }>(input: {
@@ -219,16 +237,17 @@ describe("baseline candidate builder", () => {
 
   it("validates the complete current project snapshot and rejects every stale object class", async () => {
     for (const mutation of ["claim-body", "claim-status", "fact", "relationship", "watchpoint"] as const) {
-      const project = await createBoundProject(`research-snapshot-${mutation}-`);
+      const project = await createBoundProject(`research-snapshot-${mutation}-`, "draft");
+      const request = approvalRequestFor(project.candidate);
       try {
-        await expect(validateBaselineCandidateAgainstCurrentProject({ projectRoot: project.root, candidate: project.candidate })).resolves.toMatchObject({ candidate: { id: project.candidate.id } });
-        if (mutation === "claim-body") await project.claims.write(activeClaim, "# Changed Claim body\n");
-        if (mutation === "claim-status") await project.claims.write({ ...activeClaim, status: "challenged" }, "# Claim body\n");
+        await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request })).resolves.toMatchObject({ candidate: { id: project.candidate.id }, request: { reviewer: "project_owner" } });
+        if (mutation === "claim-body") await project.claims.write(project.projectClaim, "# Changed Claim body\n");
+        if (mutation === "claim-status") await project.claims.write({ ...project.projectClaim, status: "challenged" }, "# Claim body\n");
         if (mutation === "fact") await writeFile(project.factsPath, `${JSON.stringify({ ...fact, value: "101" })}\n`, "utf8");
         if (mutation === "relationship") await project.relationships.write({ ...relationship, status: "verified_external" }, "# Relationship body\n");
         if (mutation === "watchpoint") await project.watchpoints.write({ ...watchpoint, description: "Changed monitor." }, "# Watchpoint body\n");
 
-        await expect(validateBaselineCandidateAgainstCurrentProject({ projectRoot: project.root, candidate: project.candidate })).rejects.toThrow(/stale|snapshot|binding|content/i);
+        await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request })).rejects.toThrow(/stale|snapshot|binding|content/i);
       } finally {
         await rm(project.root, { recursive: true, force: true });
       }
@@ -244,6 +263,32 @@ describe("baseline candidate builder", () => {
       await expect(access(join(project.root, ".research", "baselines", project.candidate.id + ".json"))).rejects.toThrow();
       expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
     } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes project mutations and performs a fresh promotion snapshot read inside the mutex", async () => {
+    const project = await createBoundProject("research-promote-concurrent-");
+    let signalLocked!: () => void;
+    let releaseMutation!: () => void;
+    const locked = new Promise<void>((resolve) => { signalLocked = resolve; });
+    const release = new Promise<void>((resolve) => { releaseMutation = resolve; });
+    try {
+      const mutation = withProjectStateMutex(project.root, async () => {
+        signalLocked();
+        await release;
+        await project.claims.write(activeClaim, "# Concurrent Claim change\n");
+      });
+      await locked;
+      const promotion = promoteBaselineCandidate({ projectRoot: project.root, candidateId: project.candidate.id });
+      releaseMutation();
+      await mutation;
+
+      await expect(promotion).rejects.toThrow(/stale|snapshot|binding|content/i);
+      await expect(access(join(project.root, ".research", "baselines", project.candidate.id + ".json"))).rejects.toThrow();
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      releaseMutation?.();
       await rm(project.root, { recursive: true, force: true });
     }
   });

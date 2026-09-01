@@ -18,12 +18,21 @@ import { canonicalJson } from "../change/assessment-hash.js";
 import { parseMarkdownObject } from "../storage/markdown-object.js";
 import { assertSafeObjectId } from "../storage/object-store.js";
 import { BaselineStore } from "../storage/baseline-store.js";
+import { withFileMutex } from "../storage/file-mutex.js";
 import { parseManifest } from "./manifest.js";
 
 const StrictClaimBindingSchema = ClaimSchema.strict();
 const StrictFactBindingSchema = FactSchema.strict();
 const StrictRelationshipBindingSchema = RelationshipSchema.strict();
 const StrictWatchpointBindingSchema = WatchpointSchema.strict();
+
+export function projectStateMutexPath(projectRoot: string): string {
+  return join(projectRoot, ".research", "project-state.mutex");
+}
+
+export function withProjectStateMutex<T>(projectRoot: string, operation: () => Promise<T>): Promise<T> {
+  return withFileMutex(projectStateMutexPath(projectRoot), operation);
+}
 
 export function hashBaselineCandidate(candidate: unknown): string {
   if (!candidate || typeof candidate !== "object") throw new Error("baseline candidate must be an object");
@@ -71,7 +80,7 @@ async function readTextOrEmpty(path: string): Promise<string> {
   }
 }
 
-export function validateInitialBaselineApprovalRequest(
+function validateInitialBaselineApprovalRequest(
   candidateInput: unknown,
   requestInput: unknown,
   currentClaimsInput: readonly unknown[]
@@ -205,7 +214,7 @@ async function readCurrentProjectSnapshot(projectRoot: string): Promise<CurrentP
   };
 }
 
-export async function validateBaselineCandidateAgainstCurrentProject(input: {
+async function validateBaselineCandidateAgainstCurrentProject(input: {
   projectRoot: string;
   candidate: unknown;
 }): Promise<{ candidate: BaselineCandidate; claims: CurrentProjectSnapshot["claims"] }> {
@@ -235,6 +244,36 @@ export async function validateBaselineCandidateAgainstCurrentProject(input: {
     throw new Error("stale baseline candidate: current project content snapshot changed");
   }
   return { candidate, claims: current.claims };
+}
+
+async function preflightInitialBaselineApprovalUnlocked(input: {
+  projectRoot: string;
+  candidateId: string;
+  request: unknown;
+}): Promise<{
+  candidate: BaselineCandidate;
+  request: InitialBaselineApprovalRequest;
+  claims: CurrentProjectSnapshot["claims"];
+}> {
+  const candidateId = PortableFileIdentifierSchema.parse(input.candidateId);
+  const candidatePath = join(input.projectRoot, ".research", "baseline-candidates", `${candidateId}.json`);
+  const candidate = BaselineCandidateSchema.parse(JSON.parse(await readFile(candidatePath, "utf8")));
+  if (candidate.id !== candidateId) throw new Error("baseline candidate identity does not match its path");
+  const current = await validateBaselineCandidateAgainstCurrentProject({ projectRoot: input.projectRoot, candidate });
+  const request = validateInitialBaselineApprovalRequest(candidate, input.request, current.claims);
+  return { candidate, request, claims: current.claims };
+}
+
+export async function preflightInitialBaselineApproval(input: {
+  projectRoot: string;
+  candidateId: string;
+  request: unknown;
+}): Promise<{
+  candidate: BaselineCandidate;
+  request: InitialBaselineApprovalRequest;
+  claims: CurrentProjectSnapshot["claims"];
+}> {
+  return preflightInitialBaselineApprovalUnlocked(input);
 }
 
 export async function buildBaselineCandidate(input: {
@@ -289,27 +328,29 @@ export async function promoteBaselineCandidate(input: {
   candidateId: string;
   now?: string;
 }): Promise<{ id: string; acceptedAt: string; manifestPath: string }> {
-  const candidateId = PortableFileIdentifierSchema.parse(input.candidateId);
-  const candidatePath = join(input.projectRoot, ".research", "baseline-candidates", `${candidateId}.json`);
-  const candidate = BaselineCandidateSchema.parse(JSON.parse(await readFile(candidatePath, "utf8")));
-  if (candidate.id !== candidateId) throw new Error("baseline candidate identity does not match its path");
-  const manifestPath = join(input.projectRoot, "research-project.yaml");
-  const validated = await validateBaselineCandidateAgainstCurrentProject({ projectRoot: input.projectRoot, candidate });
-  if (validated.claims.some((claim) => claim.object.status === "draft")) {
-    throw new Error("draft Claims require explicit initial baseline approval before promotion");
-  }
-  const acceptedAt = input.now ?? new Date().toISOString();
-  await new BaselineStore({ root: input.projectRoot }).writeAccepted(
-    {
-      id: candidateId,
-      projectId: candidate.projectId,
-      acceptedAt,
-      claimVersions: candidate.claimVersions,
-      factIds: candidate.factIds,
-      relationshipIds: candidate.relationshipIds ?? [],
-      watchpointIds: candidate.watchpointIds ?? []
-    },
-    `# Accepted baseline\n\nPromoted from candidate ${candidateId}.\n`
-  );
-  return { id: candidateId, acceptedAt, manifestPath };
+  return withProjectStateMutex(input.projectRoot, async () => {
+    const candidateId = PortableFileIdentifierSchema.parse(input.candidateId);
+    const candidatePath = join(input.projectRoot, ".research", "baseline-candidates", `${candidateId}.json`);
+    const candidate = BaselineCandidateSchema.parse(JSON.parse(await readFile(candidatePath, "utf8")));
+    if (candidate.id !== candidateId) throw new Error("baseline candidate identity does not match its path");
+    const manifestPath = join(input.projectRoot, "research-project.yaml");
+    const validated = await validateBaselineCandidateAgainstCurrentProject({ projectRoot: input.projectRoot, candidate });
+    if (validated.claims.some((claim) => claim.object.status === "draft")) {
+      throw new Error("draft Claims require explicit initial baseline approval before promotion");
+    }
+    const acceptedAt = input.now ?? new Date().toISOString();
+    await new BaselineStore({ root: input.projectRoot }).writeAccepted(
+      {
+        id: candidateId,
+        projectId: candidate.projectId,
+        acceptedAt,
+        claimVersions: candidate.claimVersions,
+        factIds: candidate.factIds,
+        relationshipIds: candidate.relationshipIds ?? [],
+        watchpointIds: candidate.watchpointIds ?? []
+      },
+      `# Accepted baseline\n\nPromoted from candidate ${candidateId}.\n`
+    );
+    return { id: candidateId, acceptedAt, manifestPath };
+  });
 }

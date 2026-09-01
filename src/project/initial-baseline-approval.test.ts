@@ -1,5 +1,9 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  ClaimSchema,
   InitialBaselineApprovalAuditSchema,
   InitialBaselineApprovalRequestSchema,
   type Claim,
@@ -7,10 +11,13 @@ import {
   type InitialBaselineApprovalRequest
 } from "../domain/schemas.js";
 import {
+  buildBaselineCandidate,
   hashBaselineCandidate,
   hashBaselineMarkdownObject,
-  validateInitialBaselineApprovalRequest
+  preflightInitialBaselineApproval
 } from "./baseline-candidate.js";
+import { initializeProject } from "./initialize.js";
+import { MarkdownObjectStore } from "../storage/object-store.js";
 
 const claims: Claim[] = [
   {
@@ -72,22 +79,25 @@ const candidate: BaselineCandidate = {
   candidateHash: hashBaselineCandidate(candidateSnapshot)
 };
 
-const request = (overrides: Partial<InitialBaselineApprovalRequest> = {}): InitialBaselineApprovalRequest => ({
+const request = (
+  overrides: Partial<InitialBaselineApprovalRequest> = {},
+  target: BaselineCandidate = candidate
+): InitialBaselineApprovalRequest => ({
   kind: "initial_baseline_approval_request",
-  projectId: "project_acme",
-  candidateId: "candidate_acme",
-  expectedCandidateHash: candidate.candidateHash,
+  projectId: target.projectId,
+  candidateId: target.id,
+  expectedCandidateHash: target.candidateHash,
   claimApprovals: [
     {
       claimId: "claim_demand",
       expectedVersion: 1,
-      expectedClaimHash: claimHashes.claim_demand,
+      expectedClaimHash: target.contentBindings.claims.claim_demand,
       expectedEvidenceStrength: "insufficient"
     },
     {
       claimId: "claim_supply",
       expectedVersion: 2,
-      expectedClaimHash: claimHashes.claim_supply,
+      expectedClaimHash: target.contentBindings.claims.claim_supply,
       expectedEvidenceStrength: "insufficient"
     }
   ],
@@ -96,56 +106,82 @@ const request = (overrides: Partial<InitialBaselineApprovalRequest> = {}): Initi
   ...overrides
 });
 
-describe("initial baseline approval contracts", () => {
-  it("accepts the exact full Claim set bound to candidate, versions, hashes, and preserved evidence strength", () => {
-    const validated = validateInitialBaselineApprovalRequest(candidate, request(), claimSnapshots);
+async function createPreflightProject() {
+  const root = await mkdtemp(join(tmpdir(), "research-initial-preflight-"));
+  await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-09-01T00:00:00Z" });
+  const store = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
+  for (const snapshot of claimSnapshots) await store.write(snapshot.object, snapshot.body);
+  const built = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-09-01T01:00:00Z" });
+  return { root, store, candidate: built, request: request({}, built) };
+}
 
-    expect(validated.claimApprovals.map((approval) => approval.claimId).sort()).toEqual(["claim_demand", "claim_supply"]);
-    expect(validated.claimApprovals.every((approval) => approval.expectedEvidenceStrength === "insufficient")).toBe(true);
+describe("initial baseline approval contracts", () => {
+  it("accepts the exact full Claim set bound to candidate, versions, hashes, and preserved evidence strength", async () => {
+    const project = await createPreflightProject();
+    try {
+      const validated = await preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request });
+
+      expect(validated.request.claimApprovals.map((approval) => approval.claimId).sort()).toEqual(["claim_demand", "claim_supply"]);
+      expect(validated.request.claimApprovals.every((approval) => approval.expectedEvidenceStrength === "insufficient")).toBe(true);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
   });
 
-  it("rejects duplicate and partial Claim approvals", () => {
+  it("rejects duplicate and partial Claim approvals", async () => {
     const duplicate = request({
       claimApprovals: [request().claimApprovals[0], request().claimApprovals[0]]
     });
-    const partial = request({ claimApprovals: [request().claimApprovals[0]] });
+    const project = await createPreflightProject();
+    const partial = request({ claimApprovals: [project.request.claimApprovals[0]] }, project.candidate);
 
     expect(() => InitialBaselineApprovalRequestSchema.parse(duplicate)).toThrow(/duplicate|claim/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, partial, claimSnapshots)).toThrow(/complete|claim|partial/i);
+    try {
+      await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: partial })).rejects.toThrow(/complete|claim|partial/i);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
   });
 
-  it("rejects stale candidate identity, versions, and hashes", () => {
-    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ expectedCandidateHash: "c".repeat(64) }), claimSnapshots)).toThrow(/candidate.*hash|stale/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ candidateId: "candidate_other" }), claimSnapshots)).toThrow(/candidate/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, request({
-      claimApprovals: request().claimApprovals.map((approval) => approval.claimId === "claim_demand"
+  it("rejects stale candidate identity, versions, and hashes", async () => {
+    const project = await createPreflightProject();
+    try {
+      await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: request({ expectedCandidateHash: "c".repeat(64) }, project.candidate) })).rejects.toThrow(/candidate.*hash|stale/i);
+      await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: request({ candidateId: "candidate_other" }, project.candidate) })).rejects.toThrow(/candidate/i);
+      await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: request({
+        claimApprovals: project.request.claimApprovals.map((approval) => approval.claimId === "claim_demand"
         ? { ...approval, expectedVersion: 2 }
         : approval)
-    }), claimSnapshots)).toThrow(/version|stale/i);
+      }, project.candidate) })).rejects.toThrow(/version|stale/i);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
   });
 
-  it("rejects forged Claim hashes, stale content bindings, and evidence-strength changes", () => {
+  it("rejects forged Claim hashes, stale content bindings, and evidence-strength changes", async () => {
+    const project = await createPreflightProject();
     const forgedHash = request({
-      claimApprovals: request().claimApprovals.map((approval) => approval.claimId === "claim_demand"
+      claimApprovals: project.request.claimApprovals.map((approval) => approval.claimId === "claim_demand"
         ? { ...approval, expectedClaimHash: "f".repeat(64) }
         : approval)
-    });
+    }, project.candidate);
     const forgedStrength = request({
-      claimApprovals: request().claimApprovals.map((approval) => approval.claimId === "claim_supply"
+      claimApprovals: project.request.claimApprovals.map((approval) => approval.claimId === "claim_supply"
         ? { ...approval, expectedEvidenceStrength: "weak" }
         : approval)
-    });
-    const changedClaim = claimSnapshots.map((snapshot) => snapshot.object.id === "claim_demand"
-      ? { ...snapshot, object: { ...snapshot.object, statement: "Demand content changed without a version increment." } }
-      : snapshot);
-    const changedBody = claimSnapshots.map((snapshot) => snapshot.object.id === "claim_supply"
-      ? { ...snapshot, body: "# Supply body changed\n" }
-      : snapshot);
+    }, project.candidate);
 
-    expect(() => validateInitialBaselineApprovalRequest(candidate, forgedHash, claimSnapshots)).toThrow(/claim.*hash|stale/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, forgedStrength, claimSnapshots)).toThrow(/evidence.*strength|stale/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, request(), changedClaim)).toThrow(/binding|hash|stale/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, request(), changedBody)).toThrow(/binding|hash|stale/i);
+    try {
+      await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: forgedHash })).rejects.toThrow(/claim.*hash|stale/i);
+      await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: forgedStrength })).rejects.toThrow(/evidence.*strength|stale/i);
+      await project.store.write({ ...claims[0], statement: "Demand content changed without a version increment." }, claimSnapshots[0].body);
+      await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request })).rejects.toThrow(/binding|hash|stale/i);
+      await project.store.write(claims[0], claimSnapshots[0].body);
+      await project.store.write(claims[1], "# Supply body changed\n");
+      await expect(preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request })).rejects.toThrow(/binding|hash|stale/i);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
   });
 
   it("rejects unsafe IDs, missing reviewer or reason, invalid hashes, and unknown fields", () => {
