@@ -1,6 +1,6 @@
 # Financial Research Harness
 
-> 状态：Phase 1.5 离线 parser-first gate、calibration code、真实 NVIDIA 10 Facts review 与 initial Baseline 原子审批代码已完成；真实 initial Baseline 激活、real update 与 live replay 仍 pending
+> 状态：Phase 1.5 离线 parser-first gate、calibration code、真实 NVIDIA 10 Facts review 与 initial Baseline 激活已完成；real update 与 live replay 仍 pending
 >
 > 建立日期：2026-08-29
 >
@@ -20,7 +20,7 @@
 
 当前工作名只是描述性名称，不代表最终产品品牌。
 
-当前稳定基线位于 `main`。NVDA 仅作为 Company Research Project Protocol 的首个 reference case / golden fixture；运行时代码、schema、目录初始化、MCP、Skill 和测试基础设施保持 company-generic。Phase 1.5 离线 gate、company-generic calibration code 与真实 NVIDIA 10 Facts review 已完成；initial Baseline 原子审批代码已完成，但真实 Baseline 激活、real update、三次 session 和完整 live replay 仍 pending。
+当前稳定基线位于 `main`。NVDA 仅作为 Company Research Project Protocol 的首个 reference case / golden fixture；运行时代码、schema、目录初始化、MCP、Skill 和测试基础设施保持 company-generic。Phase 1.5 离线 gate、company-generic calibration code、真实 NVIDIA 10 Facts review 与初始 Baseline 激活已完成；real update、三次 session 和完整 live replay 仍 pending。
 
 ## 目标优先级
 

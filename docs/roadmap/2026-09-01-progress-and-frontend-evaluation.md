@@ -10,8 +10,8 @@
 | Parser-first ingestion | 已完成真实 baseline 校准 | 两份 SEC baseline 已锁定；xbrl-v2 consolidated locators 10/10 |
 | Candidate review / Fact promotion | 已完成真实 baseline 审核 | 10/10 用户接受；10 个 Verified Facts 已晋升 |
 | Baseline/update/scanner/proposal | 离线完成 | synthetic five-source replay + new baseline pointer |
-| Real NVIDIA baseline | Claim 激活已确认，等待安全执行 | baseline candidate 已生成；2 条 Claim 将保持 insufficient |
-| Real update / three sessions | 未开始 | 需先完成初始 baseline 原子审批；live SEC 环境仍需核验 |
+| Real NVIDIA baseline | 已接受 | 10 Facts；2 active Claims v2；3 Relationships；4 Watchpoints；evidenceStrength 保持 insufficient |
+| Real update / three sessions | 未开始 | acceptedBaselineId 已建立；live SEC 环境仍需核验 |
 | Custom frontend | 已批准并进入实施计划 | local API + React/Vite Review Console |
 
 ## 下一产品里程碑
@@ -63,4 +63,4 @@ Change Inbox / Proposal review 紧随真实 update；Chat 与复杂专业图表�
 5. 是否需要中英双语字段；
 6. 你最想用 3–5 分钟 Demo 展示的完整操作路径。
 
-在真实 baseline 候选出现前，这些问题不阻塞当前校准。
+上述默认项已经确认；第一轮前端评测将在真实 accepted Baseline 上进行。
