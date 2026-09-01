@@ -1,6 +1,6 @@
 # Financial Research Harness
 
-> 状态：Phase 1.5 离线 parser-first gate 与 calibration code 已完成；真实 NVIDIA baseline rerun、人工 review 与 live replay pending
+> 状态：Phase 1.5 离线 parser-first gate、calibration code 与 initial Baseline 原子审批入口已完成；真实 NVIDIA live replay 仍 pending
 >
 > 建立日期：2026-08-29
 >
@@ -132,3 +132,21 @@ A 建立和逐步完善公司资料
 - 无法确认归属的方案只作为需求和经验输入，在本项目中重新设计；
 - Codex 相关使用遵循其 Apache 2.0 许可证及 NOTICE 要求；
 - 第一阶段为本地单用户产品，不建设云端多用户后端。
+
+## Initial Baseline 审批
+
+首次激活完整的 draft Claim 集合必须使用显式审批入口。CLI 只接受文件形式的严格 JSON，不接受 shell inline JSON：
+
+```powershell
+corepack pnpm research baseline approve-initial <project> <candidate-id> `
+  --reviewer <reviewer-id> `
+  --reason <review-reason> `
+  --expected-candidate-hash <sha256> `
+  --claims-file <claim-approvals.json>
+```
+
+`claim-approvals.json` 的唯一顶层字段是 `claimApprovals`；每项必须且只能包含 `claimId`、`expectedVersion`、`expectedClaimHash` 和 `expectedEvidenceStrength`。命令会原子激活完整 Claim 集合、保持证据强度不变、接受绑定的 Baseline，并仅返回版本、数量及审计指针。
+
+MCP 对应工具为 `research_initial_baseline_approve`，使用相同的严格审批字段和有界结果。重复提交完全相同的请求是幂等的。
+
+旧的 `research_baseline_promote` 仍保留，但只适用于完整 Claim 快照已经非 draft 且 candidate 仍 fresh 的情况；它不会执行首次 Claim 激活。

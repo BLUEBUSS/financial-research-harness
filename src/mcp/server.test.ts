@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -7,6 +7,10 @@ import { describe, expect, it } from "vitest";
 import { createResearchServer } from "./server.js";
 import { initializeProject } from "../project/initialize.js";
 import { BaselineStore } from "../storage/baseline-store.js";
+import { ClaimSchema } from "../domain/schemas.js";
+import { buildBaselineCandidate } from "../project/baseline-candidate.js";
+import { parseManifest } from "../project/manifest.js";
+import { MarkdownObjectStore } from "../storage/object-store.js";
 
 const expectedTools = [
   "research_project_init",
@@ -14,6 +18,7 @@ const expectedTools = [
   "research_source_import",
   "research_source_index",
   "research_baseline_build",
+  "research_initial_baseline_approve",
   "research_baseline_promote",
   "research_context_get",
   "research_change_prepare",
@@ -34,6 +39,36 @@ async function connectedClient() {
   await server.connect(serverTransport);
   await client.connect(clientTransport);
   return { client, server };
+}
+
+const MCP_CLAIM_SENTINEL = "MCP_CLAIM_BODY_SENTINEL_MUST_NOT_LEAK";
+
+async function createMcpInitialApprovalFixture() {
+  const root = await mkdtemp(join(tmpdir(), "research-mcp-initial-approval-"));
+  await initializeProject({
+    root,
+    id: "project_mcp_acme",
+    name: "MCP Acme Research",
+    primaryEntity: { id: "entity_mcp_acme", type: "company", name: "MCP Acme", aliases: [], identifiers: { registry: "mcp-acme" } },
+    now: "2026-09-01T00:00:00Z"
+  });
+  const store = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
+  await store.write({
+    id: "claim_demand", title: "Demand", statement: "Demand remains durable.", status: "draft", evidenceStrength: "insufficient",
+    evidenceLinks: [], risks: [], catalysts: [], invalidationConditions: [], openQuestions: [], version: 1, updatedAt: "2026-09-01T00:00:00Z"
+  }, `# Demand\n\n${MCP_CLAIM_SENTINEL}\n`);
+  await store.write({
+    id: "claim_supply", title: "Supply", statement: "Supply conversion remains constrained.", status: "draft", evidenceStrength: "insufficient",
+    evidenceLinks: [], risks: [], catalysts: [], invalidationConditions: [], openQuestions: [], version: 1, updatedAt: "2026-09-01T00:00:00Z"
+  }, "# Supply\n");
+  const candidate = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_mcp_acme", now: "2026-09-01T01:00:00Z" });
+  const claimApprovals = Object.entries(candidate.claimVersions).map(([claimId, expectedVersion]) => ({
+    claimId,
+    expectedVersion,
+    expectedClaimHash: candidate.contentBindings.claims[claimId],
+    expectedEvidenceStrength: "insufficient"
+  }));
+  return { root, store, candidate, claimApprovals };
 }
 
 describe("research-core MCP server", () => {
@@ -114,6 +149,85 @@ describe("research-core MCP server", () => {
       expect(status.structuredContent).toMatchObject({ acceptedBaselineId: "candidate_acme" });
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("approves the complete initial baseline through a bounded idempotent MCP tool", async () => {
+    const fixture = await createMcpInitialApprovalFixture();
+    const { client } = await connectedClient();
+    const request = {
+      projectRoot: fixture.root,
+      candidateId: fixture.candidate.id,
+      expectedCandidateHash: fixture.candidate.candidateHash,
+      claimApprovals: fixture.claimApprovals,
+      reviewer: "project_owner",
+      reason: "Activate the reviewed initial hypotheses."
+    };
+    try {
+      const first = await client.callTool({ name: "research_initial_baseline_approve", arguments: request });
+      const repeated = await client.callTool({ name: "research_initial_baseline_approve", arguments: request });
+
+      expect(first.isError).not.toBe(true);
+      expect(first.structuredContent).toEqual({
+        approvalId: expect.stringMatching(/^initial_baseline_[0-9a-f]{64}$/),
+        candidateId: fixture.candidate.id,
+        candidateHash: fixture.candidate.candidateHash,
+        acceptedBaselineId: fixture.candidate.id,
+        claimVersions: { claim_demand: 2, claim_supply: 2 },
+        counts: { claims: 2, facts: 0, relationships: 0, watchpoints: 0 },
+        auditPointer: expect.stringMatching(/^\.research\/initial-baseline-approvals\/audits\/initial_baseline_[0-9a-f]{64}\.json$/),
+        journalPointer: expect.stringMatching(/^\.research\/initial-baseline-approvals\/journals\/initial_baseline_[0-9a-f]{64}\.json$/)
+      });
+      expect(repeated.structuredContent).toEqual(first.structuredContent);
+      expect(JSON.stringify(first)).not.toContain(MCP_CLAIM_SENTINEL);
+      expect((await fixture.store.read("claim_demand")).object).toMatchObject({ status: "active", evidenceStrength: "insufficient", version: 2 });
+      expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(fixture.candidate.id);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects incomplete, stale, unsafe, and recovery-blocked MCP approvals without leaking project content", async () => {
+    const cases = [
+      { name: "partial", mutate: (fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ claimApprovals: fixture.claimApprovals.slice(0, 1) }) },
+      { name: "stale", mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ expectedCandidateHash: "f".repeat(64) }) },
+      { name: "unsafe", mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ candidateId: "../candidate" }) },
+      { name: "unknown field", mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ unexpected: MCP_CLAIM_SENTINEL }) },
+      { name: "existing baseline", prepare: async (fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => {
+        await new BaselineStore({ root: fixture.root }).writeAccepted({
+          id: "baseline_existing",
+          projectId: "project_mcp_acme",
+          acceptedAt: "2026-09-01T00:30:00Z",
+          claimVersions: {}, factIds: [], relationshipIds: [], watchpointIds: []
+        }, "# Existing baseline\n");
+      }, mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({}) },
+      { name: "recovery", prepare: async (fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => {
+        await mkdir(join(fixture.root, ".research", "initial-baseline-approvals", "journals"), { recursive: true });
+        await writeFile(join(fixture.root, ".research", "initial-baseline-approvals", "journals", "unexpected.txt"), MCP_CLAIM_SENTINEL, "utf8");
+      }, mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({}) }
+    ];
+    for (const testCase of cases) {
+      const fixture = await createMcpInitialApprovalFixture();
+      const { client } = await connectedClient();
+      try {
+        await testCase.prepare?.(fixture);
+        const result = await client.callTool({
+          name: "research_initial_baseline_approve",
+          arguments: {
+            projectRoot: fixture.root,
+            candidateId: fixture.candidate.id,
+            expectedCandidateHash: fixture.candidate.candidateHash,
+            claimApprovals: fixture.claimApprovals,
+            reviewer: "project_owner",
+            reason: "Review",
+            ...testCase.mutate(fixture)
+          }
+        });
+        expect(result.isError, testCase.name).toBe(true);
+        expect(JSON.stringify(result), testCase.name).not.toContain(MCP_CLAIM_SENTINEL);
+      } finally {
+        await rm(fixture.root, { recursive: true, force: true });
+      }
     }
   });
 

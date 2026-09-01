@@ -10,10 +10,19 @@ import { ProposalStore } from "./proposal/proposal-store.js";
 import { downloadSource } from "./ingestion/download-source.js";
 import { readSourcePack } from "./ingestion/source-pack.js";
 import { CandidateStore } from "./candidates/candidate-store.js";
-import { CandidateReviewActionSchema, CandidateStatusSchema, SourceDocumentSchema } from "./domain/schemas.js";
+import {
+  CandidateReviewActionSchema,
+  CandidateStatusSchema,
+  InitialBaselineApprovalRequestSchema,
+  InitialBaselineClaimApprovalSchema,
+  PortableFileIdentifierSchema,
+  SourceDocumentSchema
+} from "./domain/schemas.js";
 import { bootstrapProject } from "./dogfood/bootstrap.js";
 import { dogfoodStatus, runDogfood } from "./dogfood/run.js";
 import { resetDogfood } from "./dogfood/reset.js";
+import { approveInitialBaseline, type InitialBaselineApprovalResult } from "./project/initial-baseline-approval.js";
+import { z } from "zod";
 
 export interface CliIO {
   stdout: (value: string) => void;
@@ -42,6 +51,52 @@ function write(io: CliIO, value: unknown): void {
 
 async function projectIdFor(projectRoot: string): Promise<string> {
   return parseManifest(await readFile(resolve(projectRoot, "research-project.yaml"), "utf8")).id;
+}
+
+const InitialBaselineClaimsFileSchema = z.object({
+  claimApprovals: z.array(InitialBaselineClaimApprovalSchema).min(1)
+}).strict();
+
+function strictOptions(args: string[], allowed: readonly string[]): Record<string, string> {
+  const allowedSet = new Set(allowed);
+  const parsed: Record<string, string> = {};
+  for (let index = 0; index < args.length; index += 2) {
+    const name = args[index];
+    const value = args[index + 1];
+    if (!name || !allowedSet.has(name) || !value || value.startsWith("--") || Object.prototype.hasOwnProperty.call(parsed, name)) {
+      throw new Error("invalid command options");
+    }
+    parsed[name] = value;
+  }
+  if (Object.keys(parsed).length !== allowed.length || allowed.some((name) => !parsed[name])) {
+    throw new Error("missing command options");
+  }
+  return parsed;
+}
+
+function initialBaselineApprovalSummary(result: InitialBaselineApprovalResult) {
+  return {
+    approvalId: result.approvalId,
+    candidateId: result.audit.candidateId,
+    candidateHash: result.audit.candidateHash,
+    acceptedBaselineId: result.baseline.id,
+    claimVersions: result.baseline.claimVersions,
+    counts: {
+      claims: Object.keys(result.baseline.claimVersions).length,
+      facts: result.baseline.factIds.length,
+      relationships: result.baseline.relationshipIds.length,
+      watchpoints: result.baseline.watchpointIds.length
+    },
+    auditPointer: `.research/initial-baseline-approvals/audits/${result.approvalId}.json`,
+    journalPointer: `.research/initial-baseline-approvals/journals/${result.approvalId}.json`
+  };
+}
+
+function initialBaselineApprovalFailureCode(error: unknown): string {
+  const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+  return code === "PROJECT_STATE_RECOVERY_REQUIRED" || code === "PROJECT_STATE_PARSE_FAILED"
+    ? "INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED"
+    : "INITIAL_BASELINE_APPROVAL_REJECTED";
 }
 
 export async function runCli(args: string[], io: CliIO = { stdout: (value) => process.stdout.write(value) }): Promise<number> {
@@ -74,6 +129,41 @@ export async function runCli(args: string[], io: CliIO = { stdout: (value) => pr
       const manifest = parseManifest(await readFile(resolve(first, "research-project.yaml"), "utf8"));
       write(io, { id: manifest.id, name: manifest.name, profile: manifest.profile, status: manifest.status, primaryEntityId: manifest.primaryEntityId });
       return 0;
+    }
+
+    if (command === "baseline" && first === "approve-initial") {
+      const projectRoot = second;
+      const candidateId = args[3];
+      let request;
+      let resolvedProjectRoot: string;
+      try {
+        if (!projectRoot || !candidateId) throw new Error("missing required positional arguments");
+        resolvedProjectRoot = resolve(projectRoot);
+        const values = strictOptions(args.slice(4), ["--reviewer", "--reason", "--expected-candidate-hash", "--claims-file"]);
+        const claimsFile = values["--claims-file"]!;
+        if (claimsFile.trim().startsWith("{") || claimsFile.trim().startsWith("[")) throw new Error("claims file must be a file path");
+        const claims = InitialBaselineClaimsFileSchema.parse(JSON.parse(await readFile(resolve(claimsFile), "utf8")));
+        request = InitialBaselineApprovalRequestSchema.parse({
+          kind: "initial_baseline_approval_request",
+          projectId: await projectIdFor(resolvedProjectRoot),
+          candidateId: PortableFileIdentifierSchema.parse(candidateId),
+          expectedCandidateHash: values["--expected-candidate-hash"],
+          claimApprovals: claims.claimApprovals,
+          reviewer: values["--reviewer"],
+          reason: values["--reason"]
+        });
+      } catch {
+        io.stderr?.("INITIAL_BASELINE_APPROVAL_INPUT_INVALID\n");
+        return 1;
+      }
+      try {
+        const result = await approveInitialBaseline({ projectRoot: resolvedProjectRoot, candidateId, request });
+        write(io, initialBaselineApprovalSummary(result));
+        return 0;
+      } catch (error) {
+        io.stderr?.(`${initialBaselineApprovalFailureCode(error)}\n`);
+        return 1;
+      }
     }
 
     if (command === "dogfood" && first === "init") {

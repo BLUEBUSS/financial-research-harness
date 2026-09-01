@@ -1,19 +1,173 @@
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCli } from "./cli.js";
 import { CandidateStore } from "./candidates/candidate-store.js";
-import { FactCandidateSchema, SourceDocumentSchema } from "./domain/schemas.js";
+import { ClaimSchema, FactCandidateSchema, SourceDocumentSchema } from "./domain/schemas.js";
 import { initializeProject } from "./project/initialize.js";
+import { buildBaselineCandidate } from "./project/baseline-candidate.js";
+import { parseManifest } from "./project/manifest.js";
+import { MarkdownObjectStore } from "./storage/object-store.js";
 
 async function run(args: string[]) {
   const output: string[] = [];
-  const code = await runCli(args, { stdout: (value) => output.push(value) });
-  return { code, output: output.join("") };
+  const errors: string[] = [];
+  const code = await runCli(args, { stdout: (value) => output.push(value), stderr: (value) => errors.push(value) });
+  return { code, output: output.join(""), error: errors.join("") };
+}
+
+const CLAIM_BODY_SENTINEL = "CLAIM_BODY_SENTINEL_MUST_NOT_LEAVE_THE_PROJECT";
+
+async function createInitialApprovalFixture(prefix = "research-cli-initial-approval-") {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  await initializeProject({
+    root,
+    id: "project_acme",
+    name: "Acme Research",
+    primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } },
+    now: "2026-09-01T00:00:00Z"
+  });
+  const claimStore = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
+  await claimStore.write({
+    id: "claim_demand",
+    title: "Demand",
+    statement: "Demand remains durable.",
+    status: "draft",
+    evidenceStrength: "insufficient",
+    evidenceLinks: [], risks: [], catalysts: [], invalidationConditions: [], openQuestions: [],
+    version: 1,
+    updatedAt: "2026-09-01T00:00:00Z"
+  }, `# Demand\n\n${CLAIM_BODY_SENTINEL}\n`);
+  await claimStore.write({
+    id: "claim_supply",
+    title: "Supply",
+    statement: "Supply conversion remains constrained.",
+    status: "draft",
+    evidenceStrength: "insufficient",
+    evidenceLinks: [], risks: [], catalysts: [], invalidationConditions: [], openQuestions: [],
+    version: 2,
+    updatedAt: "2026-09-01T00:00:00Z"
+  }, "# Supply\n");
+  const candidate = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-09-01T01:00:00Z" });
+  const claimApprovals = Object.entries(candidate.claimVersions).map(([claimId, expectedVersion]) => ({
+    claimId,
+    expectedVersion,
+    expectedClaimHash: candidate.contentBindings.claims[claimId],
+    expectedEvidenceStrength: "insufficient"
+  }));
+  const claimsFile = join(root, "claim-approvals.json");
+  await writeFile(claimsFile, `${JSON.stringify({ claimApprovals }, null, 2)}\n`, "utf8");
+  return { root, claimStore, candidate, claimApprovals, claimsFile };
 }
 
 describe("local research CLI", () => {
+  it("approves an initial baseline through one bounded idempotent command", async () => {
+    const fixture = await createInitialApprovalFixture();
+    const args = [
+      "baseline", "approve-initial", fixture.root, fixture.candidate.id,
+      "--reviewer", "project_owner",
+      "--reason", "Activate the reviewed initial hypotheses.",
+      "--expected-candidate-hash", fixture.candidate.candidateHash,
+      "--claims-file", fixture.claimsFile
+    ];
+    try {
+      const first = await run(args);
+      const repeated = await run(args);
+
+      expect(first.code).toBe(0);
+      expect(repeated.code).toBe(0);
+      const result = JSON.parse(first.output);
+      expect(result).toEqual({
+        approvalId: expect.stringMatching(/^initial_baseline_[0-9a-f]{64}$/),
+        candidateId: fixture.candidate.id,
+        candidateHash: fixture.candidate.candidateHash,
+        acceptedBaselineId: fixture.candidate.id,
+        claimVersions: { claim_demand: 2, claim_supply: 3 },
+        counts: { claims: 2, facts: 0, relationships: 0, watchpoints: 0 },
+        auditPointer: expect.stringMatching(/^\.research\/initial-baseline-approvals\/audits\/initial_baseline_[0-9a-f]{64}\.json$/),
+        journalPointer: expect.stringMatching(/^\.research\/initial-baseline-approvals\/journals\/initial_baseline_[0-9a-f]{64}\.json$/)
+      });
+      expect(JSON.parse(repeated.output)).toEqual(result);
+      expect(first.output + repeated.output).not.toContain(CLAIM_BODY_SENTINEL);
+      expect((await fixture.claimStore.read("claim_demand")).object).toMatchObject({ status: "active", evidenceStrength: "insufficient", version: 2 });
+      expect((await fixture.claimStore.read("claim_supply")).object).toMatchObject({ status: "active", evidenceStrength: "insufficient", version: 3 });
+      expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(fixture.candidate.id);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on invalid initial baseline approval files and stale or partial approvals", async () => {
+    const cases = [
+      {
+        name: "invalid JSON",
+        writeClaims: "{ invalid json",
+        expectedHash: undefined
+      },
+      {
+        name: "unknown field",
+        writeClaims: JSON.stringify({ claimApprovals: [], leaked: CLAIM_BODY_SENTINEL }),
+        expectedHash: undefined
+      }
+    ];
+    for (const testCase of cases) {
+      const fixture = await createInitialApprovalFixture(`research-cli-initial-${testCase.name.replaceAll(" ", "-")}-`);
+      try {
+        await writeFile(fixture.claimsFile, testCase.writeClaims, "utf8");
+        const result = await run([
+          "baseline", "approve-initial", fixture.root, fixture.candidate.id,
+          "--reviewer", "project_owner", "--reason", "Review",
+          "--expected-candidate-hash", testCase.expectedHash ?? fixture.candidate.candidateHash,
+          "--claims-file", fixture.claimsFile
+        ]);
+        expect(result.code, testCase.name).toBe(1);
+        expect(result.error, testCase.name).toBe("INITIAL_BASELINE_APPROVAL_INPUT_INVALID\n");
+        expect(result.output + result.error).not.toContain(CLAIM_BODY_SENTINEL);
+      } finally {
+        await rm(fixture.root, { recursive: true, force: true });
+      }
+    }
+
+    const optionFixture = await createInitialApprovalFixture("research-cli-initial-options-");
+    try {
+      for (const args of [
+        ["baseline", "approve-initial", optionFixture.root, optionFixture.candidate.id, "--reviewer", "owner", "--reason", "Review", "--expected-candidate-hash", optionFixture.candidate.candidateHash],
+        ["baseline", "approve-initial", optionFixture.root, optionFixture.candidate.id, "--reviewer", "owner", "--reason", "Review", "--expected-candidate-hash", optionFixture.candidate.candidateHash, "--claims-file", optionFixture.claimsFile, "--unknown", CLAIM_BODY_SENTINEL],
+        ["baseline", "approve-initial", optionFixture.root, optionFixture.candidate.id, "--reviewer", "owner", "--reason", "Review", "--expected-candidate-hash", optionFixture.candidate.candidateHash, "--claims-file", `{\"claimApprovals\":\"${CLAIM_BODY_SENTINEL}\"}`]
+      ]) {
+        const result = await run(args);
+        expect(result.code).toBe(1);
+        expect(result.error).toBe("INITIAL_BASELINE_APPROVAL_INPUT_INVALID\n");
+        expect(result.output + result.error).not.toContain(CLAIM_BODY_SENTINEL);
+      }
+    } finally {
+      await rm(optionFixture.root, { recursive: true, force: true });
+    }
+
+    for (const testCase of [
+      { name: "partial claims", mutate: (fixture: Awaited<ReturnType<typeof createInitialApprovalFixture>>) => writeFile(fixture.claimsFile, JSON.stringify({ claimApprovals: fixture.claimApprovals.slice(0, 1) }), "utf8") },
+      { name: "stale candidate hash", mutate: async (_fixture: Awaited<ReturnType<typeof createInitialApprovalFixture>>) => undefined, candidateHash: "f".repeat(64) },
+      { name: "unsafe candidate id", mutate: async (_fixture: Awaited<ReturnType<typeof createInitialApprovalFixture>>) => undefined, candidateId: "../candidate_acme", expectedError: "INITIAL_BASELINE_APPROVAL_INPUT_INVALID\n" }
+    ]) {
+      const fixture = await createInitialApprovalFixture(`research-cli-initial-${testCase.name.replaceAll(" ", "-")}-`);
+      try {
+        await testCase.mutate(fixture);
+        const result = await run([
+          "baseline", "approve-initial", fixture.root, testCase.candidateId ?? fixture.candidate.id,
+          "--reviewer", "project_owner", "--reason", "Review",
+          "--expected-candidate-hash", testCase.candidateHash ?? fixture.candidate.candidateHash,
+          "--claims-file", fixture.claimsFile
+        ]);
+        expect(result.code, testCase.name).toBe(1);
+        expect(result.error, testCase.name).toBe(testCase.expectedError ?? "INITIAL_BASELINE_APPROVAL_REJECTED\n");
+        expect(result.output + result.error).not.toContain(CLAIM_BODY_SENTINEL);
+      } finally {
+        await rm(fixture.root, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("initializes a generic company project and reports status", async () => {
     const root = await mkdtemp(join(tmpdir(), "research-cli-"));
     try {
