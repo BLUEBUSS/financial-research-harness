@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, truncate, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -12,13 +12,16 @@ import {
   RelationshipSchema,
   SourceDocumentSchema,
   WatchpointSchema,
-  type FactCandidate
+  type FactCandidate,
+  type ParsedArtifact
 } from "../domain/schemas.js";
-import { buildBaselineCandidate } from "../project/baseline-candidate.js";
+import { writeParsedArtifacts } from "../parsing/artifact-store.js";
+import { buildBaselineCandidate, hashBaselineCandidate } from "../project/baseline-candidate.js";
 import { approveInitialBaseline } from "../project/initial-baseline-approval.js";
 import { initializeProject } from "../project/initialize.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 import * as publicApi from "../index.js";
+import { BoundedProvenanceLocatorSchema } from "./contracts.js";
 import {
   listCandidateSummaries,
   readBaselineCandidateView,
@@ -82,6 +85,37 @@ async function writeDogfoodCheckpoint(root: string, candidateIds: string[]): Pro
   );
 }
 
+async function writeLegacyBaselineArchive(root: string, baselineCandidate: Awaited<ReturnType<typeof buildBaselineCandidate>>): Promise<void> {
+  const { candidateHash: _candidateHash, ...candidateSnapshot } = baselineCandidate;
+  const legacySnapshot = { ...candidateSnapshot, builtAt: "2026-09-01T01:59:00Z" };
+  const legacy = { ...legacySnapshot, candidateHash: hashBaselineCandidate(legacySnapshot) };
+  const raw = `${JSON.stringify(legacy, null, 2)}\n`;
+  const rawHash = createHash("sha256").update(raw, "utf8").digest("hex");
+  const stem = `legacy_${legacy.id}_${rawHash}`;
+  const archivePath = `.research/baseline-candidates/archive/${stem}.json`;
+  const summaryArchivePath = `research/baseline-candidates/archive/${stem}.md`;
+  const summary = "# Archived legacy Baseline Candidate\n\nPreserved for audit.\n";
+  const audit = {
+    kind: "legacy_baseline_candidate_archive",
+    version: 1,
+    projectId: legacy.projectId,
+    candidateId: legacy.id,
+    candidateHash: legacy.candidateHash,
+    sourcePath: legacy.candidatePath,
+    archivePath,
+    summaryHash: createHash("sha256").update(summary, "utf8").digest("hex"),
+    summaryArchivePath,
+    reason: "Archive the pre-activation candidate snapshot.",
+    actor: "project_owner",
+    archivedAt: "2026-09-01T02:30:00Z"
+  };
+  await mkdir(join(root, ".research", "baseline-candidates", "archive"), { recursive: true });
+  await mkdir(join(root, "research", "baseline-candidates", "archive"), { recursive: true });
+  await writeFile(join(root, archivePath), raw, "utf8");
+  await writeFile(join(root, ".research", "baseline-candidates", "archive", `${stem}.audit.json`), `${JSON.stringify(audit, null, 2)}\n`, "utf8");
+  await writeFile(join(root, summaryArchivePath), summary, "utf8");
+}
+
 async function createAcceptedProject(): Promise<{ root: string; candidates: FactCandidate[] }> {
   const root = await mkdtemp(join(tmpdir(), "review-console-accepted-"));
   roots.push(root);
@@ -128,19 +162,18 @@ async function createAcceptedProject(): Promise<{ root: string; candidates: Fact
 
   const source = SourceDocumentSchema.parse({
     id: "source_nvda_10k", title: "NVIDIA 10-K", sourceClass: "primary", publisher: "NVIDIA",
-    sourceUrl: "https://example.invalid/nvda-10k", observedAt: "2026-09-01T00:10:00Z",
+    sourceUrl: "https://example.invalid/nvda-10k", publishedAt: "2026-08-31T20:00:00Z", observedAt: "2026-09-01T00:10:00Z", effectivePeriod: "FY2026",
     originalPath: "sources/official/nvda-10k.html", extractedPath: "extracted/documents/source_nvda_10k/metadata.json",
     contentHash: sourceHash, parseStatus: "parsed"
   });
   await mkdir(join(root, "sources", "official"), { recursive: true });
   await mkdir(join(root, "extracted", "documents", source.id), { recursive: true });
-  await mkdir(join(root, ".research", "artifacts"), { recursive: true });
   await writeFile(join(root, source.originalPath), SOURCE_BODY_SENTINEL, "utf8");
   await writeFile(join(root, "extracted", "documents", source.id, "metadata.json"), `${JSON.stringify(source)}\n`, "utf8");
-  await writeFile(join(root, ".research", "artifacts", "full-artifact.json"), JSON.stringify({ body: ARTIFACT_BODY_SENTINEL }), "utf8");
 
   const store = new CandidateStore({ root, projectId: "project_nvda" });
   const candidates: FactCandidate[] = [];
+  const parsedArtifacts: ParsedArtifact[] = [];
   for (let index = 1; index <= 10; index += 1) {
     const candidate = FactCandidateSchema.parse({
       kind: "fact_candidate", id: `candidate_revenue_${String(index).padStart(2, "0")}`, version: 1,
@@ -162,9 +195,58 @@ async function createAcceptedProject(): Promise<{ root: string; candidates: Fact
     });
     await store.promote(candidate.id, { sourceDocument: source, expectedSubjectEntityId: "entity_nvidia" });
     candidates.push(reviewed.object);
+    const locator = candidate.provenance[0]!.locator as {
+      sourceHash: string;
+      concept: string;
+      contextId: string;
+      occurrence: number;
+      contextScope: "consolidated";
+      dimensions: [];
+    };
+    parsedArtifacts.push({
+      kind: "xbrl_fact",
+      id: candidate.sourceArtifactIds[0]!,
+      sourceDocumentId: source.id,
+      sourceHash,
+      sourceClass: "primary",
+      concept: locator.concept,
+      normalizedValue: candidate.value,
+      contextId: locator.contextId,
+      contextScope: locator.contextScope,
+      dimensions: locator.dimensions,
+      unit: candidate.unit,
+      period: { kind: "instant", instant: candidate.period! },
+      locator,
+      parserName: "inline-xbrl",
+      parserVersion: "xbrl-v2",
+      warnings: []
+    });
   }
+  parsedArtifacts.push({
+    kind: "text_block",
+    id: "artifact_full_body_sentinel",
+    sourceDocumentId: source.id,
+    sourceHash,
+    sourceClass: "primary",
+    normalizedText: ARTIFACT_BODY_SENTINEL,
+    locator: { sourceHash, section: "Private full artifact", charStart: 0, charEnd: ARTIFACT_BODY_SENTINEL.length },
+    parserName: "inline-xbrl",
+    parserVersion: "xbrl-v2",
+    warnings: []
+  });
+  await writeParsedArtifacts({
+    projectRoot: root,
+    sourceDocumentId: source.id,
+    parserName: "inline-xbrl",
+    parserVersion: "xbrl-v2",
+    inputHash: sourceHash,
+    artifacts: parsedArtifacts,
+    warnings: [],
+    coverage: { facts: 10, textBlocks: 1 }
+  });
 
   const baselineCandidate = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_project_nvda", now: "2026-09-01T02:00:00Z" });
+  await writeLegacyBaselineArchive(root, baselineCandidate);
   await approveInitialBaseline({
     projectRoot: root,
     candidateId: baselineCandidate.id,
@@ -187,10 +269,10 @@ function assertNoSensitiveContent(value: unknown): void {
   for (const sentinel of [SOURCE_BODY_SENTINEL, ARTIFACT_BODY_SENTINEL, CLAIM_BODY_SENTINEL, JOURNAL_BODY_SENTINEL, USER_AGENT_SENTINEL]) {
     expect(text).not.toContain(sentinel);
   }
-  expect(text).not.toMatch(/[A-Za-z]:[\\/]/);
+  expect(text).not.toMatch(/(?:^|[^A-Za-z])[A-Za-z]:[\\/]/);
 }
 
-describe("bounded Review Console project read model", () => {
+describe("bounded Review Console project read model", { timeout: 30_000 }, () => {
   it("exports only the bounded Review Console entrypoints needed by later adapters", () => {
     expect(publicApi).toMatchObject({
       readProjectOverview: expect.any(Function),
@@ -199,6 +281,10 @@ describe("bounded Review Console project read model", () => {
       readBaselineCandidateView: expect.any(Function),
       readRecentAuditEvents: expect.any(Function)
     });
+  });
+
+  it("rejects a non-addressable text locator at the DTO boundary", () => {
+    expect(() => BoundedProvenanceLocatorSchema.parse({ sourceHash, section: "MD&A", charStart: 10, charEnd: 10 })).toThrow(/range|addressable/i);
   });
 
   it("assembles the accepted real-shape overview without source, artifact, journal, or secret bodies", async () => {
@@ -231,10 +317,12 @@ describe("bounded Review Console project read model", () => {
   it("returns sorted bounded candidate summaries and strict detail provenance", async () => {
     const { root } = await createAcceptedProject();
 
-    const summaries = await listCandidateSummaries(root);
+    const page = await listCandidateSummaries(root);
+    const summaries = page.items;
     const detail = await readCandidateDetail(root, summaries[0]!.id);
 
     expect(summaries).toHaveLength(10);
+    expect(page.nextCursor).toBeUndefined();
     expect(summaries.slice(0, 3).every((candidate) => candidate.riskTier === "high")).toBe(true);
     expect(summaries[0]).toMatchObject({
       status: "accepted",
@@ -247,7 +335,8 @@ describe("bounded Review Console project read model", () => {
     expect(summaries[0]!.expectedHash).toBe(summaries[0]!.currentHash);
     expect(detail).toMatchObject({
       id: summaries[0]!.id, expectedHash: summaries[0]!.currentHash, currentHash: summaries[0]!.currentHash,
-      sourceClass: "primary", parserVersion: "xbrl-v2", excerpt: expect.stringMatching(/^Bounded filing excerpt/),
+      sourceClass: "primary", parserVersion: "xbrl-v2", excerpt: expect.stringMatching(/^Bounded filing excerpt/), artifactKind: "xbrl_fact",
+      source: { id: "source_nvda_10k", title: "NVIDIA 10-K", publisher: "NVIDIA", sourceUrl: "https://example.invalid/nvda-10k", publishedAt: "2026-08-31T20:00:00Z", observedAt: "2026-09-01T00:10:00Z", effectivePeriod: "FY2026", parseStatus: "parsed", pointer: "extracted/documents/source_nvda_10k/metadata.json" },
       provenance: { sourceDocumentId: "source_nvda_10k", locator: { contextScope: "consolidated", dimensions: [] } },
       pointer: "candidates/state.json"
     });
@@ -272,6 +361,9 @@ describe("bounded Review Console project read model", () => {
     expect(audits).toHaveLength(11);
     expect(audits[0]).toMatchObject({ kind: "initial_baseline_approval", candidateId: "candidate_project_nvda", transitions: { count: 2 } });
     expect(audits.every((audit) => audit.reason.length <= 2_000)).toBe(true);
+    expect(await readRecentAuditEvents(root, 1)).toHaveLength(1);
+    expect(await readRecentAuditEvents(root, 0).catch((error) => error)).toMatchObject({ code: "INVALID_INPUT" });
+    expect(await readRecentAuditEvents(root, 101).catch((error) => error)).toMatchObject({ code: "INVALID_INPUT" });
     assertNoSensitiveContent([view, audits]);
   });
 
@@ -331,15 +423,25 @@ describe("bounded Review Console project read model", () => {
     }
 
     const overview = await readProjectOverview(root);
-    const all = await listCandidateSummaries(root);
-    const deferred = await listCandidateSummaries(root, { status: "deferred" });
+    const all = (await listCandidateSummaries(root)).items;
+    const deferred = (await listCandidateSummaries(root, { status: "deferred" })).items;
+    const firstPage = await listCandidateSummaries(root, { status: "accepted", promoted: true, limit: 2 });
+    const secondPage = await listCandidateSummaries(root, { status: "accepted", promoted: true, limit: 2, cursor: firstPage.nextCursor });
+    const pendingUnpromoted = await listCandidateSummaries(root, { status: "pending_review", promoted: false });
     const invalid = await listCandidateSummaries(root, { status: "deferred", arbitrary: true }).catch((error) => error);
+    const invalidCursor = await listCandidateSummaries(root, { cursor: "not_a_valid_cursor" }).catch((error) => error);
 
     expect(overview.candidateLifecycle).toEqual({ total: 14, pending: 1, accepted: 10, modified: 1, rejected: 1, deferred: 1, promoted: 10 });
     expect(all.slice(0, 3).map((candidate) => candidate.id)).toEqual(["candidate_deferred_newest", "candidate_pending_next", "candidate_modified_recent"]);
     expect(deferred.map((candidate) => candidate.id)).toEqual(["candidate_deferred_newest"]);
+    expect(firstPage.items).toHaveLength(2);
+    expect(firstPage.nextCursor).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(secondPage.items).toHaveLength(2);
+    expect(new Set([...firstPage.items, ...secondPage.items].map((candidate) => candidate.id)).size).toBe(4);
+    expect(pendingUnpromoted.items.map((candidate) => candidate.id)).toEqual(["candidate_pending_next"]);
     expect(invalid).toMatchObject({ code: "INVALID_INPUT", pointer: "candidates/state.json" });
-    assertNoSensitiveContent([overview, all, deferred, invalid]);
+    expect(invalidCursor).toMatchObject({ code: "INVALID_INPUT", pointer: "candidates/state.json" });
+    assertNoSensitiveContent([overview, all, deferred, firstPage, secondPage, pendingUnpromoted, invalid, invalidCursor]);
   });
 
   it("returns bounded structured errors for strict manifest, audit, locator, and diagnostics pointer violations", async () => {
@@ -353,6 +455,16 @@ describe("bounded Review Console project read model", () => {
       {
         name: "manifest unknown field",
         mutate: async (root) => writeFile(join(root, "research-project.yaml"), `${await readFile(join(root, "research-project.yaml"), "utf8")}unexpectedField: true\n`, "utf8"),
+        read: readProjectOverview,
+        code: "INVALID_PROJECT_STATE",
+        pointer: "research-project.yaml"
+      },
+      {
+        name: "manifest nested unknown field",
+        mutate: async (root) => {
+          const path = join(root, "research-project.yaml");
+          await writeFile(path, (await readFile(path, "utf8")).replace("  primaryPreferred: true", "  primaryPreferred: true\n  unexpectedNestedField: true"), "utf8");
+        },
         read: readProjectOverview,
         code: "INVALID_PROJECT_STATE",
         pointer: "research-project.yaml"
@@ -455,8 +567,8 @@ describe("bounded Review Console project read model", () => {
           await writeFile(join(root, "candidate-id.txt"), candidateId, "utf8");
         },
         read: async (root) => readCandidateDetail(root, await readFile(join(root, "candidate-id.txt"), "utf8")),
-        code: "INVALID_PROJECT_STATE",
-        pointer: "candidates/state.json"
+        code: "INTEGRITY_CHECK_FAILED",
+        pointer: "extracted/documents/source_nvda_10k/metadata.json"
       },
       {
         name: "diagnostics pointer escape",
@@ -485,7 +597,7 @@ describe("bounded Review Console project read model", () => {
 
   it("treats candidate source metadata as required provenance state rather than optional display data", async () => {
     const { root } = await createAcceptedProject();
-    const candidateId = (await listCandidateSummaries(root))[0]!.id;
+    const candidateId = (await listCandidateSummaries(root)).items[0]!.id;
     await unlink(join(root, "extracted", "documents", "source_nvda_10k", "metadata.json"));
 
     const failure = await readCandidateDetail(root, candidateId).catch((error) => error);
@@ -494,5 +606,137 @@ describe("bounded Review Console project read model", () => {
       code: "REQUIRED_STATE_MISSING",
       pointer: "extracted/documents/source_nvda_10k/metadata.json"
     });
+  });
+
+  it("binds accepted baseline bytes, summary bytes, and same-version current Claim bodies to the committed journal", async () => {
+    const mutations = [
+      async (root: string) => {
+        const path = join(root, ".research", "baselines", "candidate_project_nvda.json");
+        await writeFile(path, JSON.stringify(JSON.parse(await readFile(path, "utf8"))), "utf8");
+      },
+      async (root: string) => {
+        await writeFile(join(root, "research", "baselines", "candidate_project_nvda.md"), "# Rewritten summary\n", "utf8");
+      },
+      async (root: string) => {
+        const path = join(root, "research", "claims", "claim_demand.md");
+        await writeFile(path, `${await readFile(path, "utf8")}\nCURRENT_CLAIM_BODY_TAMPER_SENTINEL\n`, "utf8");
+      }
+    ];
+    for (const mutate of mutations) {
+      const { root } = await createAcceptedProject();
+      await mutate(root);
+      const failure = await readBaselineCandidateView(root).catch((error) => error);
+      expect(failure).toMatchObject({ code: "INTEGRITY_CHECK_FAILED", pointer: ".research/baseline-candidates" });
+      expect(JSON.stringify(failure)).not.toContain("TAMPER_SENTINEL");
+    }
+  }, 30_000);
+
+  it("rejects checkpoint diagnostic summaries that diverge from the hash-verified full diagnostics", async () => {
+    const { root } = await createAcceptedProject();
+    const checkpointPath = join(root, ".research", "dogfood", "baseline.checkpoint.json");
+    const checkpoint = JSON.parse(await readFile(checkpointPath, "utf8"));
+    const { checkpointHash: _checkpointHash, ...snapshot } = checkpoint;
+    snapshot.diagnostics.warningCount = 1;
+    await writeFile(checkpointPath, `${JSON.stringify({ ...snapshot, checkpointHash: hash(snapshot) }, null, 2)}\n`, "utf8");
+
+    const failure = await readProjectOverview(root).catch((error) => error);
+
+    expect(failure).toMatchObject({ code: "INTEGRITY_CHECK_FAILED", pointer: "research-project.yaml" });
+  });
+
+  it("fails closed on missing, orphaned, tampered, or unknown legacy baseline archive entries", async () => {
+    const mutations = [
+      async (root: string) => {
+        const directory = join(root, ".research", "baseline-candidates", "archive");
+        const audit = (await readdir(directory)).find((name) => name.endsWith(".audit.json"))!;
+        await unlink(join(directory, audit));
+      },
+      async (root: string) => {
+        const directory = join(root, ".research", "baseline-candidates", "archive");
+        const auditName = (await readdir(directory)).find((name) => name.endsWith(".audit.json"))!;
+        const audit = JSON.parse(await readFile(join(directory, auditName), "utf8"));
+        audit.unexpected = true;
+        await writeFile(join(directory, auditName), `${JSON.stringify(audit, null, 2)}\n`, "utf8");
+      },
+      async (root: string) => {
+        const directory = join(root, "research", "baseline-candidates", "archive");
+        const summary = (await readdir(directory))[0]!;
+        await writeFile(join(directory, summary), "# Tampered archive summary\n", "utf8");
+      },
+      async (root: string) => {
+        const directory = join(root, ".research", "baseline-candidates", "archive");
+        const rawName = (await readdir(directory)).find((name) => name.endsWith(".json") && !name.endsWith(".audit.json"))!;
+        await writeFile(join(directory, rawName), `${await readFile(join(directory, rawName), "utf8")} `, "utf8");
+      },
+      async (root: string) => {
+        await mkdir(join(root, ".research", "baseline-candidates", "unexpected"));
+      },
+      async (root: string) => {
+        const directory = join(root, ".research", "baseline-candidates");
+        const active = JSON.parse(await readFile(join(directory, "candidate_project_nvda.json"), "utf8"));
+        const { candidateHash: _candidateHash, ...snapshot } = active;
+        const extraSnapshot = { ...snapshot, id: "candidate_extra", candidatePath: ".research/baseline-candidates/candidate_extra.json" };
+        const extra = { ...extraSnapshot, candidateHash: hashBaselineCandidate(extraSnapshot) };
+        await writeFile(join(directory, "candidate_extra.json"), `${JSON.stringify(extra, null, 2)}\n`, "utf8");
+      }
+    ];
+    for (const mutate of mutations) {
+      const { root } = await createAcceptedProject();
+      await mutate(root);
+      const failure = await readBaselineCandidateView(root).catch((error) => error);
+      expect(failure).toBeInstanceOf(ReviewConsoleReadError);
+      expect(["INTEGRITY_CHECK_FAILED", "INVALID_PROJECT_STATE"]).toContain(failure.code);
+      expect(failure.pointer).toBe(".research/baseline-candidates");
+    }
+  }, 30_000);
+
+  it("fails closed on orphaned, tampered, or cross-bound Evidence Rail artifacts", async () => {
+    const artifactFiles = async (root: string) => {
+      const sourceDirectoryName = (await readdir(join(root, "extracted"))).find((name) => name.startsWith("id_"))!;
+      const parserDirectoryName = (await readdir(join(root, "extracted", sourceDirectoryName))).find((name) => name.startsWith("id_"))!;
+      const directory = join(root, "extracted", sourceDirectoryName, parserDirectoryName);
+      return { artifacts: join(directory, "artifacts.jsonl"), manifest: join(directory, "manifest.json") };
+    };
+    const mutations = [
+      async (root: string, _candidateId: string) => {
+        await unlink((await artifactFiles(root)).artifacts);
+      },
+      async (root: string, _candidateId: string) => {
+        const path = (await artifactFiles(root)).artifacts;
+        await writeFile(path, (await readFile(path, "utf8")).replace('"occurrence":9', '"occurrence":999'), "utf8");
+      },
+      async (root: string, candidateId: string) => {
+        const statePath = join(root, "candidates", "state.json");
+        const manifestPath = join(root, "candidates", "manifest.json");
+        const state = JSON.parse(await readFile(statePath, "utf8"));
+        const candidate = state.candidates.find((item: { id: string }) => item.id === candidateId);
+        const event = state.reviewEvents.find((item: { candidateId: string }) => item.candidateId === candidateId);
+        candidate.sourceArtifactIds = ["artifact_cross_bound"];
+        event.before.sourceArtifactIds = ["artifact_cross_bound"];
+        event.after.sourceArtifactIds = ["artifact_cross_bound"];
+        event.candidateHash = hash(event.before);
+        await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+        const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+        manifest.stateHash = hash(state);
+        await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+      }
+    ];
+    for (const mutate of mutations) {
+      const { root } = await createAcceptedProject();
+      const candidateId = (await listCandidateSummaries(root)).items[0]!.id;
+      await mutate(root, candidateId);
+      const failure = await readCandidateDetail(root, candidateId).catch((error) => error);
+      expect(failure).toMatchObject({ code: "INTEGRITY_CHECK_FAILED" });
+      expect(JSON.stringify(failure)).not.toContain(ARTIFACT_BODY_SENTINEL);
+    }
+  }, 30_000);
+
+  it("rejects an oversized candidate state before JSON parsing", async () => {
+    const { root } = await createAcceptedProject();
+    await truncate(join(root, "candidates", "state.json"), 16 * 1024 * 1024 + 1);
+
+    const failure = await listCandidateSummaries(root).catch((error) => error);
+
+    expect(failure).toMatchObject({ code: "INVALID_PROJECT_STATE", pointer: "candidates/state.json" });
   });
 });

@@ -1,6 +1,11 @@
-import { readFile } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { SafeRelativePathSchema } from "../domain/schemas.js";
+import { SafeRelativePathSchema, type Baseline, type InitialBaselineApprovalAudit } from "../domain/schemas.js";
+import {
+  assertJournalIntegrity,
+  hashText
+} from "../storage/initial-baseline-approval-journal.js";
 import { PersistedProjectStateError, parsePersistedProjectState } from "../storage/project-state-coordinator.js";
 import type { InitialBaselineApprovalResult } from "./initial-baseline-approval.js";
 import { parseManifest } from "./manifest.js";
@@ -48,4 +53,93 @@ export function assembleInitialBaselineApprovalSummary(projectRoot: string, resu
     auditPointer: safeProjectPointer(projectRoot, result.auditPath),
     journalPointer: safeProjectPointer(projectRoot, result.journalPath)
   };
+}
+
+const MAX_APPROVAL_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_APPROVAL_RECORDS = 100;
+
+export interface CommittedInitialBaselineApprovalRecord {
+  id: string;
+  audit: InitialBaselineApprovalAudit;
+  baseline: Baseline;
+  candidate: { id: string; path: string; hash: string };
+  claimAfterBindings: Array<{ claimId: string; version: number; hash: string }>;
+  auditPointer: string;
+  journalPointer: string;
+  baselinePointer: string;
+  summaryPointer: string;
+  summaryHash: string;
+}
+
+async function readBoundedApprovalFile(path: string): Promise<string> {
+  const metadata = await stat(path);
+  if (!metadata.isFile() || metadata.size > MAX_APPROVAL_FILE_BYTES) {
+    throw new Error("initial baseline approval persisted file exceeds its bounded read contract");
+  }
+  return readFile(path, "utf8");
+}
+
+async function strictJsonEntries(directory: string): Promise<Dirent<string>[]> {
+  const entries = await readdir(directory, { withFileTypes: true, encoding: "utf8" });
+  if (entries.length > MAX_APPROVAL_RECORDS) throw new Error("initial baseline approval record directory exceeds its bounded entry limit");
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) throw new Error("unexpected initial baseline approval record directory entry");
+  }
+  return entries;
+}
+
+async function assertExactPlannedFile(projectRoot: string, plan: { path: string; content: string; hash: string }): Promise<void> {
+  const content = await readBoundedApprovalFile(join(projectRoot, SafeRelativePathSchema.parse(plan.path)));
+  if (content !== plan.content || hashText(content) !== plan.hash) {
+    throw new Error("initial baseline approval immutable persisted file integrity mismatch");
+  }
+}
+
+export async function readCommittedInitialBaselineApprovalRecords(projectRoot: string, projectId: string): Promise<CommittedInitialBaselineApprovalRecord[]> {
+  const journalDirectory = join(projectRoot, ".research", "initial-baseline-approvals", "journals");
+  const auditDirectory = join(projectRoot, ".research", "initial-baseline-approvals", "audits");
+  let journalEntries;
+  let auditEntries;
+  try {
+    [journalEntries, auditEntries] = await Promise.all([strictJsonEntries(journalDirectory), strictJsonEntries(auditDirectory)]);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      const [journalMissing, auditMissing] = await Promise.all([
+        stat(journalDirectory).then(() => false).catch((candidate) => (candidate as NodeJS.ErrnoException).code === "ENOENT"),
+        stat(auditDirectory).then(() => false).catch((candidate) => (candidate as NodeJS.ErrnoException).code === "ENOENT")
+      ]);
+      if (journalMissing && auditMissing) return [];
+    }
+    throw error;
+  }
+  const auditsByName = new Map(auditEntries.map((entry) => [entry.name, entry]));
+  const records: CommittedInitialBaselineApprovalRecord[] = [];
+  for (const entry of [...journalEntries].sort((left, right) => left.name.localeCompare(right.name))) {
+    const journalContent = await readBoundedApprovalFile(join(journalDirectory, entry.name));
+    const journal = assertJournalIntegrity(JSON.parse(journalContent), entry.name);
+    if (journal.status !== "committed") throw new Error("prepared initial baseline approval journal requires recovery");
+    if (journal.request.projectId !== projectId) throw new Error("initial baseline approval project identity mismatch");
+    const auditName = `${journal.id}.json`;
+    if (!auditsByName.delete(auditName)) throw new Error("initial baseline approval audit is missing or orphaned");
+    await Promise.all([
+      assertExactPlannedFile(projectRoot, journal.baseline.objectFile),
+      assertExactPlannedFile(projectRoot, journal.baseline.summaryFile),
+      assertExactPlannedFile(projectRoot, journal.auditFile)
+    ]);
+    records.push({
+      id: journal.id,
+      audit: journal.audit,
+      baseline: journal.baseline.object,
+      candidate: journal.candidate,
+      claimAfterBindings: journal.claims.map((claim) => ({ claimId: claim.claimId, version: claim.after.object.version, hash: claim.afterHash })),
+      auditPointer: safeProjectPointer(projectRoot, join(projectRoot, journal.auditFile.path)),
+      journalPointer: safeProjectPointer(projectRoot, join(journalDirectory, entry.name)),
+      baselinePointer: safeProjectPointer(projectRoot, join(projectRoot, journal.baseline.objectFile.path)),
+      summaryPointer: safeProjectPointer(projectRoot, join(projectRoot, journal.baseline.summaryFile.path)),
+      summaryHash: journal.baseline.summaryFile.hash
+    });
+  }
+  if (auditsByName.size > 0) throw new Error("orphan initial baseline approval audit");
+  if (new Set(records.map((record) => record.id)).size !== records.length) throw new Error("duplicate initial baseline approval id");
+  return records;
 }

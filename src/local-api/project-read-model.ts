@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
@@ -13,23 +13,26 @@ import {
   ClaimSchema,
   EntitySchema,
   FactCandidateSchema,
-  InitialBaselineApprovalAuditSchema,
   PortableFileIdentifierSchema,
   SafeIdentifierSchema,
   SafeRelativePathSchema,
   SourceDocumentSchema,
   type FactCandidate
 } from "../domain/schemas.js";
-import { readDiagnostics } from "../dogfood/diagnostics.js";
+import { aggregateDiagnostics, readDiagnostics } from "../dogfood/diagnostics.js";
 import { readDogfoodCheckpoint } from "../dogfood/run.js";
-import { hashBaselineCandidate } from "../project/baseline-candidate.js";
-import { assembleInitialBaselineApprovalSummary } from "../project/initial-baseline-approval-adapter.js";
-import { ProjectManifestSchema } from "../project/manifest.js";
-import { assertJournalIntegrity, type CommittedInitialBaselineApprovalJournal } from "../storage/initial-baseline-approval-journal.js";
+import { readParsedArtifacts } from "../parsing/artifact-store.js";
+import { hashBaselineCandidate, hashBaselineMarkdownObject } from "../project/baseline-candidate.js";
+import {
+  assembleInitialBaselineApprovalSummary,
+  readCommittedInitialBaselineApprovalRecords,
+  type CommittedInitialBaselineApprovalRecord
+} from "../project/initial-baseline-approval-adapter.js";
 import { parseMarkdownObject } from "../storage/markdown-object.js";
 import {
   AuditEventSummarySchema,
   BaselineCandidateViewSchema,
+  CandidatePageSchema,
   CandidateDetailSchema,
   CandidateListFilterSchema,
   CandidateSummarySchema,
@@ -39,11 +42,45 @@ import {
   type AuditEventSummary,
   type BaselineCandidateView,
   type CandidateDetail,
+  type CandidatePage,
   type CandidateSummary,
   type ProjectOverview
 } from "./contracts.js";
 
-const StrictManifestSchema = ProjectManifestSchema.strict();
+const BoundedIdSchema = SafeIdentifierSchema.max(128);
+const BoundedPointerSchema = SafeRelativePathSchema.refine((pointer) => pointer.length <= 1_024, "pointer exceeds bounded length");
+const BoundedTimestampSchema = z.string().min(1).max(64);
+const StrictManifestSchema = z.object({
+  kind: z.literal("financial-research-project"),
+  version: z.literal(1),
+  id: BoundedIdSchema,
+  name: z.string().min(1).max(2_000),
+  profile: z.literal("company"),
+  language: z.string().min(1).max(64),
+  createdAt: BoundedTimestampSchema,
+  updatedAt: BoundedTimestampSchema,
+  status: z.enum(["active", "paused", "archived"]),
+  acceptedBaselineId: BoundedIdSchema.optional(),
+  primaryEntityId: BoundedIdSchema,
+  entities: z.array(BoundedIdSchema).min(1).max(100),
+  sourcePolicy: z.object({
+    primaryPreferred: z.boolean(),
+    externalIndependentSourcesRequired: z.number().int().positive(),
+    preserveExternalVerificationLabel: z.boolean()
+  }).strict(),
+  automation: z.object({
+    scanMode: z.enum(["manual", "scheduled", "event_driven"]),
+    factWrites: z.literal("automatic"),
+    thesisWrites: z.literal("requireConfirmation")
+  }).strict(),
+  context: z.object({
+    maxDocuments: z.number().int().positive(),
+    maxCharacters: z.number().int().positive(),
+    defaultStatePaths: z.array(BoundedPointerSchema).max(100)
+  }).strict()
+}).strict().superRefine((manifest, context) => {
+  if (new Set(manifest.entities).size !== manifest.entities.length) context.addIssue({ code: "custom", path: ["entities"], message: "manifest contains duplicate entity ids" });
+});
 const StrictEntitySchema = EntitySchema.strict();
 const StrictClaimSchema = ClaimSchema.strict();
 const StrictSourceDocumentSchema = SourceDocumentSchema.strict();
@@ -53,8 +90,8 @@ const StrictBaselineSchema = BaselineSchema.strict();
 const CandidateStateSchema = z.object({
   kind: z.literal("candidate-state"),
   version: z.literal(1),
-  candidates: z.array(FactCandidateSchema),
-  reviewEvents: z.array(CandidateReviewEventSchema)
+  candidates: z.array(FactCandidateSchema).max(10_000),
+  reviewEvents: z.array(CandidateReviewEventSchema).max(20_000)
 }).strict();
 
 const CandidateManifestSchema = z.object({
@@ -78,6 +115,25 @@ type CandidateState = z.infer<typeof CandidateStateSchema>;
 type Manifest = z.infer<typeof StrictManifestSchema>;
 type Claim = z.infer<typeof StrictClaimSchema>;
 type ErrorCode = z.infer<typeof ReviewConsoleErrorCodeSchema>;
+
+const MAX_PERSISTED_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_BASELINE_CANDIDATE_ENTRIES = 102;
+const MAX_LEGACY_ARCHIVE_ENTRIES = 200;
+
+const LegacyBaselineCandidateArchiveAuditSchema = z.object({
+  kind: z.literal("legacy_baseline_candidate_archive"),
+  version: z.literal(1),
+  projectId: BoundedIdSchema,
+  candidateId: BoundedIdSchema,
+  candidateHash: z.string().regex(/^[0-9a-f]{64}$/),
+  sourcePath: BoundedPointerSchema,
+  archivePath: BoundedPointerSchema,
+  summaryHash: z.string().regex(/^[0-9a-f]{64}$/),
+  summaryArchivePath: BoundedPointerSchema,
+  reason: z.string().trim().min(1).max(2_000),
+  actor: z.string().trim().min(1).max(128),
+  archivedAt: BoundedTimestampSchema
+}).strict();
 
 export class ReviewConsoleReadError extends Error {
   readonly code: ErrorCode;
@@ -139,7 +195,7 @@ function classifyError(error: unknown): ErrorCode {
   if (/recovery|prepared journal/i.test(message)) return "RECOVERY_REQUIRED";
   if (/not found/i.test(message)) return "NOT_FOUND";
   if (/pointer|path.*(?:escape|outside|within)|portable/i.test(message)) return "POINTER_ESCAPE";
-  if (/integrity|hash|tamper|mismatch|duplicate|orphan|inconsistent|collision|unexpected|transition|changed fields/i.test(message)) return "INTEGRITY_CHECK_FAILED";
+  if (/integrity|hash|tamper|mismatch|duplicate|orphan|inconsistent|collision|unexpected|transition|changed fields|missing|incomplete/i.test(message)) return "INTEGRITY_CHECK_FAILED";
   return "INVALID_PROJECT_STATE";
 }
 
@@ -154,16 +210,24 @@ async function guarded<T>(pointer: string, operation: () => Promise<T>): Promise
 
 async function readOptionalText(path: string): Promise<string | undefined> {
   try {
-    return await readFile(path, "utf8");
+    return await readBoundedText(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
 }
 
-async function readOptionalDirectory(path: string): Promise<Dirent<string>[] | undefined> {
+async function readBoundedText(path: string): Promise<string> {
+  const metadata = await stat(path);
+  if (!metadata.isFile() || metadata.size > MAX_PERSISTED_FILE_BYTES) throw new Error("persisted file exceeds bounded read contract");
+  return readFile(path, "utf8");
+}
+
+async function readOptionalDirectory(path: string, maxEntries = MAX_BASELINE_CANDIDATE_ENTRIES): Promise<Dirent<string>[] | undefined> {
   try {
-    return await readdir(path, { withFileTypes: true, encoding: "utf8" });
+    const entries = await readdir(path, { withFileTypes: true, encoding: "utf8" });
+    if (entries.length > maxEntries) throw new Error("persisted directory exceeds bounded entry limit");
+    return entries;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
@@ -171,13 +235,13 @@ async function readOptionalDirectory(path: string): Promise<Dirent<string>[] | u
 }
 
 async function readManifest(projectRoot: string): Promise<Manifest> {
-  return StrictManifestSchema.parse(parseYaml(await readFile(join(projectRoot, "research-project.yaml"), "utf8")));
+  return StrictManifestSchema.parse(parseYaml(await readBoundedText(join(projectRoot, "research-project.yaml"))));
 }
 
 async function readPrimaryEntity(projectRoot: string, manifest: Manifest) {
   const pointer = pointerForId("research/company", manifest.primaryEntityId, "md");
   if (!manifest.entities.includes(manifest.primaryEntityId)) throw new Error("primary entity manifest identity mismatch");
-  const parsed = parseMarkdownObject(await readFile(join(projectRoot, pointer), "utf8"), StrictEntitySchema);
+  const parsed = parseMarkdownObject(await readBoundedText(join(projectRoot, pointer)), StrictEntitySchema);
   if (parsed.object.id !== manifest.primaryEntityId) throw new Error("primary entity identity mismatch");
   return {
     id: parsed.object.id,
@@ -187,20 +251,21 @@ async function readPrimaryEntity(projectRoot: string, manifest: Manifest) {
   };
 }
 
-async function readClaims(projectRoot: string): Promise<Array<{ object: Claim; pointer: string }>> {
+async function readClaims(projectRoot: string): Promise<Array<{ object: Claim; pointer: string; hash: string }>> {
   const directory = join(projectRoot, "research", "claims");
-  const entries = await readdir(directory, { withFileTypes: true });
-  const claims: Array<{ object: Claim; pointer: string }> = [];
+  const entries = await readOptionalDirectory(directory, 100);
+  if (!entries) throw new Error("Claim directory is missing");
+  const claims: Array<{ object: Claim; pointer: string; hash: string }> = [];
   const ids = new Set<string>();
   for (const entry of [...entries].sort((left, right) => compareOrdinal(left.name, right.name))) {
     if (!entry.isFile() || !entry.name.endsWith(".md")) throw new Error("unexpected Claim directory entry");
     const pointer = safePointer(`research/claims/${entry.name}`);
-    const parsed = parseMarkdownObject(await readFile(join(directory, entry.name), "utf8"), StrictClaimSchema);
+    const parsed = parseMarkdownObject(await readBoundedText(join(directory, entry.name)), StrictClaimSchema);
     PortableFileIdentifierSchema.parse(parsed.object.id);
     if (entry.name !== `${parsed.object.id}.md`) throw new Error("Claim filename identity mismatch");
     if (ids.has(parsed.object.id)) throw new Error("duplicate Claim id");
     ids.add(parsed.object.id);
-    claims.push({ object: parsed.object, pointer });
+    claims.push({ object: parsed.object, pointer, hash: hashBaselineMarkdownObject(parsed) });
   }
   return claims;
 }
@@ -327,100 +392,158 @@ function compareCandidates(left: FactCandidate, right: FactCandidate): number {
     || compareOrdinal(left.id, right.id);
 }
 
-interface ApprovalRecord {
-  journal: CommittedInitialBaselineApprovalJournal;
-  audit: z.infer<typeof InitialBaselineApprovalAuditSchema>;
-  auditPointer: string;
-  journalPointer: string;
+const CandidateCursorPayloadSchema = z.object({
+  version: z.literal(1),
+  candidateId: BoundedIdSchema,
+  candidateHash: z.string().regex(/^[0-9a-f]{64}$/)
+}).strict();
+
+function encodeCandidateCursor(candidate: FactCandidate): string {
+  return Buffer.from(JSON.stringify(CandidateCursorPayloadSchema.parse({ version: 1, candidateId: candidate.id, candidateHash: candidateHash(candidate) })), "utf8").toString("base64url");
 }
+
+function decodeCandidateCursor(cursor: string) {
+  const decoded = CandidateCursorPayloadSchema.parse(JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")));
+  if (Buffer.from(JSON.stringify(decoded), "utf8").toString("base64url") !== cursor) throw new Error("candidate cursor is not canonical");
+  return decoded;
+}
+
+type ApprovalRecord = CommittedInitialBaselineApprovalRecord;
 
 async function readApprovalRecords(projectRoot: string, projectId: string): Promise<ApprovalRecord[]> {
-  const journalDirectory = join(projectRoot, ".research", "initial-baseline-approvals", "journals");
-  const auditDirectory = join(projectRoot, ".research", "initial-baseline-approvals", "audits");
-  const [journalEntries, auditEntries] = await Promise.all([readOptionalDirectory(journalDirectory), readOptionalDirectory(auditDirectory)]);
-  if (journalEntries === undefined && auditEntries === undefined) return [];
-  if (journalEntries === undefined || auditEntries === undefined) throw new Error("approval journal and audit directories are inconsistent");
-  const journals = new Map<string, CommittedInitialBaselineApprovalJournal>();
-  for (const entry of [...journalEntries].sort((left, right) => compareOrdinal(left.name, right.name))) {
-    if (!entry.isFile() || !entry.name.endsWith(".json")) throw new Error("unexpected approval journal directory entry");
-    const parsed = assertJournalIntegrity(JSON.parse(await readFile(join(journalDirectory, entry.name), "utf8")), entry.name);
-    if (parsed.status !== "committed") throw new Error("prepared journal requires recovery");
-    if (parsed.request.projectId !== projectId) throw new Error("approval journal project identity mismatch");
-    if (journals.has(parsed.id)) throw new Error("duplicate approval journal id");
-    journals.set(parsed.id, parsed);
-  }
-  const records: ApprovalRecord[] = [];
-  const auditIds = new Set<string>();
-  for (const entry of [...auditEntries].sort((left, right) => compareOrdinal(left.name, right.name))) {
-    if (!entry.isFile() || !entry.name.endsWith(".json")) throw new Error("unexpected approval audit directory entry");
-    const content = await readFile(join(auditDirectory, entry.name), "utf8");
-    const audit = InitialBaselineApprovalAuditSchema.strict().parse(JSON.parse(content));
-    if (entry.name !== `${audit.id}.json` || audit.projectId !== projectId) throw new Error("approval audit filename or project identity mismatch");
-    if (auditIds.has(audit.id)) throw new Error("duplicate approval audit id");
-    auditIds.add(audit.id);
-    const journal = journals.get(audit.id);
-    if (!journal || canonicalJson(journal.audit) !== canonicalJson(audit) || journal.auditFile.content !== content) throw new Error("orphan or tampered approval audit");
-    records.push({
-      journal,
-      audit,
-      auditPointer: safePointer(`.research/initial-baseline-approvals/audits/${entry.name}`),
-      journalPointer: safePointer(`.research/initial-baseline-approvals/journals/${audit.id}.json`)
+  return readCommittedInitialBaselineApprovalRecords(projectRoot, projectId);
+}
+
+function auditSummaries(state: CandidateState, approvals: ApprovalRecord[], limit: number): AuditEventSummary[] {
+  const references = [
+    ...state.reviewEvents.map((event) => ({ kind: "candidate_review" as const, id: event.id, at: event.reviewedAt, event })),
+    ...approvals.map((approval) => ({ kind: "initial_baseline_approval" as const, id: approval.audit.id, at: approval.audit.approvedAt, approval }))
+  ].sort((left, right) => compareOrdinal(right.at, left.at) || compareOrdinal(right.id, left.id)).slice(0, limit);
+  return references.map((reference) => {
+    if (reference.kind === "candidate_review") {
+      const event = reference.event;
+      return AuditEventSummarySchema.parse({
+        kind: "candidate_review",
+        id: event.id,
+        reviewer: bounded(event.reviewer, 128),
+        reason: bounded(event.reason, 2_000),
+        at: event.reviewedAt,
+        candidateId: event.candidateId,
+        candidateHash: event.candidateHash,
+        transitions: {
+          count: 1,
+          items: [{ objectId: event.candidateId, beforeStatus: event.before.status, afterStatus: event.after.status, beforeVersion: event.before.version, afterVersion: event.after.version }]
+        },
+        pointer: "candidates/state.json"
+      });
+    }
+    const { audit, auditPointer } = reference.approval;
+    return AuditEventSummarySchema.parse({
+      kind: "initial_baseline_approval",
+      id: audit.id,
+      reviewer: bounded(audit.reviewer, 128),
+      reason: bounded(audit.reason, 2_000),
+      at: audit.approvedAt,
+      candidateId: audit.candidateId,
+      candidateHash: audit.candidateHash,
+      transitions: {
+        count: audit.claimTransitions.length,
+        items: audit.claimTransitions.map((transition) => ({
+          objectId: transition.claimId,
+          beforeStatus: transition.beforeStatus,
+          afterStatus: transition.afterStatus,
+          beforeVersion: transition.beforeVersion,
+          afterVersion: transition.afterVersion
+        }))
+      },
+      pointer: auditPointer
     });
+  });
+}
+
+async function validateLegacyBaselineCandidateArchive(projectRoot: string, projectId: string, activeArchivePresent: boolean): Promise<void> {
+  const internalDirectory = join(projectRoot, ".research", "baseline-candidates", "archive");
+  const summaryDirectory = join(projectRoot, "research", "baseline-candidates", "archive");
+  const [internalEntries, summaryEntries] = await Promise.all([
+    readOptionalDirectory(internalDirectory, MAX_LEGACY_ARCHIVE_ENTRIES),
+    readOptionalDirectory(summaryDirectory, MAX_LEGACY_ARCHIVE_ENTRIES)
+  ]);
+  if (!activeArchivePresent && internalEntries !== undefined) throw new Error("legacy archive directory is not declared by the active baseline candidate layout");
+  if (internalEntries === undefined && summaryEntries === undefined) return;
+  if (!activeArchivePresent || internalEntries === undefined || summaryEntries === undefined) throw new Error("legacy candidate archive and summary archive must exist together");
+  const rawByStem = new Map<string, Dirent<string>>();
+  const auditByStem = new Map<string, Dirent<string>>();
+  for (const entry of internalEntries) {
+    if (!entry.isFile()) throw new Error("unexpected legacy baseline candidate archive directory");
+    if (entry.name.endsWith(".audit.json")) {
+      const stem = entry.name.slice(0, -".audit.json".length);
+      if (auditByStem.has(stem)) throw new Error("duplicate legacy baseline candidate archive audit");
+      auditByStem.set(stem, entry);
+    } else if (entry.name.endsWith(".json")) {
+      const stem = entry.name.slice(0, -".json".length);
+      if (rawByStem.has(stem)) throw new Error("duplicate legacy baseline candidate archive object");
+      rawByStem.set(stem, entry);
+    } else {
+      throw new Error("unexpected legacy baseline candidate archive entry");
+    }
   }
-  if (journals.size !== records.length) throw new Error("orphan approval journal");
-  return records;
+  const summariesByStem = new Map<string, Dirent<string>>();
+  for (const entry of summaryEntries) {
+    if (!entry.isFile() || !entry.name.endsWith(".md")) throw new Error("unexpected legacy baseline candidate summary archive entry");
+    const stem = entry.name.slice(0, -".md".length);
+    if (summariesByStem.has(stem)) throw new Error("duplicate legacy baseline candidate archive summary");
+    summariesByStem.set(stem, entry);
+  }
+  const stems = [...new Set([...rawByStem.keys(), ...auditByStem.keys(), ...summariesByStem.keys()])].sort(compareOrdinal);
+  if (stems.length * 2 !== internalEntries.length || stems.length !== summaryEntries.length) throw new Error("orphan legacy baseline candidate archive record");
+  for (const stem of stems) {
+    const rawEntry = rawByStem.get(stem);
+    const auditEntry = auditByStem.get(stem);
+    const summaryEntry = summariesByStem.get(stem);
+    if (!rawEntry || !auditEntry || !summaryEntry) throw new Error("legacy baseline candidate archive triple is incomplete");
+    const match = /^legacy_(.+)_([0-9a-f]{64})$/.exec(stem);
+    if (!match) throw new Error("legacy baseline candidate archive stem is invalid");
+    const candidateId = BoundedIdSchema.parse(match[1]);
+    const expectedRawHash = match[2]!;
+    const [raw, auditText, summary] = await Promise.all([
+      readBoundedText(join(internalDirectory, rawEntry.name)),
+      readBoundedText(join(internalDirectory, auditEntry.name)),
+      readBoundedText(join(summaryDirectory, summaryEntry.name))
+    ]);
+    if (createHash("sha256").update(raw, "utf8").digest("hex") !== expectedRawHash) throw new Error("legacy baseline candidate raw archive hash mismatch");
+    const candidate = StrictBaselineCandidateSchema.parse(JSON.parse(raw));
+    const audit = LegacyBaselineCandidateArchiveAuditSchema.parse(JSON.parse(auditText));
+    const sourcePath = pointerForId(".research/baseline-candidates", candidateId, "json");
+    const archivePath = safePointer(`.research/baseline-candidates/archive/${stem}.json`);
+    const summaryArchivePath = safePointer(`research/baseline-candidates/archive/${stem}.md`);
+    if (candidate.id !== candidateId || candidate.projectId !== projectId || candidate.candidateHash !== hashBaselineCandidate(candidate) || candidate.candidatePath !== sourcePath) {
+      throw new Error("legacy baseline candidate archive object identity mismatch");
+    }
+    if (audit.projectId !== projectId || audit.candidateId !== candidateId || audit.candidateHash !== candidate.candidateHash || audit.sourcePath !== sourcePath || audit.archivePath !== archivePath || audit.summaryArchivePath !== summaryArchivePath || audit.summaryHash !== createHash("sha256").update(summary, "utf8").digest("hex")) {
+      throw new Error("legacy baseline candidate archive audit binding mismatch");
+    }
+  }
 }
 
-function auditSummaries(state: CandidateState, approvals: ApprovalRecord[]): AuditEventSummary[] {
-  const candidateAudits = state.reviewEvents.map((event) => AuditEventSummarySchema.parse({
-    kind: "candidate_review",
-    id: event.id,
-    reviewer: bounded(event.reviewer, 128),
-    reason: bounded(event.reason, 2_000),
-    at: event.reviewedAt,
-    candidateId: event.candidateId,
-    candidateHash: event.candidateHash,
-    transitions: {
-      count: 1,
-      items: [{ objectId: event.candidateId, beforeStatus: event.before.status, afterStatus: event.after.status, beforeVersion: event.before.version, afterVersion: event.after.version }]
-    },
-    pointer: "candidates/state.json"
-  }));
-  const baselineAudits = approvals.map(({ audit, auditPointer }) => AuditEventSummarySchema.parse({
-    kind: "initial_baseline_approval",
-    id: audit.id,
-    reviewer: bounded(audit.reviewer, 128),
-    reason: bounded(audit.reason, 2_000),
-    at: audit.approvedAt,
-    candidateId: audit.candidateId,
-    candidateHash: audit.candidateHash,
-    transitions: {
-      count: audit.claimTransitions.length,
-      items: audit.claimTransitions.map((transition) => ({
-        objectId: transition.claimId,
-        beforeStatus: transition.beforeStatus,
-        afterStatus: transition.afterStatus,
-        beforeVersion: transition.beforeVersion,
-        afterVersion: transition.afterVersion
-      }))
-    },
-    pointer: auditPointer
-  }));
-  return [...candidateAudits, ...baselineAudits].sort((left, right) => compareOrdinal(right.at, left.at) || compareOrdinal(right.id, left.id));
-}
-
-async function readBaselineViewInternal(projectRoot: string, manifest: Manifest, claims: Array<{ object: Claim; pointer: string }>, approvals?: ApprovalRecord[]): Promise<BaselineCandidateView> {
+async function readBaselineViewInternal(projectRoot: string, manifest: Manifest, claims: Array<{ object: Claim; pointer: string; hash: string }>, approvals?: ApprovalRecord[]): Promise<BaselineCandidateView> {
   const directory = join(projectRoot, ".research", "baseline-candidates");
   const entries = await readOptionalDirectory(directory);
   const candidates = [] as Array<z.infer<typeof StrictBaselineCandidateSchema>>;
+  let archiveDirectorySeen = false;
   if (entries) {
     for (const entry of [...entries].sort((left, right) => compareOrdinal(left.name, right.name))) {
+      if (entry.isDirectory() && entry.name === "archive" && !archiveDirectorySeen) {
+        archiveDirectorySeen = true;
+        continue;
+      }
       if (!entry.isFile() || !entry.name.endsWith(".json")) throw new Error("unexpected baseline candidate directory entry");
-      const parsed = StrictBaselineCandidateSchema.parse(JSON.parse(await readFile(join(directory, entry.name), "utf8")));
+      const parsed = StrictBaselineCandidateSchema.parse(JSON.parse(await readBoundedText(join(directory, entry.name))));
       if (entry.name !== `${parsed.id}.json` || parsed.candidateHash !== hashBaselineCandidate(parsed)) throw new Error("baseline candidate identity or integrity mismatch");
       candidates.push(parsed);
     }
   }
+  await validateLegacyBaselineCandidateArchive(projectRoot, manifest.id, archiveDirectorySeen);
+  if (manifest.acceptedBaselineId ? candidates.length !== 1 : candidates.length > 1) throw new Error("active baseline candidate layout contains an invalid candidate count");
   const candidate = manifest.acceptedBaselineId
     ? candidates.find((item) => item.id === manifest.acceptedBaselineId)
     : candidates.length === 1 ? candidates[0] : undefined;
@@ -451,14 +574,14 @@ async function readBaselineViewInternal(projectRoot: string, manifest: Manifest,
   }
 
   const acceptedPointer = pointerForId(".research/baselines", manifest.acceptedBaselineId, "json");
-  const accepted = StrictBaselineSchema.parse(JSON.parse(await readFile(join(projectRoot, acceptedPointer), "utf8")));
+  const accepted = StrictBaselineSchema.parse(JSON.parse(await readBoundedText(join(projectRoot, acceptedPointer))));
   if (accepted.id !== manifest.acceptedBaselineId || accepted.projectId !== manifest.id) throw new Error("accepted baseline identity mismatch");
   const records = approvals ?? await readApprovalRecords(projectRoot, manifest.id);
   const matching = records.filter((record) => record.audit.candidateId === candidate.id);
   if (matching.length !== 1) throw new Error("accepted baseline requires exactly one committed approval audit");
   const approval = matching[0]!;
-  if (approval.audit.candidateHash !== candidate.candidateHash || approval.journal.candidate.hash !== candidate.candidateHash) throw new Error("accepted baseline approval candidate hash mismatch");
-  if (canonicalJson(approval.journal.baseline.object) !== canonicalJson(accepted)) throw new Error("accepted baseline object does not match committed approval journal");
+  if (approval.audit.candidateHash !== candidate.candidateHash || approval.candidate.hash !== candidate.candidateHash) throw new Error("accepted baseline approval candidate hash mismatch");
+  if (canonicalJson(approval.baseline) !== canonicalJson(accepted)) throw new Error("accepted baseline object does not match committed approval journal");
   const boundedApproval = assembleInitialBaselineApprovalSummary(projectRoot, {
     approvalId: approval.audit.id,
     audit: approval.audit,
@@ -473,11 +596,13 @@ async function readBaselineViewInternal(projectRoot: string, manifest: Manifest,
     throw new Error("accepted baseline object does not match candidate snapshot");
   }
   const transitions = new Map(approval.audit.claimTransitions.map((transition) => [transition.claimId, transition]));
+  const acceptedClaimBindings = new Map(approval.claimAfterBindings.map((binding) => [binding.claimId, binding]));
   const claimBindings = Object.entries(candidate.claimVersions).sort(([left], [right]) => compareOrdinal(left, right)).map(([claimId, candidateVersion]) => {
     const current = currentClaims.get(claimId);
     const transition = transitions.get(claimId);
     const acceptedVersion = accepted.claimVersions[claimId];
-    if (!current || !transition || acceptedVersion === undefined || transition.beforeVersion !== candidateVersion || transition.afterVersion !== acceptedVersion || current.object.version < acceptedVersion) {
+    const acceptedBinding = acceptedClaimBindings.get(claimId);
+    if (!current || !transition || !acceptedBinding || acceptedVersion === undefined || transition.beforeVersion !== candidateVersion || transition.afterVersion !== acceptedVersion || acceptedBinding.version !== acceptedVersion || current.object.version < acceptedVersion || (current.object.version === acceptedVersion && current.hash !== acceptedBinding.hash)) {
       throw new Error("accepted baseline Claim binding mismatch or orphan");
     }
     return {
@@ -528,7 +653,15 @@ async function dogfoodWindow(projectRoot: string, manifest: Manifest, state: Can
   if (coverage.sourcesSelected !== checkpoint.sourceIds.length) throw new Error("dogfood source coverage count mismatch");
   const diagnosticsPointer = safePointer(`.research/dogfood/diagnostics/${window}-${checkpoint.diagnostics.fullHash}.json`);
   if (absolutePointer(projectRoot, checkpoint.diagnostics.fullPath) !== diagnosticsPointer) throw new Error("dogfood diagnostics pointer mismatch");
-  await readDiagnostics(join(projectRoot, diagnosticsPointer));
+  const fullDiagnostics = await readDiagnostics(join(projectRoot, diagnosticsPointer));
+  const recomputedDiagnostics = aggregateDiagnostics({ warnings: fullDiagnostics.warnings, diagnostics: fullDiagnostics.diagnostics });
+  const checkpointSummary = {
+    warningCount: checkpoint.diagnostics.warningCount,
+    diagnosticCount: checkpoint.diagnostics.diagnosticCount,
+    counts: checkpoint.diagnostics.counts,
+    samples: checkpoint.diagnostics.samples
+  };
+  if (canonicalJson(recomputedDiagnostics) !== canonicalJson(checkpointSummary)) throw new Error("dogfood diagnostic summary integrity mismatch");
   return DogfoodWindowSummarySchema.parse({
     stage: checkpoint.stage,
     sourceCoverage: { selected: coverage.sourcesSelected },
@@ -542,7 +675,7 @@ async function dogfoodWindow(projectRoot: string, manifest: Manifest, state: Can
   });
 }
 
-export async function listCandidateSummaries(projectRoot: string, filterInput: unknown = {}): Promise<CandidateSummary[]> {
+export async function listCandidateSummaries(projectRoot: string, filterInput: unknown = {}): Promise<CandidatePage> {
   let filter: z.infer<typeof CandidateListFilterSchema>;
   try {
     filter = CandidateListFilterSchema.parse(filterInput);
@@ -552,10 +685,28 @@ export async function listCandidateSummaries(projectRoot: string, filterInput: u
   return guarded("candidates/state.json", async () => {
     const manifest = await readManifest(projectRoot);
     const state = await readCandidateState(projectRoot, manifest.id);
-    return state.candidates
+    const ordered = state.candidates
       .filter((candidate) => filter.status === undefined || candidate.status === filter.status)
-      .sort(compareCandidates)
-      .map(candidateSummary);
+      .filter((candidate) => filter.promoted === undefined || Boolean(candidate.promotedFactId) === filter.promoted)
+      .sort(compareCandidates);
+    let start = 0;
+    if (filter.cursor) {
+      let cursor;
+      try {
+        cursor = decodeCandidateCursor(filter.cursor);
+      } catch {
+        throw new ReviewConsoleReadError("INVALID_INPUT", "candidates/state.json");
+      }
+      const index = ordered.findIndex((candidate) => candidate.id === cursor.candidateId && candidateHash(candidate) === cursor.candidateHash);
+      if (index < 0) throw new ReviewConsoleReadError("INVALID_INPUT", "candidates/state.json");
+      start = index + 1;
+    }
+    const pageCandidates = ordered.slice(start, start + filter.limit);
+    const hasNext = start + pageCandidates.length < ordered.length;
+    return CandidatePageSchema.parse({
+      items: pageCandidates.map(candidateSummary),
+      ...(hasNext && pageCandidates.length > 0 ? { nextCursor: encodeCandidateCursor(pageCandidates.at(-1)!) } : {})
+    });
   });
 }
 
@@ -573,15 +724,48 @@ export async function readCandidateDetail(projectRoot: string, candidateIdInput:
     if (!candidate) throw new ReviewConsoleReadError("NOT_FOUND", "candidates/state.json");
     const summary = candidateSummary(candidate);
     const provenance = candidate.provenance[0]!;
+    if (candidate.sourceArtifactIds[0] !== provenance.artifactId || candidate.sourceClass !== provenance.sourceClass) {
+      throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", "candidates/state.json");
+    }
     const sourcePointer = safePointer(`extracted/documents/${PortableFileIdentifierSchema.parse(provenance.sourceDocumentId)}/metadata.json`);
-    const source = await guarded(sourcePointer, async () => StrictSourceDocumentSchema.parse(JSON.parse(await readFile(join(projectRoot, sourcePointer), "utf8"))));
+    const source = await guarded(sourcePointer, async () => StrictSourceDocumentSchema.parse(JSON.parse(await readBoundedText(join(projectRoot, sourcePointer)))));
     if (source.id !== provenance.sourceDocumentId || source.contentHash !== provenance.sourceHash || source.sourceClass !== provenance.sourceClass || (source.extractedPath !== undefined && source.extractedPath !== sourcePointer)) {
       throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", sourcePointer);
     }
     const locator = provenance.locator as Record<string, unknown>;
     if (locator.sourceHash !== provenance.sourceHash) throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", sourcePointer);
+    const artifacts = await guarded(sourcePointer, () => readParsedArtifacts({
+      projectRoot,
+      sourceDocumentId: provenance.sourceDocumentId,
+      parserName: provenance.parserName,
+      parserVersion: provenance.parserVersion,
+      inputHash: provenance.sourceHash
+    }));
+    const matches = artifacts.filter((artifact) => artifact.id === provenance.artifactId);
+    if (matches.length !== 1) throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", sourcePointer);
+    const artifact = matches[0]!;
+    if (artifact.sourceDocumentId !== provenance.sourceDocumentId
+      || artifact.sourceHash !== provenance.sourceHash
+      || artifact.sourceClass !== provenance.sourceClass
+      || artifact.parserName !== provenance.parserName
+      || artifact.parserVersion !== provenance.parserVersion
+      || canonicalJson(artifact.locator) !== canonicalJson(provenance.locator)) {
+      throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", sourcePointer);
+    }
     return CandidateDetailSchema.parse({
       ...summary,
+      artifactKind: artifact.kind,
+      source: {
+        id: source.id,
+        title: bounded(source.title, 2_000),
+        publisher: bounded(source.publisher, 2_000),
+        ...(source.sourceUrl ? { sourceUrl: source.sourceUrl } : {}),
+        ...(source.publishedAt ? { publishedAt: source.publishedAt } : {}),
+        observedAt: source.observedAt,
+        ...(source.effectivePeriod ? { effectivePeriod: bounded(source.effectivePeriod, 2_000) } : {}),
+        parseStatus: source.parseStatus,
+        pointer: sourcePointer
+      },
       provenance: {
         artifactId: provenance.artifactId,
         sourceDocumentId: provenance.sourceDocumentId,
@@ -609,7 +793,7 @@ export async function readRecentAuditEvents(projectRoot: string, limitInput: num
       readCandidateState(projectRoot, manifest.id),
       readApprovalRecords(projectRoot, manifest.id)
     ]);
-    return auditSummaries(state, approvals).slice(0, limit);
+    return auditSummaries(state, approvals, limit);
   });
 }
 
@@ -635,7 +819,7 @@ export async function readProjectOverview(projectRoot: string): Promise<ProjectO
       dogfoodWindow(projectRoot, manifest, state, "baseline"),
       dogfoodWindow(projectRoot, manifest, state, "update")
     ]);
-    const audits = auditSummaries(state, approvals);
+    const audits = auditSummaries(state, approvals, 1);
     const lifecycle = {
       total: state.candidates.length,
       pending: state.candidates.filter((candidate) => candidate.status === "pending_review").length,

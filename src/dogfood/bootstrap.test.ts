@@ -2,7 +2,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ClaimSchema, RelationshipSchema, WatchpointSchema } from "../domain/schemas.js";
+import { ClaimSchema, EntitySchema, RelationshipSchema, WatchpointSchema } from "../domain/schemas.js";
 import { readSourcePack } from "../ingestion/source-pack.js";
 import { parseManifest } from "../project/manifest.js";
 import { parseMarkdownObject } from "../storage/markdown-object.js";
@@ -20,6 +20,10 @@ describe("generic dogfood bootstrap", () => {
       expect(result.createdPaths).toContain("source-pack.yaml");
       expect(manifest).toMatchObject({ id: "project_nvda", primaryEntityId: "entity_nvidia" });
       expect(manifest.entities).toEqual(["entity_nvidia", "entity_microsoft", "entity_tsmc"]);
+      await expect((await import("node:fs/promises")).readdir(join(root, "research", "company"))).resolves.toHaveLength(3);
+      expect(parseMarkdownObject(await readFile(join(root, "research", "company", "entity_nvidia.md"), "utf8"), EntitySchema).object).toMatchObject({ id: "entity_nvidia", name: "NVIDIA Corporation", type: "company" });
+      expect(parseMarkdownObject(await readFile(join(root, "research", "company", "entity_microsoft.md"), "utf8"), EntitySchema).object).toMatchObject({ id: "entity_microsoft", name: "Microsoft Corporation", type: "company" });
+      expect(parseMarkdownObject(await readFile(join(root, "research", "company", "entity_tsmc.md"), "utf8"), EntitySchema).object).toMatchObject({ id: "entity_tsmc", name: "Taiwan Semiconductor Manufacturing Company", type: "company" });
       expect(pack.sources.map((source) => source.id)).toEqual([
         "source_nvda_fy2024_10k", "source_nvda_fy2025_q1_10q", "source_nvda_fy2025_q2_10q", "source_microsoft_fy2024_annual", "source_tsmc_q2_2024_transcript"
       ]);
@@ -48,9 +52,11 @@ describe("generic dogfood bootstrap", () => {
       await expect(bootstrapProject({ projectRoot: blocked, templateRoot })).rejects.toThrow(/non-empty|matching|refus/i);
       await bootstrapProject({ projectRoot: matching, templateRoot });
       await writeFile(join(matching, "README.md"), "user marker\n");
+      await writeFile(join(matching, "research", "company", "entity_nvidia.md"), "user entity marker\n");
       const repeated = await bootstrapProject({ projectRoot: matching, templateRoot });
       expect(repeated.createdPaths).toEqual([]);
       expect(await readFile(join(matching, "README.md"), "utf8")).toBe("user marker\n");
+      expect(await readFile(join(matching, "research", "company", "entity_nvidia.md"), "utf8")).toBe("user entity marker\n");
     } finally {
       await rm(blocked, { recursive: true, force: true });
       await rm(matching, { recursive: true, force: true });

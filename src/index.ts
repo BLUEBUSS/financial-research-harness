@@ -15,6 +15,7 @@ export type {
   AuditEventSummary,
   BaselineCandidateView,
   CandidateDetail,
+  CandidatePage,
   CandidateSummary,
   ProjectOverview
 } from "./local-api/contracts.js";

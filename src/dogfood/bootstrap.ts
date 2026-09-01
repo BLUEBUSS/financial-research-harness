@@ -10,6 +10,15 @@ import { PROJECT_AGENTS, PROJECT_DIRECTORIES } from "../project/layout.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 
 const ClaimsTemplateSchema = z.object({ kind: z.literal("financial-research-claims"), version: z.literal(1), claims: z.array(ClaimSchema).length(2) }).strict();
+const EntitiesTemplateSchema = z.object({
+  kind: z.literal("financial-research-entities"),
+  version: z.literal(1),
+  entities: z.array(EntitySchema.strict()).min(1).max(100)
+}).strict().superRefine((template, context) => {
+  if (new Set(template.entities.map((entity) => entity.id)).size !== template.entities.length) {
+    context.addIssue({ code: "custom", path: ["entities"], message: "entity template contains duplicate ids" });
+  }
+});
 const WatchpointsTemplateSchema = z.object({ kind: z.literal("financial-research-watchpoints"), version: z.literal(1), watchpoints: z.array(WatchpointSchema).min(3).max(4) }).strict();
 const RelationshipsTemplateSchema = z.object({ kind: z.literal("financial-research-relationships"), version: z.literal(1), relationships: z.array(RelationshipSchema).length(3) }).strict();
 
@@ -58,8 +67,12 @@ export async function bootstrapProject(input: { projectRoot: string; templateRoo
   await readSourcePack(join(templateRoot, "source-pack.yaml"));
   await readExtractionProfile(join(templateRoot, "extraction-profile.yaml"));
   const claims = await readTemplate(templateRoot, "claims.yaml", ClaimsTemplateSchema);
+  const entities = await readTemplate(templateRoot, "entities.yaml", EntitiesTemplateSchema);
   const watchpoints = await readTemplate(templateRoot, "watchpoints.yaml", WatchpointsTemplateSchema);
   const relationships = await readTemplate(templateRoot, "relationships.yaml", RelationshipsTemplateSchema);
+  if (JSON.stringify(entities.entities.map((entity) => entity.id)) !== JSON.stringify(templateManifest.entities) || !templateManifest.entities.includes(templateManifest.primaryEntityId)) {
+    throw new Error("entity template identities must exactly match the project manifest");
+  }
   const createdPaths: string[] = [];
   await mkdir(projectRoot, { recursive: true });
   for (const directory of PROJECT_DIRECTORIES) await mkdir(join(projectRoot, directory), { recursive: true });
@@ -68,7 +81,9 @@ export async function bootstrapProject(input: { projectRoot: string; templateRoo
   await copyIfMissing(projectRoot, templateRoot, "extraction-profile.yaml", createdPaths);
   await copyIfMissing(projectRoot, templateRoot, "watchpoints.yaml", createdPaths);
   await copyIfMissing(projectRoot, templateRoot, "claims.yaml", createdPaths);
+  await copyIfMissing(projectRoot, templateRoot, "entities.yaml", createdPaths);
   await copyIfMissing(projectRoot, templateRoot, "relationships.yaml", createdPaths);
+  for (const entity of entities.entities) await writeIfMissing(projectRoot, "research/company", entity, `## Identity\n\n${entity.name}\n`, EntitySchema, createdPaths, projectRoot);
   if (!(await exists(join(projectRoot, "AGENTS.md")))) {
     await writeFile(join(projectRoot, "AGENTS.md"), PROJECT_AGENTS, { flag: "wx" });
     createdPaths.push("AGENTS.md");

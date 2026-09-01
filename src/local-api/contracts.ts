@@ -11,13 +11,17 @@ import {
 } from "../domain/schemas.js";
 
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
-const safeId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
-const safePointer = z.string().min(1).refine((value) => {
+const safeId = z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+const safePointer = z.string().min(1).max(1_024).refine((value) => {
   if (/^(?:[A-Za-z]:[\\/]|[\\/])/.test(value)) return false;
   return value.split(/[\\/]/).every((segment) => segment !== ".." && segment !== ".");
 }, "pointer must be project-relative and non-escaping");
 const boundedReason = z.string().min(1).max(2_000);
 const boundedText = z.string().max(2_000);
+const boundedTimestamp = z.string().min(1).max(64);
+const candidateCursor = z.string().min(1).max(512).regex(/^[A-Za-z0-9_-]+$/);
+const boundedDiagnosticCounts = z.record(safeId, z.number().int().positive()).refine((counts) => Object.keys(counts).length <= 100, "diagnostic code count exceeds limit");
+const boundedClaimVersions = z.record(safeId, z.number().int().positive()).refine((versions) => Object.keys(versions).length <= 100, "Claim version count exceeds limit");
 
 export const ReviewConsoleErrorCodeSchema = z.enum([
   "INVALID_INPUT",
@@ -31,7 +35,10 @@ export const ReviewConsoleErrorCodeSchema = z.enum([
 ]);
 
 export const CandidateListFilterSchema = z.object({
-  status: CandidateStatusSchema.optional()
+  status: CandidateStatusSchema.optional(),
+  promoted: z.boolean().optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+  cursor: candidateCursor.optional()
 }).strict();
 
 export const PrimaryEntitySummarySchema = z.object({
@@ -48,7 +55,7 @@ export const ClaimSummarySchema = z.object({
   status: ClaimStatusSchema,
   evidenceStrength: EvidenceStrengthSchema,
   version: z.number().int().positive(),
-  userConfirmedAt: z.string().min(1).optional(),
+  userConfirmedAt: boundedTimestamp.optional(),
   openQuestions: z.array(boundedText).max(100),
   invalidationConditions: z.array(boundedText).max(100),
   pointer: safePointer
@@ -83,7 +90,7 @@ export const DogfoodWindowSummarySchema = z.object({
   parserVersions: z.object({ html: safeId, xbrl: safeId, pdf: safeId }).strict(),
   warningCount: z.number().int().nonnegative(),
   diagnosticCount: z.number().int().nonnegative(),
-  diagnosticCounts: z.record(safeId, z.number().int().positive()),
+  diagnosticCounts: boundedDiagnosticCounts,
   nextRequiredAction: boundedText,
   diagnosticsPointer: safePointer
 }).strict();
@@ -101,7 +108,7 @@ export const AuditEventSummarySchema = z.object({
   id: safeId,
   reviewer: z.string().min(1).max(128),
   reason: boundedReason,
-  at: z.string().min(1),
+  at: boundedTimestamp,
   candidateId: safeId,
   candidateHash: sha256,
   transitions: z.object({
@@ -121,7 +128,7 @@ export const ProjectOverviewSchema = z.object({
   }).strict(),
   acceptedBaseline: z.object({
     id: safeId,
-    acceptedAt: z.string().min(1),
+    acceptedAt: boundedTimestamp,
     counts: BaselineCountsSchema,
     pointer: safePointer
   }).strict().optional(),
@@ -160,7 +167,7 @@ const TextLocatorSchema = z.object({
   section: boundedText,
   charStart: z.number().int().nonnegative(),
   charEnd: z.number().int().positive()
-}).strict();
+}).strict().refine((locator) => locator.charEnd > locator.charStart, "character range must be addressable");
 
 const TableLocatorSchema = z.object({
   sourceHash: sha256,
@@ -191,6 +198,18 @@ export const BoundedProvenanceLocatorSchema = z.union([
 ]);
 
 export const CandidateDetailSchema = CandidateSummarySchema.safeExtend({
+  artifactKind: z.enum(["text_block", "table_cell", "xbrl_fact", "pdf_page_text"]),
+  source: z.object({
+    id: safeId,
+    title: boundedText,
+    publisher: boundedText,
+    sourceUrl: z.string().url().max(2_048).optional(),
+    publishedAt: boundedTimestamp.optional(),
+    observedAt: boundedTimestamp,
+    effectivePeriod: boundedText.optional(),
+    parseStatus: z.enum(["pending", "parsed", "partial", "failed"]),
+    pointer: safePointer
+  }).strict(),
   provenance: z.object({
     artifactId: safeId,
     sourceDocumentId: safeId,
@@ -206,7 +225,7 @@ export const CandidateDetailSchema = CandidateSummarySchema.safeExtend({
 export const BaselineCandidateSummarySchema = z.object({
   id: safeId,
   candidateHash: sha256,
-  builtAt: z.string().min(1),
+  builtAt: boundedTimestamp,
   counts: BaselineCountsSchema,
   pointer: safePointer
 }).strict();
@@ -223,8 +242,8 @@ export const BaselineClaimBindingSchema = z.object({
 
 const AcceptedBaselineSummarySchema = z.object({
   id: safeId,
-  acceptedAt: z.string().min(1),
-  claimVersions: z.record(safeId, z.number().int().positive()),
+  acceptedAt: boundedTimestamp,
+  claimVersions: boundedClaimVersions,
   counts: BaselineCountsSchema,
   pointer: safePointer
 }).strict();
@@ -233,7 +252,7 @@ const ApprovalSummarySchema = z.object({
   id: safeId,
   reviewer: z.string().min(1).max(128),
   reason: boundedReason,
-  approvedAt: z.string().min(1),
+  approvedAt: boundedTimestamp,
   auditPointer: safePointer,
   journalPointer: safePointer
 }).strict();
@@ -241,24 +260,30 @@ const ApprovalSummarySchema = z.object({
 export const BaselineCandidateViewSchema = z.discriminatedUnion("state", [
   z.object({
     state: z.literal("none"),
-    claimBindings: z.array(BaselineClaimBindingSchema)
+    claimBindings: z.array(BaselineClaimBindingSchema).max(100)
   }).strict(),
   z.object({
     state: z.literal("candidate"),
     candidate: BaselineCandidateSummarySchema,
-    claimBindings: z.array(BaselineClaimBindingSchema)
+    claimBindings: z.array(BaselineClaimBindingSchema).max(100)
   }).strict(),
   z.object({
     state: z.literal("accepted"),
     candidate: BaselineCandidateSummarySchema,
     accepted: AcceptedBaselineSummarySchema,
     approval: ApprovalSummarySchema,
-    claimBindings: z.array(BaselineClaimBindingSchema)
+    claimBindings: z.array(BaselineClaimBindingSchema).max(100)
   }).strict()
 ]);
 
+export const CandidatePageSchema = z.object({
+  items: z.array(CandidateSummarySchema).max(100),
+  nextCursor: candidateCursor.optional()
+}).strict();
+
 export type ProjectOverview = z.infer<typeof ProjectOverviewSchema>;
 export type CandidateSummary = z.infer<typeof CandidateSummarySchema>;
+export type CandidatePage = z.infer<typeof CandidatePageSchema>;
 export type CandidateDetail = z.infer<typeof CandidateDetailSchema>;
 export type BaselineCandidateView = z.infer<typeof BaselineCandidateViewSchema>;
 export type AuditEventSummary = z.infer<typeof AuditEventSummarySchema>;

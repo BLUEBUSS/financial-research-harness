@@ -1,0 +1,23 @@
+kind: financial-research-entities
+version: 1
+entities:
+  - id: entity_nvidia
+    type: company
+    name: NVIDIA Corporation
+    aliases: [NVIDIA, NVDA]
+    identifiers:
+      ticker: NVDA
+      cik: "1045810"
+  - id: entity_microsoft
+    type: company
+    name: Microsoft Corporation
+    aliases: [Microsoft, MSFT]
+    identifiers:
+      ticker: MSFT
+      cik: "789019"
+  - id: entity_tsmc
+    type: company
+    name: Taiwan Semiconductor Manufacturing Company
+    aliases: [TSMC, Taiwan Semiconductor]
+    identifiers:
+      ticker: TSM
