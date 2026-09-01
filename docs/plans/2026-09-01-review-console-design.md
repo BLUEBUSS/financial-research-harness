@@ -59,6 +59,8 @@ It preserves statement, evidence strength, evidence links, risks, catalysts, inv
 
 The accepted Baseline stores the post-activation Claim versions. The manifest pointer is the commit marker and is written last. A content-addressed approval journal records before/after hashes and supports deterministic forward recovery after interruption. Unexpected file contents, stale versions, a changed candidate, a partial Claim set, or an existing accepted Baseline fail closed.
 
+The journal hashes and commit receipt detect crashes and non-malicious corruption; they are not cryptographic signatures against an attacker who already has project write access. Resistance to malicious local rewriting requires an external signing key or an immutable audit store outside the writable project boundary.
+
 ## 5. Runtime architecture
 
 ```text
@@ -163,4 +165,3 @@ Manual acceptance uses the real NVDA project and records 1–5 scores for time t
 - no general chat clone;
 - no full document editor or unbounded filing viewer;
 - no Codex Core fork.
-

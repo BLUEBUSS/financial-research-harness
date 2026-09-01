@@ -20,7 +20,11 @@ import {
 } from "../domain/schemas.js";
 import { atomicWriteText } from "../storage/atomic-write.js";
 import { parseMarkdownObject, serializeMarkdownObject } from "../storage/markdown-object.js";
-import { parsePersistedProjectState, withProjectStateMutex } from "../storage/project-state-coordinator.js";
+import {
+  isOwnedInitialBaselineApprovalJournalTempName,
+  parsePersistedProjectState,
+  withProjectStateMutex
+} from "../storage/project-state-coordinator.js";
 import { ProjectManifestSchema } from "./manifest.js";
 import {
   hashBaselineCandidate,
@@ -671,7 +675,7 @@ async function findJournalForRequest(input: {
   const matches: Array<{ journalPath: string; journal: InitialBaselineApprovalJournal }> = [];
   for (const entry of [...entries].sort((left, right) => compareApprovalClaimIds(left.name, right.name))) {
     const entryPath = join(directory, entry.name);
-    const ownedAtomicTemp = /^initial_baseline_[0-9a-f]{64}\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/i.test(entry.name);
+    const ownedAtomicTemp = isOwnedInitialBaselineApprovalJournalTempName(entry.name);
     if (entry.isFile() && ownedAtomicTemp) {
       await rm(entryPath, { force: true });
       continue;
@@ -730,5 +734,8 @@ export async function approveInitialBaseline(input: {
     await atomicWriteText(journalPath, `${JSON.stringify(journal, null, 2)}\n`);
     await input.onStage?.("journal_prepared", { journalPath });
     return recoverForward(input.projectRoot, journalPath, journal, input.onStage);
+  }, {
+    allowPreparedInitialBaselineApproval: true,
+    recoveryOperation: "initial_baseline_approval"
   });
 }

@@ -13,6 +13,7 @@ import {
   InitialBaselineApprovalRequestSchema,
   RelationshipSchema,
   SourceDocumentSchema,
+  UpdateProposalSchema,
   WatchpointSchema,
   type Claim,
   type BaselineCandidate,
@@ -22,12 +23,14 @@ import {
   buildBaselineCandidate,
   hashBaselineCandidate,
   hashBaselineMarkdownObject,
-  preflightInitialBaselineApproval
+  preflightInitialBaselineApproval,
+  promoteBaselineCandidate
 } from "./baseline-candidate.js";
 import { initializeProject } from "./initialize.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 import { BaselineStore } from "../storage/baseline-store.js";
 import { CandidateStore } from "../candidates/candidate-store.js";
+import { ProposalStore } from "../proposal/proposal-store.js";
 import { parseManifest } from "./manifest.js";
 import { approveInitialBaseline, compareApprovalClaimIds, type InitialBaselineApprovalStage } from "./initial-baseline-approval.js";
 import { PersistedProjectStateError, withProjectStateMutex } from "../storage/project-state-coordinator.js";
@@ -704,6 +707,98 @@ describe("recoverable initial baseline approval", () => {
         auditHash: committed.auditFile.hash
       });
       expect(committed.commitReceipt.receiptHash).toBe(expectedCommitReceiptHash(committed.commitReceipt));
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks ordinary baseline-bound writers while a manifest-before approval recovery is pending", async () => {
+    const project = await createApprovalProject();
+    try {
+      await prepareInterruptedApproval(project, "2026-09-01T02:00:00Z");
+      await expect(buildBaselineCandidate({ projectRoot: project.root, candidateId: "candidate_must_not_write", now: "2026-09-01T03:00:00Z" })).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+      expect(await pathExists(join(project.root, ".research", "baseline-candidates", "candidate_must_not_write.json"))).toBe(false);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when a committed journal has an unknown top-level field", async () => {
+    const project = await createApprovalProject();
+    try {
+      const approval = await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" });
+      const journal = JSON.parse(await readFile(approval.journalPath, "utf8"));
+      journal.unexpected = true;
+      await writeFile(approval.journalPath, `${JSON.stringify(journal, null, 2)}\n`, "utf8");
+
+      await expect(buildBaselineCandidate({ projectRoot: project.root, candidateId: "candidate_unknown_journal", now: "2026-09-01T03:00:00Z" })).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+      expect(await pathExists(join(project.root, ".research", "baseline-candidates", "candidate_unknown_journal.json"))).toBe(false);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks all baseline-bound writers after pointer commit until approval recovery creates the receipt", async () => {
+    const project = await createApprovalProject();
+    const promotionFixture = await setupConcurrentFactPromotion(project);
+    const proposals = new ProposalStore({ root: project.root, projectId: "project_acme" });
+    const before = (await project.store.read("claim_demand")).object;
+    const pendingProposal = UpdateProposalSchema.parse({
+      id: "proposal_during_recovery",
+      changeId: "change_recovery",
+      targetObjectType: "claim",
+      targetObjectId: before.id,
+      before,
+      after: { ...before, statement: "Must not apply before recovery." },
+      rationale: "Recovery guard test.",
+      evidenceLinks: [],
+      status: "pending"
+    });
+    let journalPath = "";
+    try {
+      await proposals.create(pendingProposal);
+      await expect(approveInitialBaseline({
+        projectRoot: project.root,
+        candidateId: project.candidate.id,
+        request: project.request,
+        now: "2026-09-01T02:00:00Z",
+        onStage: async (stage, context) => {
+          journalPath = context.journalPath;
+          if (stage === "manifest_committed") throw new Error("leave prepared journal after pointer");
+        }
+      })).rejects.toThrow("leave prepared journal after pointer");
+      expect(JSON.parse(await readFile(journalPath, "utf8"))).toMatchObject({ status: "prepared" });
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(project.candidate.id);
+
+      const sourceInput = { sourceDocument: promotionFixture.source, expectedSubjectEntityId: "entity_acme" };
+      await expect(promotionFixture.store.promote(promotionFixture.candidate.id, sourceInput)).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+      await expect(proposals.review(pendingProposal.id, "accept", { reviewedAt: "2026-09-01T02:10:00Z" })).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+      await expect(buildBaselineCandidate({ projectRoot: project.root, candidateId: "candidate_during_recovery", now: "2026-09-01T02:20:00Z" })).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+      await expect(promoteBaselineCandidate({ projectRoot: project.root, candidateId: project.candidate.id, now: "2026-09-01T02:30:00Z" })).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+      expect((await promotionFixture.store.read(promotionFixture.candidate.id)).promotedFactId).toBeUndefined();
+      expect((await proposals.read(pendingProposal.id)).object.status).toBe("pending");
+      expect(await pathExists(join(project.root, ".research", "baseline-candidates", "candidate_during_recovery.json"))).toBe(false);
+
+      await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T03:00:00Z" });
+      expect(JSON.parse(await readFile(journalPath, "utf8"))).toMatchObject({ status: "committed", commitReceipt: { status: "committed" } });
+      await expect(promotionFixture.store.promote(promotionFixture.candidate.id, sourceInput)).resolves.toMatchObject({ id: `fact_${promotionFixture.candidate.id}` });
+      await expect(buildBaselineCandidate({ projectRoot: project.root, candidateId: "candidate_after_recovery", now: "2026-09-01T03:10:00Z" })).resolves.toMatchObject({ id: "candidate_after_recovery" });
+
+      const active = (await project.store.read("claim_demand")).object;
+      const afterRecoveryProposal = UpdateProposalSchema.parse({
+        id: "proposal_after_recovery",
+        changeId: "change_after_recovery",
+        targetObjectType: "claim",
+        targetObjectId: active.id,
+        before: active,
+        after: { ...active, statement: "Legitimate post-recovery update." },
+        rationale: "Recovery completed.",
+        evidenceLinks: [],
+        status: "pending"
+      });
+      await proposals.create(afterRecoveryProposal);
+      await expect(proposals.review(afterRecoveryProposal.id, "accept", { reviewedAt: "2026-09-01T03:20:00Z" })).resolves.toMatchObject({ object: { status: "accepted" } });
     } finally {
       await rm(project.root, { recursive: true, force: true });
     }
