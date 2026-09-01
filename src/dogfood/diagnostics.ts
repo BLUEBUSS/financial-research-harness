@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { atomicWriteText } from "../storage/atomic-write.js";
+import { BoundedFileReadError, readBoundedProjectText } from "../storage/bounded-file.js";
 
 const FullDiagnosticsSchema = z.object({
   kind: z.literal("financial-research-dogfood-diagnostics"),
@@ -59,26 +60,31 @@ export async function writeDiagnostics(input: { projectRoot: string; window: "ba
   const fullPath = join(input.projectRoot, ".research", "dogfood", "diagnostics", `${input.window}-${fullHash}.json`);
   await mkdir(join(input.projectRoot, ".research", "dogfood", "diagnostics"), { recursive: true });
   try {
-    await readDiagnostics(fullPath);
+    await readProjectDiagnostics({ projectRoot: input.projectRoot, pointer: `.research/dogfood/diagnostics/${input.window}-${fullHash}.json`, maxBytes: 16 * 1024 * 1024 });
     return DiagnosticSummarySchema.parse({ ...aggregateDiagnostics(input), fullPath, fullHash });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (!(error instanceof BoundedFileReadError && error.code === "REQUIRED_STATE_MISSING") && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   await atomicWriteText(fullPath, content);
   return DiagnosticSummarySchema.parse({ ...aggregateDiagnostics(input), fullPath, fullHash });
 }
 
 export async function readDiagnostics(path: string, options?: { maxBytes?: number }): Promise<z.infer<typeof FullDiagnosticsSchema>> {
-  if (options?.maxBytes !== undefined) {
-    if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) throw new Error("diagnostics maxBytes must be a positive safe integer");
-    const metadata = await stat(path);
-    if (!metadata.isFile() || metadata.size > options.maxBytes) throw new Error("dogfood diagnostics exceeds bounded size");
-  }
-  const content = await readFile(path, "utf8");
-  if (options?.maxBytes !== undefined && Buffer.byteLength(content, "utf8") > options.maxBytes) throw new Error("dogfood diagnostics exceeds bounded size");
+  const content = options?.maxBytes === undefined
+    ? await readFile(path, "utf8")
+    : await readBoundedProjectText({ projectRoot: dirname(resolve(path)), pointer: basename(path), maxBytes: options.maxBytes });
+  return parseDiagnostics(content, path);
+}
+
+function parseDiagnostics(content: string, pointerOrPath: string): z.infer<typeof FullDiagnosticsSchema> {
   const parsed = FullDiagnosticsSchema.parse(JSON.parse(content));
-  const expectedHash = path.match(/(?:baseline|update)-([0-9a-f]{64})\.json$/i)?.[1];
+  const expectedHash = pointerOrPath.match(/(?:baseline|update)-([0-9a-f]{64})\.json$/i)?.[1];
   const actualHash = createHash("sha256").update(content, "utf8").digest("hex");
   if (!expectedHash || expectedHash !== actualHash) throw new Error("dogfood diagnostics integrity check failed");
   return parsed;
+}
+
+export async function readProjectDiagnostics(input: { projectRoot: string; pointer: string; maxBytes?: number }): Promise<z.infer<typeof FullDiagnosticsSchema>> {
+  const content = await readBoundedProjectText({ projectRoot: input.projectRoot, pointer: input.pointer, maxBytes: input.maxBytes ?? 16 * 1024 * 1024 });
+  return parseDiagnostics(content, input.pointer);
 }

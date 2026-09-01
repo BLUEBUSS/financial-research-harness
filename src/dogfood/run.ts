@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, stat } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { canonicalJson } from "../change/assessment-hash.js";
@@ -18,6 +18,7 @@ import { parseInlineXbrl } from "../parsing/xbrl-parser.js";
 import { parsePdfDocument, type PdfLoader } from "../parsing/pdf-parser.js";
 import { withFileMutex } from "../storage/file-mutex.js";
 import { atomicWriteText } from "../storage/atomic-write.js";
+import { BoundedFileReadError, readBoundedProjectText } from "../storage/bounded-file.js";
 import { aggregateDiagnostics, DiagnosticSummarySchema, writeDiagnostics, type DiagnosticSummary } from "./diagnostics.js";
 
 const WindowSchema = z.enum(["baseline", "update"]);
@@ -107,19 +108,16 @@ async function writeCheckpoint(projectRoot: string, checkpoint: Omit<DogfoodChec
 export async function readDogfoodCheckpoint(projectRoot: string, window: "baseline" | "update", options?: { maxBytes?: number }): Promise<AnyDogfoodCheckpoint | undefined> {
   try {
     const path = checkpointPath(projectRoot, window);
-    if (options?.maxBytes !== undefined) {
-      if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) throw new Error("checkpoint maxBytes must be a positive safe integer");
-      const metadata = await stat(path);
-      if (!metadata.isFile() || metadata.size > options.maxBytes) throw new Error("dogfood checkpoint exceeds bounded size");
-    }
-    const content = await readFile(path, "utf8");
-    if (options?.maxBytes !== undefined && Buffer.byteLength(content, "utf8") > options.maxBytes) throw new Error("dogfood checkpoint exceeds bounded size");
+    const content = options?.maxBytes === undefined
+      ? await readFile(path, "utf8")
+      : await readBoundedProjectText({ projectRoot, pointer: `.research/dogfood/${window}.checkpoint.json`, maxBytes: options.maxBytes });
     const raw = JSON.parse(content) as { version?: number };
     const { checkpointHash: rawHash, ...rawWithoutHash } = raw as Record<string, unknown>;
     if (typeof rawHash !== "string" || rawHash !== checkpointHash(rawWithoutHash)) throw new Error("dogfood checkpoint integrity check failed");
     const parsed = raw.version === 1 ? LegacyDogfoodCheckpointSchema.parse(raw) : DogfoodCheckpointSchema.parse(raw);
     return parsed;
   } catch (error) {
+    if (error instanceof BoundedFileReadError && error.code === "REQUIRED_STATE_MISSING") return undefined;
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }

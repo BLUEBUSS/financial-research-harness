@@ -183,6 +183,44 @@ describe("parsed artifact store", () => {
     }
   });
 
+  it("assembles a near-limit line from many tiny chunks once and rejects an independent overline limit", async () => {
+    const root = await mkdtemp(join(tmpdir(), "artifact-store-exact-multichunk-line-"));
+    try {
+      const normalizedText = "x".repeat(256 * 1024);
+      const largeArtifact: ParsedArtifact = {
+        kind: "text_block",
+        id: "artifact_large_line",
+        sourceDocumentId: "doc_example",
+        sourceHash,
+        sourceClass: "primary",
+        normalizedText,
+        locator: { sourceHash, section: "Large bounded page", charStart: 0, charEnd: normalizedText.length },
+        parserName: "generic-html",
+        parserVersion: "html-v1",
+        warnings: []
+      };
+      const written = await writeParsedArtifacts({ projectRoot: root, sourceDocumentId: "doc_example", parserName: "generic-html", parserVersion: "html-v1", inputHash: sourceHash, artifacts: [largeArtifact], warnings: [], coverage: {} });
+      await expect(readParsedArtifactById({
+        projectRoot: root,
+        sourceDocumentId: "doc_example",
+        parserVersion: "html-v1",
+        artifactId: largeArtifact.id,
+        maxLineBytes: 512 * 1024,
+        streamHighWaterMark: 31
+      })).resolves.toMatchObject({ artifact: { id: largeArtifact.id }, artifactsPath: written.artifactsPath });
+      expect(await readParsedArtifactById({
+        projectRoot: root,
+        sourceDocumentId: "doc_example",
+        parserVersion: "html-v1",
+        artifactId: largeArtifact.id,
+        maxLineBytes: 1_024,
+        streamHighWaterMark: 31
+      }).catch((error) => error)).toMatchObject({ pointer: written.artifactsPath });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 10_000);
+
   it("appends artifacts and writes a manifest, while reruns remain idempotent", async () => {
     const root = await mkdtemp(join(tmpdir(), "artifact-store-"));
     try {

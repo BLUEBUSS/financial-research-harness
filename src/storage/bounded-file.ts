@@ -49,7 +49,7 @@ function inside(root: string, target: string): boolean {
 }
 
 function sameIdentity(left: BigIntStats, right: BigIntStats): boolean {
-  if (left.dev !== right.dev || left.ino !== right.ino) return false;
+  if (left.dev !== right.dev || left.ino !== right.ino || left.size !== right.size || left.mtimeNs !== right.mtimeNs || left.ctimeNs !== right.ctimeNs) return false;
   if (left.ino === 0n && right.ino === 0n) return left.birthtimeNs === right.birthtimeNs && left.ctimeNs === right.ctimeNs;
   return true;
 }

@@ -57,6 +57,8 @@ export class ParsedArtifactStoreReadError extends Error {
 
 const MAX_EXACT_ARTIFACT_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MAX_EXACT_ARTIFACT_JSONL_BYTES = 64 * 1024 * 1024;
+// One parsed artifact may contain bounded PDF page text, but a single JSONL record must not monopolize the 64 MiB file budget.
+const DEFAULT_MAX_EXACT_ARTIFACT_LINE_BYTES = 8 * 1024 * 1024;
 
 function paths(input: Pick<WriteParsedArtifactsInput, "projectRoot" | "sourceDocumentId" | "parserVersion">) {
   SafeIdentifierSchema.parse(input.sourceDocumentId);
@@ -248,8 +250,14 @@ export async function readParsedArtifactById(input: {
   artifactId: string;
   parserName?: string;
   inputHash?: string;
+  maxLineBytes?: number;
+  streamHighWaterMark?: number;
 }): Promise<ExactParsedArtifactStoreResult> {
   SafeIdentifierSchema.parse(input.artifactId);
+  const maxLineBytes = input.maxLineBytes ?? DEFAULT_MAX_EXACT_ARTIFACT_LINE_BYTES;
+  const streamHighWaterMark = input.streamHighWaterMark ?? 64 * 1024;
+  if (!Number.isSafeInteger(maxLineBytes) || maxLineBytes <= 0 || maxLineBytes > MAX_EXACT_ARTIFACT_JSONL_BYTES) throw new Error("maxLineBytes must be within the exact artifact file budget");
+  if (!Number.isSafeInteger(streamHighWaterMark) || streamHighWaterMark <= 0 || streamHighWaterMark > MAX_EXACT_ARTIFACT_JSONL_BYTES) throw new Error("streamHighWaterMark must be within the exact artifact file budget");
   const target = paths(input);
   return withFileMutex(target.mutex, async () => {
     const manifest = await readBoundedExactManifest(input.projectRoot, target.manifestPath);
@@ -266,18 +274,27 @@ export async function readParsedArtifactById(input: {
       let count = 0;
       let previousId: string | undefined;
       let matched: ParsedArtifact | undefined;
-      let pending = Buffer.alloc(0);
-      const stream = handle.createReadStream({ autoClose: false, start: 0 });
+      let lineSlices: Buffer[] = [];
+      let pendingLength = 0;
+      const stream = handle.createReadStream({ autoClose: false, start: 0, highWaterMark: streamHighWaterMark });
       for await (const chunkInput of stream) {
-        const chunk = Buffer.isBuffer(chunkInput) ? chunkInput : Buffer.from(chunkInput);
+        if (!Buffer.isBuffer(chunkInput)) throw new Error("parsed artifact stream yielded non-buffer data");
+        const chunk = chunkInput;
         rawDigest.update(chunk);
         bytesRead += chunk.length;
         if (bytesRead > MAX_EXACT_ARTIFACT_JSONL_BYTES) throw new Error("parsed artifact JSONL exceeds bounded streamed bytes");
-        let buffer = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
-        let lineEnd: number;
-        while ((lineEnd = buffer.indexOf(0x0a)) >= 0) {
-          const line = buffer.subarray(0, lineEnd);
-          buffer = buffer.subarray(lineEnd + 1);
+        let start = 0;
+        while (start < chunk.length) {
+          const lineEnd = chunk.indexOf(0x0a, start);
+          const end = lineEnd >= 0 ? lineEnd : chunk.length;
+          if (end > start) {
+            const slice = chunk.subarray(start, end);
+            lineSlices.push(slice);
+            pendingLength += slice.length;
+            if (pendingLength > maxLineBytes) throw new Error("parsed artifact JSONL line exceeds bounded size");
+          }
+          if (lineEnd < 0) break;
+          const line = lineSlices.length === 1 ? lineSlices[0]! : Buffer.concat(lineSlices, pendingLength);
           const artifact = decodeCanonicalArtifactLine(line);
         if (artifact.sourceDocumentId !== manifest.sourceDocumentId
           || artifact.sourceHash !== manifest.inputHash
@@ -292,10 +309,12 @@ export async function readParsedArtifactById(input: {
           if (matched) throw new Error("exact parsed artifact id is duplicated");
           matched = artifact;
         }
+          lineSlices = [];
+          pendingLength = 0;
+          start = lineEnd + 1;
         }
-        pending = Buffer.from(buffer);
       }
-      if (size > 0 && pending.length > 0) throw new Error("parsed artifact JSONL must end with LF");
+      if (size > 0 && pendingLength > 0) throw new Error("parsed artifact JSONL must end with LF");
       if (size === 0 && count !== 0) throw new Error("empty parsed artifact JSONL has records");
       if (count !== manifest.artifactCount) throw new Error("parsed artifact manifest count mismatch");
       if (rawDigest.digest("hex") !== manifest.artifactsHash) throw new Error("parsed artifact raw content hash mismatch");

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, truncate, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -853,4 +853,39 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
     expect(detail.source.title.length).toBeLessThanOrEqual(2_000);
     expect(detail.source.title).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
   });
+
+  it("surfaces handle-bound checkpoint and diagnostics symlink, replacement, and expansion failures with exact pointers", async () => {
+    {
+      const { root } = await createAcceptedProject();
+      const pointer = ".research/dogfood/baseline.checkpoint.json";
+      const path = join(root, pointer);
+      const original = await readFile(path, "utf8");
+      await rename(path, `${path}.old`);
+      await writeFile(path, original.replace('"inputHash": "dddd', '"inputHash": "eddd'), "utf8");
+      expect(await readProjectOverview(root).catch((error) => error)).toMatchObject({ code: "INTEGRITY_CHECK_FAILED", pointer });
+    }
+    {
+      const { root } = await createAcceptedProject();
+      const directory = join(root, ".research", "dogfood", "diagnostics");
+      const name = (await readdir(directory))[0]!;
+      const pointer = `.research/dogfood/diagnostics/${name}`;
+      await appendFile(join(directory, name), "x", "utf8");
+      expect(await readProjectOverview(root).catch((error) => error)).toMatchObject({ code: "INVALID_PROJECT_STATE", pointer });
+    }
+    {
+      const { root } = await createAcceptedProject();
+      const directory = join(root, ".research", "dogfood", "diagnostics");
+      const name = (await readdir(directory))[0]!;
+      const path = join(directory, name);
+      const target = `${path}.real`;
+      await rename(path, target);
+      try {
+        await symlink(target, path, "file");
+      } catch (error) {
+        if (["EPERM", "EACCES", "ENOSYS"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
+        throw error;
+      }
+      expect(await readProjectOverview(root).catch((error) => error)).toMatchObject({ code: "INTEGRITY_CHECK_FAILED", pointer: `.research/dogfood/diagnostics/${name}` });
+    }
+  }, 30_000);
 });

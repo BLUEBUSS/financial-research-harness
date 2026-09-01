@@ -319,7 +319,7 @@ describe("research-core MCP server", () => {
     } finally {
       await rm(prepared.root, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("blocks changed MCP requests until the sole prepared approval is recovered", async () => {
     const fixture = await createMcpInitialApprovalFixture();

@@ -49,6 +49,20 @@ describe("handle-based bounded project files", () => {
     }
   });
 
+  it("rejects an in-place same-size overwrite while the handle is open", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bounded-file-overwrite-"));
+    try {
+      const path = join(root, "state.json");
+      await writeFile(path, "original", "utf8");
+      await expect(withBoundedProjectFileHandle({ projectRoot: root, pointer: "state.json", maxBytes: 64 }, async ({ handle }) => {
+        await writeFile(path, "changed!", "utf8");
+        return handle.readFile();
+      })).rejects.toMatchObject({ code: "INTEGRITY_CHECK_FAILED", pointer: "state.json" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("rejects file symlinks and out-of-root targets when the platform permits creating them", async () => {
     const root = await mkdtemp(join(tmpdir(), "bounded-file-symlink-"));
     const outside = join(await mkdtemp(join(tmpdir(), "bounded-file-outside-")), "outside.txt");

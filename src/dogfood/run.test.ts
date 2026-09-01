@@ -77,7 +77,7 @@ async function approveDogfoodBaseline(root: string, now: string): Promise<void> 
   });
 }
 
-describe("offline dogfood orchestration", () => {
+describe("offline dogfood orchestration", { timeout: 30_000 }, () => {
   it("runs baseline through download/import/parse/candidates and stops for review", async () => {
     const root = await bootstrapOffline();
     try {

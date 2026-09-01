@@ -21,7 +21,7 @@ import {
   SourceDocumentSchema,
   type FactCandidate
 } from "../domain/schemas.js";
-import { aggregateDiagnostics, readDiagnostics } from "../dogfood/diagnostics.js";
+import { aggregateDiagnostics, readProjectDiagnostics } from "../dogfood/diagnostics.js";
 import { readDogfoodCheckpoint } from "../dogfood/run.js";
 import { ParsedArtifactStoreReadError, readParsedArtifactById } from "../parsing/artifact-store.js";
 import { hashBaselineCandidate, hashBaselineMarkdownObject } from "../project/baseline-candidate.js";
@@ -705,7 +705,7 @@ async function dogfoodWindow(projectRoot: string, manifest: Manifest, state: Can
   if (coverage.sourcesSelected !== checkpoint.sourceIds.length) throw new Error("dogfood source coverage count mismatch");
   const diagnosticsPointer = safePointer(`.research/dogfood/diagnostics/${window}-${checkpoint.diagnostics.fullHash}.json`);
   if (absolutePointer(projectRoot, checkpoint.diagnostics.fullPath) !== diagnosticsPointer) throw new Error("dogfood diagnostics pointer mismatch");
-  const fullDiagnostics = await guarded(diagnosticsPointer, () => readDiagnostics(join(projectRoot, diagnosticsPointer), { maxBytes: 16 * 1024 * 1024 }));
+  const fullDiagnostics = await guarded(diagnosticsPointer, () => readProjectDiagnostics({ projectRoot, pointer: diagnosticsPointer, maxBytes: 16 * 1024 * 1024 }));
   const recomputedDiagnostics = aggregateDiagnostics({ warnings: fullDiagnostics.warnings, diagnostics: fullDiagnostics.diagnostics });
   const checkpointSummary = {
     warningCount: checkpoint.diagnostics.warningCount,
