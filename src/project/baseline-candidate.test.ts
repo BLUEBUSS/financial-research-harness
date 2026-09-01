@@ -1,13 +1,35 @@
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ZodType } from "zod";
 import { describe, expect, it } from "vitest";
-import { BaselineCandidateSchema, ClaimSchema } from "../domain/schemas.js";
+import { BaselineCandidateSchema, ClaimSchema, RelationshipSchema, WatchpointSchema } from "../domain/schemas.js";
 import { initializeProject } from "./initialize.js";
 import { buildBaselineCandidate, hashBaselineCandidate, promoteBaselineCandidate } from "./baseline-candidate.js";
 import { parseManifest } from "./manifest.js";
 import { writeFile } from "node:fs/promises";
 import { MarkdownObjectStore } from "../storage/object-store.js";
+
+async function expectBodyOnlyChangeToInvalidateCandidate<T extends { id: string }>(input: {
+  directory: string;
+  schema: ZodType<T>;
+  object: T;
+}): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "research-candidate-body-"));
+  try {
+    await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+    const store = new MarkdownObjectStore({ root, directory: input.directory, schema: input.schema });
+    await store.write(input.object, "# Original body\n");
+    const original = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T01:00:00Z" });
+    await store.write(input.object, "# Original body\r\n");
+    expect(await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T01:30:00Z" })).toEqual(original);
+    await store.write(input.object, "# Body-only semantic change\n");
+
+    await expect(buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T02:00:00Z" })).rejects.toThrow(/existing|snapshot|content|baseline/i);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
 
 describe("baseline candidate builder", () => {
   it("builds a generic candidate without activating an accepted baseline", async () => {
@@ -150,6 +172,66 @@ describe("baseline candidate builder", () => {
       await writeFile(candidatePath, JSON.stringify({ ...candidate, projectId: "project_other" }));
 
       await expect(promoteBaselineCandidate({ projectRoot: root, candidateId: "candidate_other" })).rejects.toThrow(/project/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("binds normalized Markdown bodies for Claims, Relationships, and Watchpoints", async () => {
+    await expectBodyOnlyChangeToInvalidateCandidate({
+      directory: "research/claims",
+      schema: ClaimSchema,
+      object: { id: "claim_acme", title: "Demand", statement: "Demand is durable.", status: "draft", evidenceStrength: "insufficient", evidenceLinks: [], risks: [], catalysts: [], invalidationConditions: [], openQuestions: [], version: 1, updatedAt: "2026-08-30T00:00:00Z" }
+    });
+    await expectBodyOnlyChangeToInvalidateCandidate({
+      directory: "research/relationships",
+      schema: RelationshipSchema,
+      object: { id: "relationship_acme", fromEntityId: "entity_acme", toEntityId: "entity_customer", type: "customer", status: "signal", evidenceLinks: [] }
+    });
+    await expectBodyOnlyChangeToInvalidateCandidate({
+      directory: "research/watchpoints",
+      schema: WatchpointSchema,
+      object: { id: "watchpoint_acme", title: "Demand monitor", description: "Watch demand.", relatedClaimIds: [], status: "active" }
+    });
+  });
+
+  it("only treats ENOENT as an empty object directory and fails closed on ENOTDIR", async () => {
+    for (const directory of ["claims", "relationships", "watchpoints"]) {
+      const root = await mkdtemp(join(tmpdir(), `research-${directory}-read-failure-`));
+      try {
+        await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+        const target = join(root, "research", directory);
+        await rm(target, { recursive: true, force: true });
+        await writeFile(target, "not a directory", "utf8");
+
+        await expect(buildBaselineCandidate({ projectRoot: root, candidateId: `candidate_${directory}` })).rejects.toMatchObject({ code: "ENOTDIR" });
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("fails closed when facts.jsonl exists but cannot be read as a file", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-facts-read-failure-"));
+    try {
+      await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+      await mkdir(join(root, "extracted", "documents", "doc_1", "facts.jsonl"), { recursive: true });
+
+      await expect(buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme" })).rejects.toMatchObject({
+        code: expect.stringMatching(/EISDIR|EACCES|EPERM/)
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects Windows reserved candidate IDs before promotion path access", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-promote-id-"));
+    try {
+      await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+      for (const reserved of ["CON", "aux.md", "NUL.json", "COM1.txt", "lpt9.audit"]) {
+        await expect(promoteBaselineCandidate({ projectRoot: root, candidateId: reserved })).rejects.toThrow(/Windows reserved device name/i);
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

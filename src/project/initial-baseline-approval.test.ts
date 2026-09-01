@@ -8,7 +8,7 @@ import {
 } from "../domain/schemas.js";
 import {
   hashBaselineCandidate,
-  hashBaselineObject,
+  hashBaselineMarkdownObject,
   validateInitialBaselineApprovalRequest
 } from "./baseline-candidate.js";
 
@@ -43,7 +43,11 @@ const claims: Claim[] = [
   }
 ];
 
-const claimHashes = Object.fromEntries(claims.map((claim) => [claim.id, hashBaselineObject(claim)]));
+const claimSnapshots = claims.map((claim) => ({ object: claim, body: `# ${claim.title}\n` }));
+const claimHashes = Object.fromEntries(claimSnapshots.map((snapshot) => [
+  snapshot.object.id,
+  hashBaselineMarkdownObject(snapshot)
+]));
 
 const candidateSnapshot = {
   id: "candidate_acme",
@@ -94,7 +98,7 @@ const request = (overrides: Partial<InitialBaselineApprovalRequest> = {}): Initi
 
 describe("initial baseline approval contracts", () => {
   it("accepts the exact full Claim set bound to candidate, versions, hashes, and preserved evidence strength", () => {
-    const validated = validateInitialBaselineApprovalRequest(candidate, request(), claims);
+    const validated = validateInitialBaselineApprovalRequest(candidate, request(), claimSnapshots);
 
     expect(validated.claimApprovals.map((approval) => approval.claimId).sort()).toEqual(["claim_demand", "claim_supply"]);
     expect(validated.claimApprovals.every((approval) => approval.expectedEvidenceStrength === "insufficient")).toBe(true);
@@ -107,17 +111,17 @@ describe("initial baseline approval contracts", () => {
     const partial = request({ claimApprovals: [request().claimApprovals[0]] });
 
     expect(() => InitialBaselineApprovalRequestSchema.parse(duplicate)).toThrow(/duplicate|claim/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, partial, claims)).toThrow(/complete|claim|partial/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, partial, claimSnapshots)).toThrow(/complete|claim|partial/i);
   });
 
   it("rejects stale candidate identity, versions, and hashes", () => {
-    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ expectedCandidateHash: "c".repeat(64) }), claims)).toThrow(/candidate.*hash|stale/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ candidateId: "candidate_other" }), claims)).toThrow(/candidate/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ expectedCandidateHash: "c".repeat(64) }), claimSnapshots)).toThrow(/candidate.*hash|stale/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ candidateId: "candidate_other" }), claimSnapshots)).toThrow(/candidate/i);
     expect(() => validateInitialBaselineApprovalRequest(candidate, request({
       claimApprovals: request().claimApprovals.map((approval) => approval.claimId === "claim_demand"
         ? { ...approval, expectedVersion: 2 }
         : approval)
-    }), claims)).toThrow(/version|stale/i);
+    }), claimSnapshots)).toThrow(/version|stale/i);
   });
 
   it("rejects forged Claim hashes, stale content bindings, and evidence-strength changes", () => {
@@ -131,13 +135,17 @@ describe("initial baseline approval contracts", () => {
         ? { ...approval, expectedEvidenceStrength: "weak" }
         : approval)
     });
-    const changedClaim = claims.map((claim) => claim.id === "claim_demand"
-      ? { ...claim, statement: "Demand content changed without a version increment." }
-      : claim);
+    const changedClaim = claimSnapshots.map((snapshot) => snapshot.object.id === "claim_demand"
+      ? { ...snapshot, object: { ...snapshot.object, statement: "Demand content changed without a version increment." } }
+      : snapshot);
+    const changedBody = claimSnapshots.map((snapshot) => snapshot.object.id === "claim_supply"
+      ? { ...snapshot, body: "# Supply body changed\n" }
+      : snapshot);
 
-    expect(() => validateInitialBaselineApprovalRequest(candidate, forgedHash, claims)).toThrow(/claim.*hash|stale/i);
-    expect(() => validateInitialBaselineApprovalRequest(candidate, forgedStrength, claims)).toThrow(/evidence.*strength|stale/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, forgedHash, claimSnapshots)).toThrow(/claim.*hash|stale/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, forgedStrength, claimSnapshots)).toThrow(/evidence.*strength|stale/i);
     expect(() => validateInitialBaselineApprovalRequest(candidate, request(), changedClaim)).toThrow(/binding|hash|stale/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, request(), changedBody)).toThrow(/binding|hash|stale/i);
   });
 
   it("rejects unsafe IDs, missing reviewer or reason, invalid hashes, and unknown fields", () => {

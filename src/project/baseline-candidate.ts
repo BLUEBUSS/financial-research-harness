@@ -32,6 +32,41 @@ export function hashBaselineObject(object: unknown): string {
   return createHash("sha256").update(canonicalJson(object), "utf8").digest("hex");
 }
 
+export function hashBaselineMarkdownObject(input: { object: unknown; body: string }): string {
+  return hashBaselineObject({
+    object: input.object,
+    body: input.body.replace(/\r\n?/g, "\n")
+  });
+}
+
+function parseClaimMarkdownSnapshot(input: unknown): { object: ReturnType<typeof ClaimSchema.parse>; body: string } {
+  if (!input || typeof input !== "object") throw new Error("current Claim snapshot must be an object");
+  const record = input as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  if (keys.length !== 2 || keys[0] !== "body" || keys[1] !== "object" || typeof record.body !== "string") {
+    throw new Error("current Claim snapshot must strictly contain object and body");
+  }
+  return { object: ClaimSchema.parse(record.object), body: record.body };
+}
+
+async function readDirectoryOrEmpty(path: string) {
+  try {
+    return await readdir(path, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+async function readTextOrEmpty(path: string): Promise<string> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw error;
+  }
+}
+
 export function validateInitialBaselineApprovalRequest(
   candidateInput: unknown,
   requestInput: unknown,
@@ -49,12 +84,13 @@ export function validateInitialBaselineApprovalRequest(
     throw new Error("stale initial baseline approval: candidate hash changed");
   }
 
-  const currentClaims = new Map<string, ReturnType<typeof ClaimSchema.parse>>();
+  const currentClaims = new Map<string, { object: ReturnType<typeof ClaimSchema.parse>; body: string }>();
   for (const input of currentClaimsInput) {
-    const claim = ClaimSchema.parse(input);
+    const snapshot = parseClaimMarkdownSnapshot(input);
+    const claim = snapshot.object;
     PortableFileIdentifierSchema.parse(claim.id);
     if (currentClaims.has(claim.id)) throw new Error(`duplicate current Claim ${claim.id}`);
-    currentClaims.set(claim.id, claim);
+    currentClaims.set(claim.id, snapshot);
   }
 
   const expectedClaimIds = Object.keys(candidate.claimVersions).sort();
@@ -67,15 +103,16 @@ export function validateInitialBaselineApprovalRequest(
     throw new Error("current Claims must exactly match the candidate Claim binding set");
   }
   for (const approval of request.claimApprovals) {
-    const claim = currentClaims.get(approval.claimId);
-    if (!claim) throw new Error(`current Claim ${approval.claimId} is missing`);
+    const claimSnapshot = currentClaims.get(approval.claimId);
+    if (!claimSnapshot) throw new Error(`current Claim ${approval.claimId} is missing`);
+    const claim = claimSnapshot.object;
     if (candidate.claimVersions[approval.claimId] !== approval.expectedVersion) {
       throw new Error(`stale initial baseline approval: Claim ${approval.claimId} version changed`);
     }
     if (claim.version !== approval.expectedVersion) {
       throw new Error(`stale initial baseline approval: current Claim ${approval.claimId} version changed`);
     }
-    const currentHash = hashBaselineObject(claim);
+    const currentHash = hashBaselineMarkdownObject(claimSnapshot);
     if (candidate.contentBindings.claims[approval.claimId] !== currentHash || approval.expectedClaimHash !== currentHash) {
       throw new Error(`stale initial baseline approval: Claim ${approval.claimId} hash changed`);
     }
@@ -92,14 +129,15 @@ async function readObjectBindings<T extends { id: string }>(
   schema: ZodType<T>
 ): Promise<{ ids: string[]; bindings: Record<string, string> }> {
   const directoryPath = join(root, directory);
-  const entries = await readdir(directoryPath, { withFileTypes: true }).catch(() => []);
+  const entries = await readDirectoryOrEmpty(directoryPath);
   const ids: string[] = [];
   const bindings: Record<string, string> = {};
   for (const entry of entries.filter((item) => item.isFile() && item.name.endsWith(".md"))) {
-    const object = parseMarkdownObject(await readFile(join(directoryPath, entry.name), "utf8"), schema).object;
+    const parsed = parseMarkdownObject(await readFile(join(directoryPath, entry.name), "utf8"), schema);
+    const object = parsed.object;
     if (Object.prototype.hasOwnProperty.call(bindings, object.id)) throw new Error(`duplicate object id ${object.id} in ${directory}`);
     ids.push(object.id);
-    bindings[object.id] = hashBaselineObject(object);
+    bindings[object.id] = hashBaselineMarkdownObject(parsed);
   }
   return { ids: ids.sort(), bindings };
 }
@@ -112,23 +150,24 @@ export async function buildBaselineCandidate(input: {
   const manifest = parseManifest(await readFile(join(input.projectRoot, "research-project.yaml"), "utf8"));
   const id = assertSafeObjectId(input.candidateId ?? `candidate_${manifest.id}`);
   const claimsRoot = join(input.projectRoot, "research", "claims");
-  const claimEntries = await readdir(claimsRoot, { withFileTypes: true }).catch(() => []);
+  const claimEntries = await readDirectoryOrEmpty(claimsRoot);
   const claimVersions: Record<string, number> = {};
   const claimBindings: Record<string, string> = {};
   for (const entry of claimEntries.filter((item) => item.isFile() && item.name.endsWith(".md"))) {
-    const claim = parseMarkdownObject(await readFile(join(claimsRoot, entry.name), "utf8"), ClaimSchema).object;
+    const parsed = parseMarkdownObject(await readFile(join(claimsRoot, entry.name), "utf8"), ClaimSchema);
+    const claim = parsed.object;
     PortableFileIdentifierSchema.parse(claim.id);
     if (Object.prototype.hasOwnProperty.call(claimVersions, claim.id)) throw new Error(`duplicate Claim id ${claim.id}`);
     claimVersions[claim.id] = claim.version;
-    claimBindings[claim.id] = hashBaselineObject(claim);
+    claimBindings[claim.id] = hashBaselineMarkdownObject(parsed);
   }
 
   const factsRoot = join(input.projectRoot, "extracted", "documents");
-  const documentEntries = await readdir(factsRoot, { withFileTypes: true }).catch(() => []);
+  const documentEntries = await readDirectoryOrEmpty(factsRoot);
   const factIds: string[] = [];
   const factBindings: Record<string, string> = {};
   for (const entry of documentEntries.filter((item) => item.isDirectory())) {
-    const content = await readFile(join(factsRoot, entry.name, "facts.jsonl"), "utf8").catch(() => "");
+    const content = await readTextOrEmpty(join(factsRoot, entry.name, "facts.jsonl"));
     for (const line of content.split(/\r?\n/).filter(Boolean)) {
       const fact = FactSchema.parse(JSON.parse(line));
       if (Object.prototype.hasOwnProperty.call(factBindings, fact.id)) throw new Error(`duplicate Fact id ${fact.id}`);
@@ -189,7 +228,7 @@ export async function promoteBaselineCandidate(input: {
   candidateId: string;
   now?: string;
 }): Promise<{ id: string; acceptedAt: string; manifestPath: string }> {
-  const candidateId = assertSafeObjectId(input.candidateId);
+  const candidateId = PortableFileIdentifierSchema.parse(input.candidateId);
   const candidatePath = join(input.projectRoot, ".research", "baseline-candidates", `${candidateId}.json`);
   const candidate = BaselineCandidateSchema.parse(JSON.parse(await readFile(candidatePath, "utf8")));
   if (candidate.id !== candidateId) throw new Error("baseline candidate identity does not match its path");
