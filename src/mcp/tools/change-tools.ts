@@ -5,6 +5,8 @@ import { z as z3 } from "zod/v3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   InitialBaselineApprovalRequestSchema,
+  InitialBaselineClaimApprovalSchema,
+  PortableFileIdentifierSchema,
   ResearchChangeSchema
 } from "../../domain/schemas.js";
 import { scanChanges } from "../../change/scanner.js";
@@ -16,28 +18,18 @@ import { parseMarkdownObject } from "../../storage/markdown-object.js";
 import { MarkdownObjectStore, assertSafeObjectId } from "../../storage/object-store.js";
 import { absolutePathSchema, errorResult, successResult } from "../register-tools.js";
 
-const InitialBaselineApprovalToolInputSchema = z3.object({
-  projectRoot: z3.string().min(1).refine(
-    (value) => /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\") || value.startsWith("/"),
-    "path must be absolute"
-  ),
-  candidateId: z3.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/).refine(
-    (value) => !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(value),
-    "must not use a Windows reserved device name"
-  ),
-  expectedCandidateHash: z3.string().regex(/^[0-9a-f]{64}$/i),
-  claimApprovals: z3.array(z3.object({
-    claimId: z3.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/).refine(
-      (value) => !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(value),
-      "must not use a Windows reserved device name"
-    ),
-    expectedVersion: z3.number().int().positive(),
-    expectedClaimHash: z3.string().regex(/^[0-9a-f]{64}$/i),
-    expectedEvidenceStrength: z3.enum(["insufficient", "weak", "moderate", "strong", "conflicted"])
-  }).strict()).min(1),
-  reviewer: z3.string().trim().min(1),
-  reason: z3.string().trim().min(1)
-}).strict();
+const InitialBaselineApprovalTransportEnvelopeSchema = z3.object({}).passthrough();
+
+function parseInitialBaselineApprovalToolInput(input: unknown) {
+  return z.object({
+    projectRoot: absolutePathSchema,
+    candidateId: PortableFileIdentifierSchema,
+    expectedCandidateHash: z.string().regex(/^[0-9a-f]{64}$/i),
+    claimApprovals: z.array(InitialBaselineClaimApprovalSchema).min(1),
+    reviewer: z.string().trim().min(1),
+    reason: z.string().trim().min(1)
+  }).strict().parse(input);
+}
 
 function initialBaselineApprovalSummary(result: InitialBaselineApprovalResult) {
   return {
@@ -106,22 +98,20 @@ export function registerChangeTools(server: McpServer): void {
     {
       title: "Approve initial research baseline",
       description: "Atomically activate the complete reviewed draft Claim set without changing evidence strength, accept the bound Baseline, and persist bounded audit pointers.",
-      inputSchema: InitialBaselineApprovalToolInputSchema,
+      inputSchema: InitialBaselineApprovalTransportEnvelopeSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
-    async ({ projectRoot, candidateId, expectedCandidateHash, claimApprovals, reviewer, reason }) => {
+    async (input) => {
       try {
+        const parsedInput = parseInitialBaselineApprovalToolInput(input);
+        const { projectRoot, ...approvalFields } = parsedInput;
         const projectId = parseManifest(await readFile(join(projectRoot, "research-project.yaml"), "utf8")).id;
         const request = InitialBaselineApprovalRequestSchema.parse({
           kind: "initial_baseline_approval_request",
           projectId,
-          candidateId,
-          expectedCandidateHash,
-          claimApprovals,
-          reviewer,
-          reason
+          ...approvalFields
         });
-        return successResult(initialBaselineApprovalSummary(await approveInitialBaseline({ projectRoot, candidateId, request })));
+        return successResult(initialBaselineApprovalSummary(await approveInitialBaseline({ projectRoot, candidateId: parsedInput.candidateId, request })));
       } catch (error) {
         return safeInitialBaselineApprovalError(error);
       }

@@ -1,7 +1,7 @@
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
 import { CandidateStore } from "./candidates/candidate-store.js";
 import { ClaimSchema, FactCandidateSchema, SourceDocumentSchema } from "./domain/schemas.js";
@@ -62,6 +62,19 @@ async function createInitialApprovalFixture(prefix = "research-cli-initial-appro
 }
 
 describe("local research CLI", () => {
+  it("writes a safe initial approval input error to process stderr with default IO", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const code = await runCli(["baseline", "approve-initial"]);
+
+      expect(code).toBe(1);
+      expect(stderr).toHaveBeenCalledTimes(1);
+      expect(stderr).toHaveBeenCalledWith("INITIAL_BASELINE_APPROVAL_INPUT_INVALID\n");
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   it("approves an initial baseline through one bounded idempotent command", async () => {
     const fixture = await createInitialApprovalFixture();
     const args = [

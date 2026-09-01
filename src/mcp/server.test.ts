@@ -167,7 +167,7 @@ describe("research-core MCP server", () => {
       const first = await client.callTool({ name: "research_initial_baseline_approve", arguments: request });
       const repeated = await client.callTool({ name: "research_initial_baseline_approve", arguments: request });
 
-      expect(first.isError).not.toBe(true);
+      expect(first.isError, JSON.stringify(first)).not.toBe(true);
       expect(first.structuredContent).toEqual({
         approvalId: expect.stringMatching(/^initial_baseline_[0-9a-f]{64}$/),
         candidateId: fixture.candidate.id,
@@ -188,11 +188,20 @@ describe("research-core MCP server", () => {
   });
 
   it("rejects incomplete, stale, unsafe, and recovery-blocked MCP approvals without leaking project content", async () => {
+    const invalidEnumSentinel = "INVALID_ENUM_SENTINEL_MUST_NOT_LEAK";
+    const unknownKeySentinel = "UNKNOWN_KEY_SENTINEL_MUST_NOT_LEAK";
+    const wrongTypeSentinel = "WRONG_TYPE_SENTINEL_MUST_NOT_LEAK";
     const cases = [
+      { name: "missing required field", mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ reviewer: undefined }) },
       { name: "partial", mutate: (fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ claimApprovals: fixture.claimApprovals.slice(0, 1) }) },
       { name: "stale", mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ expectedCandidateHash: "f".repeat(64) }) },
       { name: "unsafe", mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ candidateId: "../candidate" }) },
       { name: "unknown field", mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ unexpected: MCP_CLAIM_SENTINEL }) },
+      { name: "invalid evidence enum", mutate: (fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({
+        claimApprovals: [{ ...fixture.claimApprovals[0], expectedEvidenceStrength: invalidEnumSentinel }, ...fixture.claimApprovals.slice(1)]
+      }), sentinel: invalidEnumSentinel },
+      { name: "sentinel unknown field name", mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ [unknownKeySentinel]: true }), sentinel: unknownKeySentinel },
+      { name: "sentinel nested in wrong type", mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({ reviewer: [wrongTypeSentinel] }), sentinel: wrongTypeSentinel },
       { name: "existing baseline", prepare: async (fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => {
         await new BaselineStore({ root: fixture.root }).writeAccepted({
           id: "baseline_existing",
@@ -204,7 +213,7 @@ describe("research-core MCP server", () => {
       { name: "recovery", prepare: async (fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => {
         await mkdir(join(fixture.root, ".research", "initial-baseline-approvals", "journals"), { recursive: true });
         await writeFile(join(fixture.root, ".research", "initial-baseline-approvals", "journals", "unexpected.txt"), MCP_CLAIM_SENTINEL, "utf8");
-      }, mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({}) }
+      }, mutate: (_fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({}), errorCode: "INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED" }
     ];
     for (const testCase of cases) {
       const fixture = await createMcpInitialApprovalFixture();
@@ -224,7 +233,9 @@ describe("research-core MCP server", () => {
           }
         });
         expect(result.isError, testCase.name).toBe(true);
+        expect(result.content, testCase.name).toEqual([{ type: "text", text: `Error: ${testCase.errorCode ?? "INITIAL_BASELINE_APPROVAL_REJECTED"}` }]);
         expect(JSON.stringify(result), testCase.name).not.toContain(MCP_CLAIM_SENTINEL);
+        if (testCase.sentinel) expect(JSON.stringify(result), testCase.name).not.toContain(testCase.sentinel);
       } finally {
         await rm(fixture.root, { recursive: true, force: true });
       }

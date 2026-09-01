@@ -99,7 +99,10 @@ function initialBaselineApprovalFailureCode(error: unknown): string {
     : "INITIAL_BASELINE_APPROVAL_REJECTED";
 }
 
-export async function runCli(args: string[], io: CliIO = { stdout: (value) => process.stdout.write(value) }): Promise<number> {
+export async function runCli(args: string[], io: CliIO = {
+  stdout: (value) => process.stdout.write(value),
+  stderr: (value) => process.stderr.write(value)
+}): Promise<number> {
   try {
     const [command, first, second] = args;
     if (command === "init") {
