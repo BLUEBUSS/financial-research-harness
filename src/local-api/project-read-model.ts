@@ -851,6 +851,10 @@ export async function readRecentAuditEvents(projectRoot: string, limitInput: num
   });
 }
 
+export async function readReviewConsoleProjectId(projectRoot: string): Promise<string> {
+  return guarded("research-project.yaml", async () => (await readManifest(projectRoot)).id);
+}
+
 export async function readBaselineCandidateView(projectRoot: string): Promise<BaselineCandidateView> {
   return guarded(".research/baseline-candidates", async () => {
     const manifest = await readManifest(projectRoot);

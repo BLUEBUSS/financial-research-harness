@@ -13,7 +13,8 @@
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "mcp:start": "tsx src/mcp/server.ts",
-    "research": "tsx src/cli.ts"
+    "research": "tsx src/cli.ts",
+    "research:ui": "tsx src/cli.ts ui"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

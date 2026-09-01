@@ -90,6 +90,32 @@ describe("candidate state and promotion store", () => {
     }
   });
 
+  it("checks the expected promotion version and hash inside the serialized store mutation", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-promote-stale-"));
+    try {
+      await setup(root);
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const created = await store.create(candidate({ id: "candidate_promote_stale" }));
+      const reviewed = await store.review(created.id, {
+        action: "accept",
+        reviewer: "user_1",
+        reason: "Confirmed.",
+        expectedVersion: created.version,
+        expectedHash: store.hash(created)
+      });
+      const source = SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8")));
+      await expect(store.promote(created.id, {
+        sourceDocument: source,
+        expectedSubjectEntityId: "entity_example",
+        expectedVersion: reviewed.object.version,
+        expectedHash: store.hash(created)
+      })).rejects.toThrow(/stale|version|hash/i);
+      await expect(readFile(join(root, "extracted", "documents", "doc_candidate", "facts.jsonl"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("takes the project mutex outside the candidate mutex for Fact promotion", async () => {
     const root = await mkdtemp(join(tmpdir(), "candidate-store-project-lock-"));
     let release!: () => void;

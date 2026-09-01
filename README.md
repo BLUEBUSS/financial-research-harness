@@ -150,3 +150,24 @@ corepack pnpm research baseline approve-initial <project> <candidate-id> `
 MCP 对应工具为 `research_initial_baseline_approve`，使用相同的严格审批字段和有界结果。重复提交完全相同的请求是幂等的。
 
 旧的 `research_baseline_promote` 仍保留，但只适用于完整 Claim 快照已经非 draft 且 candidate 仍 fresh 的情况；它不会执行首次 Claim 激活。
+
+## 本地 Review Console API
+
+Task 5 提供受保护的本地 HTTP 适配层；React Review Console 尚未在本任务中创建。启动时必须明确选择一个项目目录，该绝对目录会固定到当前 server 进程，HTTP 请求不能切换或传入其他 `projectRoot`：
+
+```powershell
+corepack pnpm research ui <project-root> --port 43123
+```
+
+也可使用 `corepack pnpm research:ui <project-root> --port 43123`。启动成功只输出 `127.0.0.1` URL，不输出 session token。按 `Ctrl+C` 停止；server 会关闭监听器。端口可设为 `0` 供自动化测试选择临时端口，日常使用建议保持明确端口。
+
+安全边界：
+
+- 只监听 IPv4 `127.0.0.1`，不监听 `0.0.0.0`、LAN 或 IPv6；
+- 启动时严格解析项目 manifest，之后所有 route 都只访问这个固定项目；
+- 每个进程生成一个仅驻留内存的 256-bit session token，经同源、`no-store`、禁止嵌入的 HTML meta 交付，不进入 URL、项目文件、JSON 响应或日志；
+- mutation 同时要求 exact loopback `Host`、exact same-origin `Origin`、允许的 `Sec-Fetch-Site`、session header、`application/json` 和不超过 256 KiB 的严格 body；
+- 不开放 CORS 或跨域 `OPTIONS`；stale、domain rejection、integrity/recovery 使用固定有界错误，不回显 parser/source 原文；
+- review、Fact promotion 和 initial Baseline approval 均调用现有 domain service，不允许浏览器直接写研究文件。
+
+当前 API surface：`GET /api/project`、`/api/candidates`、`/api/candidates/:id`、`/api/baseline-candidate`、`/api/audit/recent`，以及对应的 candidate review/promote 与 initial Baseline approval POST route。

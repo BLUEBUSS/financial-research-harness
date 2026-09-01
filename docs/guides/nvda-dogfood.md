@@ -87,6 +87,18 @@ Calibration 期间新的 XBRL parser 使用 `xbrl-v2`：context scope、dimensio
 
 该校准只解决候选去重与可审计性，不代表真实候选已被 review，也不改变 live pending 状态。
 
+## 启动与停止本地 Review API
+
+Review API 固定一个用户选择的公司项目，并只监听本机回环地址：
+
+```powershell
+corepack pnpm research ui <project-root> --port 43123
+```
+
+启动输出只有本地 URL；使用 `Ctrl+C` 停止。不要用反向代理将该端口暴露到 LAN 或公网，也不要把 HTML meta 中的临时 session token 复制到日志、URL 或项目文件。该 token 仅供同源 Review Console mutation 使用，server 重启后失效。
+
+Task 5 只提供 bounded reads 与 guarded mutations。前端尚未创建时，根页面只显示 API ready 占位状态；真实 NVDA 人工评测须等后续 Review Console 页面完成后进行。API 普通响应不会返回 source body、完整 parser artifact、环境变量或绝对项目路径。
+
 ## 评估重点
 
 - Claim 级引用是否能回到原始文件和 locator；

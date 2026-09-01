@@ -1,6 +1,6 @@
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
 import { CandidateStore } from "./candidates/candidate-store.js";
@@ -84,6 +84,37 @@ function initialApprovalRequest(fixture: Awaited<ReturnType<typeof createInitial
 }
 
 describe("local research CLI", () => {
+  it("starts the guarded Review Console API without logging its session token", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-cli-ui-"));
+    try {
+      await initializeProject({
+        root,
+        id: "project_ui",
+        name: "UI Research",
+        primaryEntity: { id: "entity_ui", type: "company", name: "UI", aliases: [], identifiers: { ticker: "UI" } }
+      });
+      const output: string[] = [];
+      const calls: unknown[] = [];
+      const code = await runCli(["ui", root, "--port", "0"], {
+        stdout: (value) => output.push(value),
+        launchLocalApi: async (input) => {
+          calls.push(input);
+          return {
+            url: "http://127.0.0.1:43123",
+            address: { address: "127.0.0.1", family: "IPv4", port: 43123 },
+            close: async () => undefined
+          };
+        }
+      });
+      expect(code).toBe(0);
+      expect(calls).toEqual([{ projectRoot: resolve(root), port: 0 }]);
+      expect(JSON.parse(output.join(""))).toEqual({ status: "listening", url: "http://127.0.0.1:43123" });
+      expect(output.join("")).not.toMatch(/[0-9a-f]{64}/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("writes a safe initial approval input error to process stderr with default IO", async () => {
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {

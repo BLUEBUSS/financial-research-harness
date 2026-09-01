@@ -1,0 +1,539 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { resolve } from "node:path";
+import { z } from "zod";
+import { CandidateStore } from "../candidates/candidate-store.js";
+import {
+  CandidateReviewActionSchema,
+  InitialBaselineClaimApprovalSchema,
+  PortableFileIdentifierSchema,
+  SourceDocumentSchema
+} from "../domain/schemas.js";
+import { approveInitialBaseline } from "../project/initial-baseline-approval.js";
+import {
+  assembleInitialBaselineApprovalSummary,
+} from "../project/initial-baseline-approval-adapter.js";
+import { readBoundedProjectText } from "../storage/bounded-file.js";
+import {
+  listCandidateSummaries,
+  readBaselineCandidateView,
+  readCandidateDetail,
+  readProjectOverview,
+  readRecentAuditEvents,
+  readReviewConsoleProjectId,
+  ReviewConsoleReadError
+} from "./project-read-model.js";
+
+const MAX_JSON_BODY_BYTES = 256 * 1024;
+const DEFAULT_PORT = 43123;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
+const boundedReviewer = z.string().trim().min(1).max(128);
+const boundedReason = z.string().trim().min(1).max(2_000);
+const replacement = z.object({
+  subjectEntityId: z.string().min(1).max(128).optional(),
+  predicate: z.string().min(1).max(2_000).optional(),
+  value: z.string().min(1).max(2_000).optional(),
+  unit: z.string().min(1).max(2_000).optional(),
+  period: z.string().min(1).max(2_000).optional(),
+  excerpt: z.string().min(1).max(600).optional()
+}).strict().refine((value) => Object.keys(value).length > 0, "replacement must not be empty");
+const reviewCommon = {
+  reviewer: boundedReviewer,
+  reason: boundedReason,
+  expectedVersion: z.number().int().positive(),
+  expectedHash: sha256
+};
+const ReviewRequestSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("accept"), ...reviewCommon }).strict(),
+  z.object({ action: z.literal("reject"), ...reviewCommon }).strict(),
+  z.object({ action: z.literal("defer"), ...reviewCommon }).strict(),
+  z.object({ action: z.literal("modify"), ...reviewCommon, replacement }).strict()
+]);
+const PromoteRequestSchema = z.object({ expectedVersion: z.number().int().positive(), expectedHash: sha256 }).strict();
+const InitialApprovalBodySchema = z.object({
+  expectedCandidateHash: sha256,
+  claimApprovals: z.array(InitialBaselineClaimApprovalSchema).min(1).max(100),
+  reviewer: boundedReviewer,
+  reason: boundedReason
+}).strict().superRefine((value, context) => {
+  if (new Set(value.claimApprovals.map((approval) => approval.claimId)).size !== value.claimApprovals.length) {
+    context.addIssue({ code: "custom", path: ["claimApprovals"], message: "duplicate Claim approvals" });
+  }
+});
+
+type ApiErrorCode =
+  | "INVALID_INPUT"
+  | "SESSION_REQUIRED"
+  | "SESSION_INVALID"
+  | "ORIGIN_FORBIDDEN"
+  | "METHOD_NOT_ALLOWED"
+  | "NOT_FOUND"
+  | "STALE_STATE"
+  | "PAYLOAD_TOO_LARGE"
+  | "UNSUPPORTED_MEDIA_TYPE"
+  | "DOMAIN_REJECTED"
+  | "REQUEST_TIMEOUT"
+  | "RECOVERY_REQUIRED"
+  | "INTEGRITY_CHECK_FAILED"
+  | "INTERNAL_ERROR";
+
+class ApiProblem extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: ApiErrorCode,
+    readonly safeMessage: string,
+    readonly action?: "refresh" | "recover",
+    readonly pointer?: string
+  ) {
+    super(safeMessage);
+    this.name = "ApiProblem";
+  }
+}
+
+export interface LocalResearchApiAddress {
+  address: "127.0.0.1";
+  family: string;
+  port: number;
+}
+
+export interface LocalResearchApiHandle {
+  url: string;
+  address: LocalResearchApiAddress;
+  close: () => Promise<void>;
+}
+
+export interface StartLocalResearchApiInput {
+  projectRoot: string;
+  port?: number;
+  requestTimeoutMs?: number;
+  allowTrustedNoOriginMutations?: boolean;
+  /** Tests only. Production callers must let the server generate this in memory. */
+  testOnlySessionToken?: string;
+}
+
+function headerValues(request: IncomingMessage, name: string): string[] {
+  const values: string[] = [];
+  for (let index = 0; index < request.rawHeaders.length; index += 2) {
+    if (request.rawHeaders[index]?.toLowerCase() === name.toLowerCase()) values.push(request.rawHeaders[index + 1] ?? "");
+  }
+  return values;
+}
+
+function exactSingleHeader(request: IncomingMessage, name: string): string | undefined {
+  const values = headerValues(request, name);
+  if (values.length > 1) throw new ApiProblem(400, "INVALID_INPUT", "Request headers are invalid.");
+  return values[0];
+}
+
+function securityHeaders(contentType: string): Record<string, string> {
+  return {
+    "Cache-Control": "no-store",
+    "Content-Type": contentType,
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY"
+  };
+}
+
+function send(response: ServerResponse, status: number, contentType: string, body: string): void {
+  if (response.headersSent || response.destroyed) return;
+  response.writeHead(status, {
+    ...securityHeaders(contentType),
+    ...(status === 408 || status === 413 ? { Connection: "close" } : {})
+  });
+  response.end(body);
+}
+
+function sendJson(response: ServerResponse, status: number, value: unknown): void {
+  send(response, status, "application/json; charset=utf-8", `${JSON.stringify(value)}\n`);
+}
+
+function sendProblem(response: ServerResponse, problem: ApiProblem): void {
+  sendJson(response, problem.status, {
+    error: {
+      code: problem.code,
+      message: problem.safeMessage,
+      ...(problem.action ? { action: problem.action } : {}),
+      ...(problem.pointer ? { pointer: problem.pointer } : {})
+    }
+  });
+}
+
+function readProblem(error: ReviewConsoleReadError): ApiProblem {
+  switch (error.code) {
+    case "INVALID_INPUT": return new ApiProblem(400, "INVALID_INPUT", "Request input is invalid.");
+    case "NOT_FOUND": return new ApiProblem(404, "NOT_FOUND", "Requested research object was not found.");
+    case "RECOVERY_REQUIRED": return new ApiProblem(503, "RECOVERY_REQUIRED", "Stored research state requires recovery.", "recover", error.pointer);
+    case "INVALID_PROJECT_STATE":
+    case "INTEGRITY_CHECK_FAILED":
+    case "POINTER_ESCAPE": return new ApiProblem(503, "INTEGRITY_CHECK_FAILED", "Stored research state failed integrity checks.", "recover", error.pointer);
+    default: return new ApiProblem(503, "RECOVERY_REQUIRED", "Stored research state is unavailable for safe use.", "recover", error.pointer);
+  }
+}
+
+function errorCode(error: unknown): string {
+  return typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+}
+
+function domainProblem(error: unknown): ApiProblem {
+  const code = errorCode(error);
+  if (code === "PROJECT_STATE_RECOVERY_REQUIRED" || code === "PROJECT_STATE_PARSE_FAILED") {
+    const rawPointer = typeof error === "object" && error !== null && "path" in error && typeof error.path === "string" ? error.path : undefined;
+    const pointer = rawPointer && !/^(?:[A-Za-z]:[\\/]|[\\/])/.test(rawPointer) && !rawPointer.split(/[\\/]/).includes("..") ? rawPointer.replaceAll("\\", "/") : undefined;
+    return new ApiProblem(503, "RECOVERY_REQUIRED", "Stored research state requires recovery.", "recover", pointer);
+  }
+  return new ApiProblem(422, "DOMAIN_REJECTED", "The research domain rejected this mutation.");
+}
+
+function sessionMatches(presented: string, expectedDigest: Buffer): boolean {
+  const presentedDigest = createHash("sha256").update(presented, "utf8").digest();
+  return timingSafeEqual(presentedDigest, expectedDigest);
+}
+
+function assertHost(request: IncomingMessage, authority: string): void {
+  const host = exactSingleHeader(request, "host");
+  if (host !== authority) throw new ApiProblem(403, "ORIGIN_FORBIDDEN", "Request authority is not allowed.");
+}
+
+function assertGetOrigin(request: IncomingMessage, origin: string): void {
+  const supplied = exactSingleHeader(request, "origin");
+  if (supplied !== undefined && supplied !== origin) throw new ApiProblem(403, "ORIGIN_FORBIDDEN", "Request origin is not allowed.");
+}
+
+function assertMutationBoundary(request: IncomingMessage, input: {
+  origin: string;
+  expectedSessionDigest: Buffer;
+  allowTrustedNoOriginMutations: boolean;
+}): void {
+  const suppliedOrigin = exactSingleHeader(request, "origin");
+  if (suppliedOrigin === undefined) {
+    if (!input.allowTrustedNoOriginMutations) throw new ApiProblem(403, "ORIGIN_FORBIDDEN", "Mutation origin is required.");
+  } else if (suppliedOrigin !== input.origin) {
+    throw new ApiProblem(403, "ORIGIN_FORBIDDEN", "Mutation origin is not allowed.");
+  }
+  const fetchSite = exactSingleHeader(request, "sec-fetch-site");
+  if (fetchSite !== undefined && fetchSite !== "same-origin" && fetchSite !== "same-site") {
+    throw new ApiProblem(403, "ORIGIN_FORBIDDEN", "Cross-site mutations are not allowed.");
+  }
+  const session = exactSingleHeader(request, "x-research-session");
+  if (!session) throw new ApiProblem(401, "SESSION_REQUIRED", "Research session is required.");
+  if (!sessionMatches(session, input.expectedSessionDigest)) throw new ApiProblem(403, "SESSION_INVALID", "Research session is invalid.");
+}
+
+function parseRawPath(request: IncomingMessage): { rawPath: string; url: URL } {
+  const raw = request.url ?? "/";
+  if (raw.length > 8_192 || /[\u0000-\u001f\u007f]/.test(raw)) throw new ApiProblem(400, "INVALID_INPUT", "Request target is invalid.");
+  const url = new URL(raw, "http://127.0.0.1");
+  return { rawPath: raw.split("?", 1)[0]!, url };
+}
+
+function exactQuery(url: URL, allowed: readonly string[]): Record<string, string> {
+  const result: Record<string, string> = {};
+  const allowedSet = new Set(allowed);
+  for (const [name, value] of url.searchParams) {
+    if (!allowedSet.has(name) || Object.prototype.hasOwnProperty.call(result, name)) throw new ApiProblem(400, "INVALID_INPUT", "Query parameters are invalid.");
+    result[name] = value;
+  }
+  return result;
+}
+
+function candidateIdFromSegment(rawSegment: string): string {
+  if (!rawSegment || rawSegment.includes("%")) throw new ApiProblem(400, "INVALID_INPUT", "Candidate identifier is invalid.");
+  try {
+    return PortableFileIdentifierSchema.max(128).parse(decodeURIComponent(rawSegment));
+  } catch {
+    throw new ApiProblem(400, "INVALID_INPUT", "Candidate identifier is invalid.");
+  }
+}
+
+async function readJsonBody(request: IncomingMessage, timeoutMs: number): Promise<unknown> {
+  const contentType = exactSingleHeader(request, "content-type");
+  if (!contentType || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(contentType)) {
+    throw new ApiProblem(415, "UNSUPPORTED_MEDIA_TYPE", "Mutation requests require application/json.");
+  }
+  const contentLength = exactSingleHeader(request, "content-length");
+  if (contentLength !== undefined) {
+    if (!/^\d+$/.test(contentLength)) throw new ApiProblem(400, "INVALID_INPUT", "Content length is invalid.");
+    if (Number(contentLength) > MAX_JSON_BODY_BYTES) throw new ApiProblem(413, "PAYLOAD_TOO_LARGE", "Request body exceeds the allowed size.");
+  }
+  return new Promise((resolveBody, rejectBody) => {
+    let settled = false;
+    let total = 0;
+    const chunks: Buffer[] = [];
+    const finish = (operation: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      operation();
+    };
+    const timer = setTimeout(() => finish(() => rejectBody(new ApiProblem(408, "REQUEST_TIMEOUT", "Request body timed out."))), timeoutMs);
+    request.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      const bytes = Buffer.from(chunk);
+      total += bytes.length;
+      if (total > MAX_JSON_BODY_BYTES) {
+        request.resume();
+        finish(() => rejectBody(new ApiProblem(413, "PAYLOAD_TOO_LARGE", "Request body exceeds the allowed size.")));
+        return;
+      }
+      chunks.push(bytes);
+    });
+    request.on("end", () => finish(() => {
+      try {
+        resolveBody(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch {
+        rejectBody(new ApiProblem(400, "INVALID_INPUT", "JSON body is invalid."));
+      }
+    }));
+    request.on("aborted", () => finish(() => rejectBody(new ApiProblem(400, "INVALID_INPUT", "Request was aborted."))));
+    request.on("error", () => finish(() => rejectBody(new ApiProblem(400, "INVALID_INPUT", "Request stream failed."))));
+  });
+}
+
+function assertNoQuery(url: URL): void {
+  if ([...url.searchParams].length > 0) throw new ApiProblem(400, "INVALID_INPUT", "Query parameters are invalid.");
+}
+
+async function diagnoseCandidate(projectRoot: string, id: string): Promise<ReturnType<typeof readCandidateDetail>> {
+  try {
+    return await readCandidateDetail(projectRoot, id);
+  } catch (error) {
+    if (error instanceof ReviewConsoleReadError) throw readProblem(error);
+    throw new ApiProblem(503, "INTEGRITY_CHECK_FAILED", "Stored research state failed integrity checks.", "recover");
+  }
+}
+
+export async function startLocalResearchApi(input: StartLocalResearchApiInput): Promise<LocalResearchApiHandle> {
+  const requestedRoot = resolve(input.projectRoot);
+  const projectRoot = await realpath(requestedRoot);
+  let projectId: string;
+  try {
+    projectId = await readReviewConsoleProjectId(projectRoot);
+  } catch {
+    throw new Error("LOCAL_API_PROJECT_INVALID");
+  }
+  const port = z.number().int().min(0).max(65_535).parse(input.port ?? DEFAULT_PORT);
+  const requestTimeoutMs = z.number().int().min(100).max(120_000).parse(input.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+  const sessionToken = input.testOnlySessionToken === undefined ? randomBytes(32).toString("hex") : sha256.parse(input.testOnlySessionToken);
+  const expectedSessionDigest = createHash("sha256").update(sessionToken, "utf8").digest();
+  const allowTrustedNoOriginMutations = input.allowTrustedNoOriginMutations === true;
+  let authority = "";
+  let origin = "";
+
+  const server = createServer(async (request, response) => {
+    try {
+      assertHost(request, authority);
+      const { rawPath, url } = parseRawPath(request);
+      const method = request.method ?? "GET";
+      if (method === "OPTIONS") throw new ApiProblem(405, "METHOD_NOT_ALLOWED", "Method is not allowed.");
+      if (method === "GET") assertGetOrigin(request, origin);
+      else if (method === "POST") assertMutationBoundary(request, { origin, expectedSessionDigest, allowTrustedNoOriginMutations });
+      else throw new ApiProblem(405, "METHOD_NOT_ALLOWED", "Method is not allowed.");
+
+      if (method === "GET" && rawPath === "/") {
+        assertNoQuery(url);
+        const html = `<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="research-session" content="${sessionToken}"><title>Financial Research Review Console</title></head><body><main><h1>Financial Research Review Console</h1><p>The local API is ready.</p></main></body></html>\n`;
+        send(response, 200, "text/html; charset=utf-8", html);
+        return;
+      }
+      if (method === "GET" && rawPath === "/api/project") {
+        assertNoQuery(url);
+        sendJson(response, 200, await readProjectOverview(projectRoot));
+        return;
+      }
+      if (method === "GET" && rawPath === "/api/candidates") {
+        const query = exactQuery(url, ["status", "promoted", "limit", "cursor"]);
+        const filter = {
+          ...(query.status !== undefined ? { status: query.status } : {}),
+          ...(query.promoted !== undefined ? query.promoted === "true" ? { promoted: true } : query.promoted === "false" ? { promoted: false } : { promoted: query.promoted } : {}),
+          ...(query.limit !== undefined && /^\d+$/.test(query.limit) ? { limit: Number(query.limit) } : query.limit !== undefined ? { limit: query.limit } : {}),
+          ...(query.cursor !== undefined ? { cursor: query.cursor } : {})
+        };
+        sendJson(response, 200, await listCandidateSummaries(projectRoot, filter));
+        return;
+      }
+      if (method === "GET" && rawPath === "/api/baseline-candidate") {
+        assertNoQuery(url);
+        sendJson(response, 200, await readBaselineCandidateView(projectRoot));
+        return;
+      }
+      if (method === "GET" && rawPath === "/api/audit/recent") {
+        const query = exactQuery(url, ["limit"]);
+        const limit = query.limit === undefined ? 20 : /^\d+$/.test(query.limit) ? Number(query.limit) : Number.NaN;
+        sendJson(response, 200, await readRecentAuditEvents(projectRoot, limit));
+        return;
+      }
+      const candidateDetailMatch = /^\/api\/candidates\/([^/]+)$/.exec(rawPath);
+      if (method === "GET" && candidateDetailMatch) {
+        assertNoQuery(url);
+        sendJson(response, 200, await readCandidateDetail(projectRoot, candidateIdFromSegment(candidateDetailMatch[1]!)));
+        return;
+      }
+      const reviewMatch = /^\/api\/candidates\/([^/]+)\/review$/.exec(rawPath);
+      if (method === "POST" && reviewMatch) {
+        assertNoQuery(url);
+        const id = candidateIdFromSegment(reviewMatch[1]!);
+        const body = ReviewRequestSchema.parse(await readJsonBody(request, requestTimeoutMs));
+        const before = await diagnoseCandidate(projectRoot, id);
+        if (before.version !== body.expectedVersion || before.currentHash !== body.expectedHash) {
+          throw new ApiProblem(409, "STALE_STATE", "Candidate state changed; refresh before retrying.", "refresh");
+        }
+        const store = new CandidateStore({ root: projectRoot, projectId });
+        try {
+          const reviewed = await store.review(id, {
+            action: CandidateReviewActionSchema.parse(body.action),
+            reviewer: body.reviewer,
+            reason: body.reason,
+            expectedVersion: body.expectedVersion,
+            expectedHash: body.expectedHash,
+            ...(body.action === "modify" ? { replacement: body.replacement } : {})
+          });
+          sendJson(response, 200, {
+            id: reviewed.object.id,
+            status: reviewed.object.status,
+            version: reviewed.object.version,
+            currentHash: store.hash(reviewed.object),
+            auditId: reviewed.event.id
+          });
+          return;
+        } catch (error) {
+          const current = await diagnoseCandidate(projectRoot, id);
+          if (current.version !== body.expectedVersion || current.currentHash !== body.expectedHash) {
+            throw new ApiProblem(409, "STALE_STATE", "Candidate state changed; refresh before retrying.", "refresh");
+          }
+          throw domainProblem(error);
+        }
+      }
+      const promoteMatch = /^\/api\/candidates\/([^/]+)\/promote$/.exec(rawPath);
+      if (method === "POST" && promoteMatch) {
+        assertNoQuery(url);
+        const id = candidateIdFromSegment(promoteMatch[1]!);
+        const body = PromoteRequestSchema.parse(await readJsonBody(request, requestTimeoutMs));
+        const detail = await diagnoseCandidate(projectRoot, id);
+        if (detail.version !== body.expectedVersion || detail.currentHash !== body.expectedHash) {
+          throw new ApiProblem(409, "STALE_STATE", "Candidate state changed; refresh before retrying.", "refresh");
+        }
+        let sourceDocument;
+        try {
+          sourceDocument = SourceDocumentSchema.strict().parse(JSON.parse(await readBoundedProjectText({ projectRoot, pointer: detail.source.pointer, maxBytes: 16 * 1024 * 1024 })));
+        } catch (error) {
+          if (error instanceof ReviewConsoleReadError) throw readProblem(error);
+          throw new ApiProblem(503, "INTEGRITY_CHECK_FAILED", "Stored research state failed integrity checks.", "recover", detail.source.pointer);
+        }
+        const store = new CandidateStore({ root: projectRoot, projectId });
+        try {
+          const fact = await store.promote(id, {
+            sourceDocument,
+            expectedSubjectEntityId: detail.subjectEntityId ?? "",
+            expectedVersion: body.expectedVersion,
+            expectedHash: body.expectedHash
+          });
+          sendJson(response, 200, {
+            id: fact.id,
+            subjectEntityId: fact.subjectEntityId,
+            predicate: fact.predicate,
+            value: fact.value,
+            ...(fact.unit ? { unit: fact.unit } : {}),
+            ...(fact.period ? { period: fact.period } : {}),
+            sourceDocumentId: fact.sourceDocumentId,
+            pointer: `extracted/documents/${PortableFileIdentifierSchema.parse(fact.sourceDocumentId)}/facts.jsonl`
+          });
+          return;
+        } catch (error) {
+          const current = await diagnoseCandidate(projectRoot, id);
+          if (current.version !== body.expectedVersion || current.currentHash !== body.expectedHash) {
+            throw new ApiProblem(409, "STALE_STATE", "Candidate state changed; refresh before retrying.", "refresh");
+          }
+          throw domainProblem(error);
+        }
+      }
+      const approvalMatch = /^\/api\/baseline-candidate\/([^/]+)\/approve-initial$/.exec(rawPath);
+      if (method === "POST" && approvalMatch) {
+        assertNoQuery(url);
+        const candidateId = candidateIdFromSegment(approvalMatch[1]!);
+        const body = InitialApprovalBodySchema.parse(await readJsonBody(request, requestTimeoutMs));
+        let current: Awaited<ReturnType<typeof readBaselineCandidateView>> | undefined;
+        let preflightReadError: ReviewConsoleReadError | undefined;
+        try {
+          current = await readBaselineCandidateView(projectRoot);
+        } catch (error) {
+          if (!(error instanceof ReviewConsoleReadError)) throw error;
+          preflightReadError = error;
+        }
+        if (current) {
+          if (current.state === "none" || current.candidate.id !== candidateId) throw new ApiProblem(404, "NOT_FOUND", "Baseline candidate was not found.");
+          if (current.candidate.candidateHash !== body.expectedCandidateHash) throw new ApiProblem(409, "STALE_STATE", "Baseline candidate changed; refresh before retrying.", "refresh");
+          if (current.state === "candidate") {
+            const bindingById = new Map(current.claimBindings.map((binding) => [binding.claimId, binding]));
+            if (body.claimApprovals.some((approval) => bindingById.get(approval.claimId)?.currentVersion !== approval.expectedVersion
+              || bindingById.get(approval.claimId)?.evidenceStrength !== approval.expectedEvidenceStrength)) {
+              throw new ApiProblem(409, "STALE_STATE", "Claim state changed; refresh before retrying.", "refresh");
+            }
+          }
+        }
+        try {
+          const result = await approveInitialBaseline({
+            projectRoot,
+            candidateId,
+            request: {
+              kind: "initial_baseline_approval_request",
+              projectId,
+              candidateId,
+              expectedCandidateHash: body.expectedCandidateHash,
+              claimApprovals: body.claimApprovals,
+              reviewer: body.reviewer,
+              reason: body.reason
+            }
+          });
+          const summary = assembleInitialBaselineApprovalSummary(projectRoot, result);
+          const { approvalId, ...boundedSummary } = summary;
+          sendJson(response, 200, { ...boundedSummary, auditId: approvalId });
+          return;
+        } catch (error) {
+          if (preflightReadError) throw readProblem(preflightReadError);
+          throw domainProblem(error);
+        }
+      }
+      throw new ApiProblem(404, "NOT_FOUND", "API route was not found.");
+    } catch (error) {
+      if (error instanceof ApiProblem) sendProblem(response, error);
+      else if (error instanceof ReviewConsoleReadError) sendProblem(response, readProblem(error));
+      else if (error instanceof z.ZodError || error instanceof SyntaxError) sendProblem(response, new ApiProblem(400, "INVALID_INPUT", "Request input is invalid."));
+      else sendProblem(response, new ApiProblem(500, "INTERNAL_ERROR", "The local research API could not complete the request."));
+    }
+  });
+  server.maxHeadersCount = 64;
+  server.requestTimeout = requestTimeoutMs;
+  server.headersTimeout = Math.max(requestTimeoutMs, 1_000);
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    const onError = (error: Error) => rejectListen(error);
+    server.once("error", onError);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", onError);
+      resolveListen();
+    });
+  });
+  const bound = server.address() as AddressInfo;
+  authority = `127.0.0.1:${bound.port}`;
+  origin = `http://${authority}`;
+  let closing: Promise<void> | undefined;
+  const close = () => {
+    if (closing) return closing;
+    if (!server.listening) return Promise.resolve();
+    closing = new Promise<void>((resolveClose, rejectClose) => {
+      server.close((error) => error ? rejectClose(error) : resolveClose());
+      server.closeIdleConnections?.();
+    });
+    return closing;
+  };
+  return {
+    url: origin,
+    address: { address: "127.0.0.1", family: bound.family, port: bound.port },
+    close
+  };
+}

@@ -29,11 +29,14 @@ import {
   readInitialBaselineApprovalProjectId
 } from "./project/initial-baseline-approval-adapter.js";
 import { z } from "zod";
+import { launchLocalResearchApi } from "./local-api/entry.js";
+import type { LocalResearchApiHandle } from "./local-api/server.js";
 
 export interface CliIO {
   stdout: (value: string) => void;
   stderr?: (value: string) => void;
   fetcher?: typeof fetch;
+  launchLocalApi?: (input: { projectRoot: string; port: number }) => Promise<LocalResearchApiHandle>;
 }
 
 export function isCliEntry(argvPath: string, moduleUrl: string): boolean {
@@ -86,6 +89,20 @@ export async function runCli(args: string[], io: CliIO = {
 }): Promise<number> {
   try {
     const [command, first, second] = args;
+    if (command === "ui") {
+      if (!first) throw new Error("usage: ui <project> [--port <n>]");
+      const extras = args.slice(2);
+      let port = 43123;
+      if (extras.length > 0) {
+        if (extras.length !== 2 || extras[0] !== "--port" || !/^\d+$/.test(extras[1] ?? "")) throw new Error("usage: ui <project> [--port <n>]");
+        port = Number(extras[1]);
+      }
+      if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error("port must be between 0 and 65535");
+      const launch = io.launchLocalApi ?? ((value: { projectRoot: string; port: number }) => launchLocalResearchApi(value));
+      const handle = await launch({ projectRoot: resolve(first), port });
+      write(io, { status: "listening", url: handle.url });
+      return 0;
+    }
     if (command === "init") {
       if (!first) throw new Error("missing project path");
       const symbol = requiredOption(args, "--symbol");

@@ -39,6 +39,8 @@ export interface CandidateReviewInput {
 export interface CandidatePromotionInput {
   sourceDocument: SourceDocument;
   expectedSubjectEntityId: string;
+  expectedVersion?: number;
+  expectedHash?: string;
 }
 
 export interface CandidateLifecycleSummary {
@@ -345,6 +347,14 @@ export class CandidateStore {
       const state = await readStateUnlocked(this.input.root, this.input.projectId);
       const candidate = state.candidates.find((item) => item.id === id);
       if (!candidate) throw new Error(`candidate not found: ${id}`);
+      if (input?.expectedVersion !== undefined || input?.expectedHash !== undefined) {
+        if (!input || !Number.isInteger(input.expectedVersion) || !/^[0-9a-f]{64}$/i.test(input.expectedHash ?? "")) {
+          throw new Error("expected candidate version and hash must be supplied together");
+        }
+        if (candidate.version !== input.expectedVersion || this.hash(candidate) !== input.expectedHash) {
+          throw new Error("stale candidate version or hash");
+        }
+      }
       if (candidate.status !== "accepted" && candidate.status !== "modified") throw new Error("candidate requires accepted or modified review before promotion");
       if (candidate.riskTier === "low") throw new Error("low-risk metadata candidates do not become Facts");
       if (candidate.promotedFactId) throw new Error(`candidate already promoted: ${candidate.promotedFactId}`);
