@@ -1,24 +1,59 @@
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { ZodType } from "zod";
 import { stringify } from "yaml";
-import { ClaimSchema, FactSchema, RelationshipSchema, WatchpointSchema } from "../domain/schemas.js";
+import {
+  BaselineCandidateSchema,
+  BaselineCandidateSnapshotSchema,
+  ClaimSchema,
+  FactSchema,
+  InitialBaselineApprovalRequestSchema,
+  RelationshipSchema,
+  WatchpointSchema,
+  type BaselineCandidate,
+  type InitialBaselineApprovalRequest
+} from "../domain/schemas.js";
+import { canonicalJson } from "../change/assessment-hash.js";
 import { parseMarkdownObject } from "../storage/markdown-object.js";
 import { assertSafeObjectId } from "../storage/object-store.js";
 import { BaselineStore } from "../storage/baseline-store.js";
 import { parseManifest } from "./manifest.js";
 
-export interface BaselineCandidate {
-  id: string;
-  projectId: string;
-  status: "candidate";
-  builtAt: string;
-  claimVersions: Record<string, number>;
-  factIds: string[];
-  relationshipIds: string[];
-  watchpointIds: string[];
-  candidatePath: string;
+export function hashBaselineCandidate(candidate: unknown): string {
+  if (!candidate || typeof candidate !== "object") throw new Error("baseline candidate must be an object");
+  const { candidateHash: _candidateHash, ...snapshot } = candidate as Record<string, unknown>;
+  const validated = BaselineCandidateSnapshotSchema.parse(snapshot);
+  return createHash("sha256").update(canonicalJson(validated), "utf8").digest("hex");
+}
+
+export function validateInitialBaselineApprovalRequest(
+  candidateInput: unknown,
+  requestInput: unknown
+): InitialBaselineApprovalRequest {
+  const candidate = BaselineCandidateSchema.parse(candidateInput);
+  if (candidate.candidateHash !== hashBaselineCandidate(candidate)) {
+    throw new Error("baseline candidate hash does not match its canonical snapshot");
+  }
+  const request = InitialBaselineApprovalRequestSchema.parse(requestInput);
+  if (request.projectId !== candidate.projectId || request.candidateId !== candidate.id) {
+    throw new Error("initial baseline approval does not match the candidate identity");
+  }
+  if (request.expectedCandidateHash !== candidate.candidateHash) {
+    throw new Error("stale initial baseline approval: candidate hash changed");
+  }
+
+  const expectedClaimIds = Object.keys(candidate.claimVersions).sort();
+  const approvalClaimIds = request.claimApprovals.map((approval) => approval.claimId).sort();
+  if (canonicalJson(approvalClaimIds) !== canonicalJson(expectedClaimIds)) {
+    throw new Error("initial baseline approval must cover the complete candidate Claim set");
+  }
+  for (const approval of request.claimApprovals) {
+    if (candidate.claimVersions[approval.claimId] !== approval.expectedVersion) {
+      throw new Error(`stale initial baseline approval: Claim ${approval.claimId} version changed`);
+    }
+  }
+  return request;
 }
 
 async function readObjectIds<T extends { id: string }>(root: string, directory: string, schema: ZodType<T>): Promise<string[]> {
@@ -54,11 +89,11 @@ export async function buildBaselineCandidate(input: {
     for (const line of content.split(/\r?\n/).filter(Boolean)) factIds.push(FactSchema.parse(JSON.parse(line)).id);
   }
 
-  const candidatePath = join(".research", "baseline-candidates", `${id}.json`);
+  const candidatePath = `.research/baseline-candidates/${id}.json`;
   const absoluteCandidatePath = join(input.projectRoot, candidatePath);
   await mkdir(join(input.projectRoot, ".research", "baseline-candidates"), { recursive: true });
   await mkdir(join(input.projectRoot, "research", "baseline-candidates"), { recursive: true });
-  const candidate: BaselineCandidate = {
+  const candidateSnapshot = BaselineCandidateSnapshotSchema.parse({
     id,
     projectId: manifest.id,
     status: "candidate",
@@ -68,12 +103,17 @@ export async function buildBaselineCandidate(input: {
     relationshipIds: await readObjectIds(input.projectRoot, "research/relationships", RelationshipSchema),
     watchpointIds: await readObjectIds(input.projectRoot, "research/watchpoints", WatchpointSchema),
     candidatePath
-  };
+  });
+  const candidate = BaselineCandidateSchema.parse({
+    ...candidateSnapshot,
+    candidateHash: hashBaselineCandidate(candidateSnapshot)
+  });
   try {
-    const existing = JSON.parse(await readFile(absoluteCandidatePath, "utf8")) as BaselineCandidate;
-    const { builtAt: _existingBuiltAt, ...existingSnapshot } = existing;
-    const { builtAt: _candidateBuiltAt, ...candidateSnapshot } = candidate;
-    if (JSON.stringify(existingSnapshot) === JSON.stringify(candidateSnapshot)) return existing;
+    const existing = BaselineCandidateSchema.parse(JSON.parse(await readFile(absoluteCandidatePath, "utf8")));
+    if (existing.candidateHash !== hashBaselineCandidate(existing)) throw new Error("existing baseline candidate hash is invalid");
+    const { builtAt: _existingBuiltAt, candidateHash: _existingHash, ...existingStableSnapshot } = existing;
+    const { builtAt: _candidateBuiltAt, candidateHash: _candidateHash, ...candidateStableSnapshot } = candidate;
+    if (canonicalJson(existingStableSnapshot) === canonicalJson(candidateStableSnapshot)) return existing;
     throw new Error("existing baseline candidate does not match the current snapshot");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -94,14 +134,15 @@ export async function promoteBaselineCandidate(input: {
 }): Promise<{ id: string; acceptedAt: string; manifestPath: string }> {
   const candidateId = assertSafeObjectId(input.candidateId);
   const candidatePath = join(input.projectRoot, ".research", "baseline-candidates", `${candidateId}.json`);
-  const candidate = JSON.parse(await readFile(candidatePath, "utf8")) as Partial<BaselineCandidate>;
-  if (candidate.status !== "candidate" || candidate.id !== candidateId || !candidate.projectId || !candidate.claimVersions || !candidate.factIds) {
-    throw new Error("baseline candidate is invalid or already promoted");
-  }
+  const candidate = BaselineCandidateSchema.parse(JSON.parse(await readFile(candidatePath, "utf8")));
+  if (candidate.id !== candidateId) throw new Error("baseline candidate identity does not match its path");
   const manifestPath = join(input.projectRoot, "research-project.yaml");
   const manifest = parseManifest(await readFile(manifestPath, "utf8"));
   if (candidate.projectId !== manifest.id) {
     throw new Error(`baseline candidate project ${candidate.projectId} does not match manifest project ${manifest.id}`);
+  }
+  if (candidate.candidateHash !== hashBaselineCandidate(candidate)) {
+    throw new Error("baseline candidate hash does not match its canonical snapshot");
   }
   const acceptedAt = input.now ?? new Date().toISOString();
   await new BaselineStore({ root: input.projectRoot }).writeAccepted(

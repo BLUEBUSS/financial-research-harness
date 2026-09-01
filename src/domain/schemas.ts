@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 const nonEmptyString = z.string().min(1);
+const nonBlankString = z.string().trim().min(1);
 const safeId = nonEmptyString.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, "must be a safe identifier");
 const sha256Hash = z.string().regex(/^[0-9a-f]{64}$/i, "must be a SHA-256 hex digest");
 export const CanonicalDecimalStringSchema = z.string().regex(/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/, "must be a canonical decimal string");
@@ -406,6 +407,90 @@ export const ClaimSchema = z.object({
   updatedAt: isoLikeTimestamp
 });
 
+function requireUniqueIds(
+  values: string[],
+  context: z.RefinementCtx,
+  path: PropertyKey[],
+  label: string
+): void {
+  if (new Set(values).size !== values.length) {
+    context.addIssue({ code: "custom", path, message: `${label} contains duplicate identifiers` });
+  }
+}
+
+export const BaselineCandidateSnapshotSchema = z.object({
+  id: safeId,
+  projectId: safeId,
+  status: z.literal("candidate"),
+  builtAt: isoLikeTimestamp,
+  claimVersions: z.record(safeId, z.number().int().positive()),
+  factIds: z.array(safeId),
+  relationshipIds: z.array(safeId),
+  watchpointIds: z.array(safeId),
+  candidatePath: SafeRelativePathSchema
+}).strict().superRefine((candidate, context) => {
+  if (candidate.candidatePath !== `.research/baseline-candidates/${candidate.id}.json`) {
+    context.addIssue({ code: "custom", path: ["candidatePath"], message: "candidate path must match candidate id" });
+  }
+  requireUniqueIds(candidate.factIds, context, ["factIds"], "factIds");
+  requireUniqueIds(candidate.relationshipIds, context, ["relationshipIds"], "relationshipIds");
+  requireUniqueIds(candidate.watchpointIds, context, ["watchpointIds"], "watchpointIds");
+});
+
+export const BaselineCandidateSchema = BaselineCandidateSnapshotSchema.safeExtend({
+  candidateHash: sha256Hash
+}).strict();
+
+export const InitialBaselineClaimApprovalSchema = z.object({
+  claimId: safeId,
+  expectedVersion: z.number().int().positive(),
+  expectedClaimHash: sha256Hash,
+  expectedEvidenceStrength: EvidenceStrengthSchema
+}).strict();
+
+export const InitialBaselineApprovalRequestSchema = z.object({
+  kind: z.literal("initial_baseline_approval_request"),
+  projectId: safeId,
+  candidateId: safeId,
+  expectedCandidateHash: sha256Hash,
+  claimApprovals: z.array(InitialBaselineClaimApprovalSchema).min(1),
+  reviewer: nonBlankString,
+  reason: nonBlankString
+}).strict().superRefine((request, context) => {
+  requireUniqueIds(request.claimApprovals.map((approval) => approval.claimId), context, ["claimApprovals"], "claim approvals");
+});
+
+export const InitialBaselineClaimTransitionSchema = z.object({
+  claimId: safeId,
+  beforeVersion: z.number().int().positive(),
+  afterVersion: z.number().int().positive(),
+  beforeHash: sha256Hash,
+  afterHash: sha256Hash,
+  beforeEvidenceStrength: EvidenceStrengthSchema,
+  afterEvidenceStrength: EvidenceStrengthSchema
+}).strict().superRefine((transition, context) => {
+  if (transition.afterVersion !== transition.beforeVersion + 1) {
+    context.addIssue({ code: "custom", path: ["afterVersion"], message: "Claim version must increment exactly once" });
+  }
+  if (transition.afterEvidenceStrength !== transition.beforeEvidenceStrength) {
+    context.addIssue({ code: "custom", path: ["afterEvidenceStrength"], message: "initial activation must preserve Claim evidence strength" });
+  }
+});
+
+export const InitialBaselineApprovalAuditSchema = z.object({
+  kind: z.literal("initial_baseline_approval_audit"),
+  id: safeId,
+  projectId: safeId,
+  candidateId: safeId,
+  candidateHash: sha256Hash,
+  claimTransitions: z.array(InitialBaselineClaimTransitionSchema).min(1),
+  reviewer: nonBlankString,
+  reason: nonBlankString,
+  approvedAt: isoLikeTimestamp
+}).strict().superRefine((audit, context) => {
+  requireUniqueIds(audit.claimTransitions.map((transition) => transition.claimId), context, ["claimTransitions"], "Claim transitions");
+});
+
 export const EvidenceLinkSchema = z.object({
   id: nonEmptyString,
   claimId: nonEmptyString,
@@ -593,6 +678,11 @@ export type FactCandidate = z.infer<typeof FactCandidateSchema>;
 export type CandidateReviewAction = z.infer<typeof CandidateReviewActionSchema>;
 export type CandidateReviewEvent = z.infer<typeof CandidateReviewEventSchema>;
 export type Claim = z.infer<typeof ClaimSchema>;
+export type BaselineCandidate = z.infer<typeof BaselineCandidateSchema>;
+export type InitialBaselineClaimApproval = z.infer<typeof InitialBaselineClaimApprovalSchema>;
+export type InitialBaselineApprovalRequest = z.infer<typeof InitialBaselineApprovalRequestSchema>;
+export type InitialBaselineClaimTransition = z.infer<typeof InitialBaselineClaimTransitionSchema>;
+export type InitialBaselineApprovalAudit = z.infer<typeof InitialBaselineApprovalAuditSchema>;
 export type EvidenceLink = z.infer<typeof EvidenceLinkSchema>;
 export type Relationship = z.infer<typeof RelationshipSchema>;
 export type ResearchEvent = z.infer<typeof ResearchEventSchema>;

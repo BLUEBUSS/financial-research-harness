@@ -1,5 +1,6 @@
 export type {
   Baseline,
+  BaselineCandidate,
   ChangeClassification,
   Claim,
   CandidateRiskTier,
@@ -13,6 +14,10 @@ export type {
   FactCandidate,
   InstrumentIdentity,
   ImpactAssessment,
+  InitialBaselineApprovalAudit,
+  InitialBaselineApprovalRequest,
+  InitialBaselineClaimApproval,
+  InitialBaselineClaimTransition,
   PreparedDelta,
   ParsedArtifact,
   Relationship,

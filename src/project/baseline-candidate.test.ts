@@ -2,9 +2,9 @@ import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ClaimSchema } from "../domain/schemas.js";
+import { BaselineCandidateSchema, ClaimSchema } from "../domain/schemas.js";
 import { initializeProject } from "./initialize.js";
-import { buildBaselineCandidate, promoteBaselineCandidate } from "./baseline-candidate.js";
+import { buildBaselineCandidate, hashBaselineCandidate, promoteBaselineCandidate } from "./baseline-candidate.js";
 import { parseManifest } from "./manifest.js";
 import { writeFile } from "node:fs/promises";
 import { MarkdownObjectStore } from "../storage/object-store.js";
@@ -52,9 +52,11 @@ describe("baseline candidate builder", () => {
 
       expect(candidate.status).toBe("candidate");
       expect(candidate.claimVersions).toEqual({ claim_acme: 1 });
+      expect(candidate.candidateHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(candidate.candidateHash).toBe(hashBaselineCandidate(candidate));
       await expect(access(join(root, candidate.candidatePath))).resolves.toBeUndefined();
       await expect(access(join(root, ".research", "baselines", "candidate_acme.json"))).rejects.toThrow();
-      expect(JSON.parse(await readFile(join(root, candidate.candidatePath), "utf8")).claimVersions).toEqual({ claim_acme: 1 });
+      expect(BaselineCandidateSchema.parse(JSON.parse(await readFile(join(root, candidate.candidatePath), "utf8"))).claimVersions).toEqual({ claim_acme: 1 });
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -146,6 +148,66 @@ describe("baseline candidate builder", () => {
       await writeFile(candidatePath, JSON.stringify({ ...candidate, projectId: "project_other" }));
 
       await expect(promoteBaselineCandidate({ projectRoot: root, candidateId: "candidate_other" })).rejects.toThrow(/project/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("strictly parses candidates and rejects unsafe identifiers, invalid hashes, and unknown fields", () => {
+    const candidate = {
+      id: "candidate_acme",
+      projectId: "project_acme",
+      status: "candidate" as const,
+      builtAt: "2026-08-30T01:00:00Z",
+      claimVersions: { claim_acme: 1 },
+      factIds: ["fact_1"],
+      relationshipIds: ["relationship_1"],
+      watchpointIds: ["watchpoint_1"],
+      candidatePath: ".research/baseline-candidates/candidate_acme.json",
+      candidateHash: "a".repeat(64)
+    };
+
+    expect(BaselineCandidateSchema.parse(candidate)).toEqual(candidate);
+    expect(() => BaselineCandidateSchema.parse({ ...candidate, id: "../candidate" })).toThrow();
+    expect(() => BaselineCandidateSchema.parse({ ...candidate, claimVersions: { "../claim": 1 } })).toThrow();
+    expect(() => BaselineCandidateSchema.parse({ ...candidate, candidateHash: "not-a-hash" })).toThrow();
+    expect(() => BaselineCandidateSchema.parse({ ...candidate, unexpected: true })).toThrow();
+  });
+
+  it("hashes the canonical candidate snapshot and rejects a forged stored hash", async () => {
+    const snapshot = {
+      id: "candidate_acme",
+      projectId: "project_acme",
+      status: "candidate" as const,
+      builtAt: "2026-08-30T01:00:00Z",
+      claimVersions: { claim_supply: 2, claim_demand: 1 },
+      factIds: ["fact_2", "fact_1"],
+      relationshipIds: [],
+      watchpointIds: [],
+      candidatePath: ".research/baseline-candidates/candidate_acme.json"
+    };
+    const reordered = {
+      candidatePath: snapshot.candidatePath,
+      watchpointIds: snapshot.watchpointIds,
+      relationshipIds: snapshot.relationshipIds,
+      factIds: snapshot.factIds,
+      claimVersions: { claim_demand: 1, claim_supply: 2 },
+      builtAt: snapshot.builtAt,
+      status: snapshot.status,
+      projectId: snapshot.projectId,
+      id: snapshot.id
+    };
+
+    expect(hashBaselineCandidate(snapshot)).toBe(hashBaselineCandidate(reordered));
+    expect(hashBaselineCandidate(snapshot)).not.toBe(hashBaselineCandidate({ ...snapshot, factIds: ["fact_1"] }));
+
+    const root = await mkdtemp(join(tmpdir(), "research-candidate-hash-"));
+    try {
+      await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+      const candidate = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T01:00:00Z" });
+      await writeFile(join(root, candidate.candidatePath), JSON.stringify({ ...candidate, candidateHash: "f".repeat(64) }));
+
+      await expect(promoteBaselineCandidate({ projectRoot: root, candidateId: candidate.id })).rejects.toThrow(/hash|candidate/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

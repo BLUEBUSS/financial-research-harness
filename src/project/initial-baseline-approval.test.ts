@@ -1,0 +1,138 @@
+import { describe, expect, it } from "vitest";
+import {
+  InitialBaselineApprovalAuditSchema,
+  InitialBaselineApprovalRequestSchema,
+  type BaselineCandidate,
+  type InitialBaselineApprovalRequest
+} from "../domain/schemas.js";
+import {
+  hashBaselineCandidate,
+  validateInitialBaselineApprovalRequest
+} from "./baseline-candidate.js";
+
+const candidateSnapshot = {
+  id: "candidate_acme",
+  projectId: "project_acme",
+  status: "candidate" as const,
+  builtAt: "2026-09-01T01:00:00Z",
+  claimVersions: { claim_demand: 1, claim_supply: 2 },
+  factIds: ["fact_1", "fact_2"],
+  relationshipIds: ["relationship_customer"],
+  watchpointIds: ["watchpoint_demand"],
+  candidatePath: ".research/baseline-candidates/candidate_acme.json"
+};
+
+const candidate: BaselineCandidate = {
+  ...candidateSnapshot,
+  candidateHash: hashBaselineCandidate(candidateSnapshot)
+};
+
+const request = (overrides: Partial<InitialBaselineApprovalRequest> = {}): InitialBaselineApprovalRequest => ({
+  kind: "initial_baseline_approval_request",
+  projectId: "project_acme",
+  candidateId: "candidate_acme",
+  expectedCandidateHash: candidate.candidateHash,
+  claimApprovals: [
+    {
+      claimId: "claim_demand",
+      expectedVersion: 1,
+      expectedClaimHash: "a".repeat(64),
+      expectedEvidenceStrength: "insufficient"
+    },
+    {
+      claimId: "claim_supply",
+      expectedVersion: 2,
+      expectedClaimHash: "b".repeat(64),
+      expectedEvidenceStrength: "insufficient"
+    }
+  ],
+  reviewer: "project_owner",
+  reason: "Activate the complete initial hypothesis set after explicit review.",
+  ...overrides
+});
+
+describe("initial baseline approval contracts", () => {
+  it("accepts the exact full Claim set bound to candidate, versions, hashes, and preserved evidence strength", () => {
+    const validated = validateInitialBaselineApprovalRequest(candidate, request());
+
+    expect(validated.claimApprovals.map((approval) => approval.claimId).sort()).toEqual(["claim_demand", "claim_supply"]);
+    expect(validated.claimApprovals.every((approval) => approval.expectedEvidenceStrength === "insufficient")).toBe(true);
+  });
+
+  it("rejects duplicate and partial Claim approvals", () => {
+    const duplicate = request({
+      claimApprovals: [request().claimApprovals[0], request().claimApprovals[0]]
+    });
+    const partial = request({ claimApprovals: [request().claimApprovals[0]] });
+
+    expect(() => InitialBaselineApprovalRequestSchema.parse(duplicate)).toThrow(/duplicate|claim/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, partial)).toThrow(/complete|claim|partial/i);
+  });
+
+  it("rejects stale candidate identity, versions, and hashes", () => {
+    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ expectedCandidateHash: "c".repeat(64) }))).toThrow(/candidate.*hash|stale/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, request({ candidateId: "candidate_other" }))).toThrow(/candidate/i);
+    expect(() => validateInitialBaselineApprovalRequest(candidate, request({
+      claimApprovals: request().claimApprovals.map((approval) => approval.claimId === "claim_demand"
+        ? { ...approval, expectedVersion: 2 }
+        : approval)
+    }))).toThrow(/version|stale/i);
+  });
+
+  it("rejects unsafe IDs, missing reviewer or reason, invalid hashes, and unknown fields", () => {
+    expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), candidateId: "../candidate" })).toThrow();
+    expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), reviewer: "" })).toThrow();
+    expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), reason: "" })).toThrow();
+    expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), expectedCandidateHash: "bad" })).toThrow();
+    expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), unexpected: true })).toThrow();
+  });
+
+  it("requires an auditable version increment while preserving evidence strength", () => {
+    const audit = {
+      kind: "initial_baseline_approval_audit" as const,
+      id: "approval_candidate_acme",
+      projectId: "project_acme",
+      candidateId: "candidate_acme",
+      candidateHash: candidate.candidateHash,
+      claimTransitions: [
+        {
+          claimId: "claim_demand",
+          beforeVersion: 1,
+          afterVersion: 2,
+          beforeHash: "a".repeat(64),
+          afterHash: "c".repeat(64),
+          beforeEvidenceStrength: "insufficient" as const,
+          afterEvidenceStrength: "insufficient" as const
+        },
+        {
+          claimId: "claim_supply",
+          beforeVersion: 2,
+          afterVersion: 3,
+          beforeHash: "b".repeat(64),
+          afterHash: "d".repeat(64),
+          beforeEvidenceStrength: "insufficient" as const,
+          afterEvidenceStrength: "insufficient" as const
+        }
+      ],
+      reviewer: "project_owner",
+      reason: "Explicitly activate the reviewed initial Claim set.",
+      approvedAt: "2026-09-01T02:00:00Z"
+    };
+
+    expect(InitialBaselineApprovalAuditSchema.parse(audit)).toEqual(audit);
+    expect(() => InitialBaselineApprovalAuditSchema.parse({
+      ...audit,
+      claimTransitions: [{ ...audit.claimTransitions[0], afterVersion: 1 }]
+    })).toThrow(/version|increment/i);
+    expect(() => InitialBaselineApprovalAuditSchema.parse({
+      ...audit,
+      claimTransitions: [{ ...audit.claimTransitions[0], afterEvidenceStrength: "weak" }]
+    })).toThrow(/evidence|strength|preserve/i);
+  });
+
+  it("does not permit an approval-time timestamp to alter the expected candidate hash", () => {
+    const base = hashBaselineCandidate(candidateSnapshot);
+    expect(() => hashBaselineCandidate({ ...candidateSnapshot, approvedAt: "2026-09-01T02:00:00Z" })).toThrow(/unrecognized|unknown|strict/i);
+    expect(hashBaselineCandidate(candidate)).toBe(base);
+  });
+});
