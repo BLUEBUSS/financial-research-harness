@@ -19,6 +19,7 @@ import {
 import {
   commitCandidateStateTransaction,
   recoverCandidateStateTransaction,
+  type CandidateStateAtomicStage,
   type CandidateStateTransactionStage
 } from "../storage/candidate-state-transaction.js";
 
@@ -48,6 +49,7 @@ export interface CandidateReviewInput {
   reviewedAt?: string;
   replacement?: Record<string, unknown>;
   onStateStage?: (stage: CandidateStateTransactionStage) => Promise<void>;
+  onStateAtomicStage?: (stage: CandidateStateAtomicStage) => Promise<void>;
 }
 
 export interface CandidatePromotionInput {
@@ -57,6 +59,7 @@ export interface CandidatePromotionInput {
   expectedHash?: string;
   onStage?: (stage: "fact_written_before_state") => Promise<void>;
   onStateStage?: (stage: CandidateStateTransactionStage) => Promise<void>;
+  onStateAtomicStage?: (stage: CandidateStateAtomicStage) => Promise<void>;
 }
 
 export interface CandidateLifecycleSummary {
@@ -166,7 +169,8 @@ async function writeStateUnlocked(
   state: z.infer<typeof CandidateStateSchema>,
   projectId: string,
   operationId: string,
-  onStateStage?: (stage: CandidateStateTransactionStage) => Promise<void>
+  onStateStage?: (stage: CandidateStateTransactionStage) => Promise<void>,
+  onStateAtomicStage?: (stage: CandidateStateAtomicStage) => Promise<void>
 ): Promise<void> {
   const parsed = CandidateStateSchema.parse(state);
   const manifest = CandidateManifestSchema.parse({
@@ -186,7 +190,8 @@ async function writeStateUnlocked(
       manifest: `${JSON.stringify(manifest, null, 2)}\n`,
       view: reviewView(parsed)
     },
-    onStage: onStateStage
+    onStage: onStateStage,
+    onAtomicStage: onStateAtomicStage
   });
 }
 
@@ -382,7 +387,8 @@ export class CandidateStore {
         { ...state, candidates: state.candidates.map((candidate) => candidate.id === id ? next : candidate), reviewEvents: [...state.reviewEvents, event] },
         this.input.projectId,
         stateOperationId("review", id, event),
-        input.onStateStage
+        input.onStateStage,
+        input.onStateAtomicStage
       );
       return { object: next, event };
     });
@@ -456,7 +462,8 @@ export class CandidateStore {
         { ...state, candidates: state.candidates.map((item) => item.id === id ? promoted : item) },
         this.input.projectId,
         stateOperationId("promote", id, fact),
-        input.onStateStage
+        input.onStateStage,
+        input.onStateAtomicStage
       );
       return fact;
     }));

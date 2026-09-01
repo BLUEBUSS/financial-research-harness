@@ -188,7 +188,11 @@ export async function projectAbsolutePath(input: ProjectPathInput): Promise<stri
   return (await parsePath(input)).targetPath;
 }
 
-export async function atomicWriteProjectText(input: ProjectPathInput & { content: string; maxBytes: number }): Promise<{ pointer: string; contentHash: string }> {
+export async function atomicWriteProjectText(input: ProjectPathInput & {
+  content: string;
+  maxBytes: number;
+  onTemporaryWritten?: (context: { temporaryPointer: string; targetPointer: string }) => Promise<void>;
+}): Promise<{ pointer: string; contentHash: string }> {
   const parsed = await parsePath(input);
   const byteLength = Buffer.byteLength(input.content, "utf8");
   if (!Number.isSafeInteger(input.maxBytes) || input.maxBytes <= 0 || byteLength > input.maxBytes) throw new ProjectPathIntegrityError(parsed.pointer);
@@ -208,6 +212,7 @@ export async function atomicWriteProjectText(input: ProjectPathInput & { content
     if (await existingRegularFile(temporary) !== "file") throw new ProjectPathIntegrityError(parsed.pointer);
     const temporaryContent = await readProjectText({ projectRoot: parsed.projectRoot, pointer: temporary.pointer, maxBytes: input.maxBytes });
     if (temporaryContent !== input.content) throw new ProjectPathIntegrityError(parsed.pointer);
+    await input.onTemporaryWritten?.({ temporaryPointer: temporary.pointer, targetPointer: parsed.pointer });
     await verifyParent(parsed);
     await existingRegularFile(parsed);
     await replaceWithRetry(temporary.targetPath, parsed.targetPath);

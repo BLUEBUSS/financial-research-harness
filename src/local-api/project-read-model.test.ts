@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { canonicalJson } from "../change/assessment-hash.js";
 import { CandidateStore } from "../candidates/candidate-store.js";
@@ -26,6 +27,7 @@ import {
   listCandidateSummaries,
   readBaselineCandidateView,
   readCandidateDetail,
+  readCandidateDetailsForConsole,
   readProjectOverview,
   readRecentAuditEvents,
   ReviewConsoleReadError
@@ -327,6 +329,82 @@ function assertNoSensitiveContent(value: unknown): void {
 }
 
 describe("bounded Review Console project read model", { timeout: 30_000 }, () => {
+  it("reads candidate state once and resolves hundreds of details with bounded concurrency", async () => {
+    const candidates = Array.from({ length: 240 }, (_, index) => FactCandidateSchema.parse({
+      kind: "fact_candidate",
+      id: `candidate_pool_${String(index).padStart(3, "0")}`,
+      version: 1,
+      candidateType: "structured",
+      riskTier: "medium",
+      status: "pending_review",
+      subjectEntityId: "entity_pool",
+      predicate: "revenue",
+      value: String(index),
+      unit: "USD",
+      period: "FY2026",
+      sourceClass: "primary",
+      sourceArtifactIds: [`artifact_pool_${index}`],
+      provenance: [{ artifactId: `artifact_pool_${index}`, sourceDocumentId: "source_pool", sourceHash, sourceClass: "primary", locator: { sourceHash, pageNumber: 1 }, parserName: "pdfjs", parserVersion: "pdf-v1" }],
+      ruleId: "rule_pool",
+      inputHash: sourceHash,
+      profileId: "profile_pool",
+      profileHash: "b".repeat(64),
+      ruleHash: "c".repeat(64)
+    }));
+    let stateReads = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const result = await readCandidateDetailsForConsole({
+      projectRoot: "unused",
+      projectId: "project_pool",
+      concurrency: 4,
+      readState: async () => {
+        stateReads += 1;
+        return { kind: "candidate-state" as const, version: 1 as const, candidates, reviewEvents: [] };
+      },
+      resolveDetail: async (_root, candidate) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await delay(1);
+        inFlight -= 1;
+        return candidate.id;
+      }
+    });
+    expect(stateReads).toBe(1);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(result.details).toHaveLength(240);
+    expect(result.state.candidates).toHaveLength(240);
+  });
+
+  it("waits for every bounded detail worker to settle before surfacing a resolver failure", async () => {
+    const candidates = Array.from({ length: 40 }, (_, index) => FactCandidateSchema.parse({
+      kind: "fact_candidate", id: `candidate_failure_pool_${index}`, version: 1, candidateType: "structured", riskTier: "medium", status: "pending_review",
+      subjectEntityId: "entity_pool", predicate: "revenue", value: String(index), unit: "USD", period: "FY2026", sourceClass: "primary",
+      sourceArtifactIds: [`artifact_failure_${index}`], provenance: [{ artifactId: `artifact_failure_${index}`, sourceDocumentId: "source_pool", sourceHash, sourceClass: "primary", locator: { sourceHash, pageNumber: 1 }, parserName: "pdfjs", parserVersion: "pdf-v1" }],
+      ruleId: "rule_pool", inputHash: sourceHash, profileId: "profile_pool", profileHash: "b".repeat(64), ruleHash: "c".repeat(64)
+    }));
+    let inFlight = 0;
+    const failure = await readCandidateDetailsForConsole({
+      projectRoot: "unused",
+      projectId: "project_pool",
+      concurrency: 4,
+      readState: async () => ({ kind: "candidate-state" as const, version: 1 as const, candidates, reviewEvents: [] }),
+      resolveDetail: async (_root, candidate) => {
+        inFlight += 1;
+        try {
+          if (candidate.id.endsWith("_0")) { await delay(1); throw new Error("resolver failure"); }
+          await delay(10);
+          return candidate.id;
+        } finally {
+          inFlight -= 1;
+        }
+      }
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toBe("resolver failure");
+    expect(inFlight).toBe(0);
+  });
+
   it("projects an accepted initial Baseline as baseline_complete even when the last dogfood checkpoint awaited promotion", async () => {
     const { root } = await createAcceptedProject();
     const checkpointPath = join(root, ".research", "dogfood", "baseline.checkpoint.json");

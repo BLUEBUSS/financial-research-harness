@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { CandidateStore } from "./candidate-store.js";
 import { FactCandidateSchema, SourceDocumentSchema, type FactCandidate } from "../domain/schemas.js";
 import { withProjectStateMutex } from "../storage/project-state-coordinator.js";
@@ -57,7 +59,93 @@ async function allEntries(root: string): Promise<string[]> {
   return result.sort();
 }
 
+async function waitForChildOutput(child: ReturnType<typeof spawn>, expected: string): Promise<void> {
+  let output = "";
+  await new Promise<void>((resolve, reject) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+      if (output.includes(expected)) resolve();
+    });
+    child.on("error", reject);
+    child.on("exit", (code) => reject(new Error(`candidate transaction child exited before barrier: ${code}`)));
+  });
+}
+
+function childReviewAtAtomicBarrier(input: { root: string; candidateId: string; expectedHash: string; stage: "prepared_temporary_written" | "committed_temporary_written" }): ReturnType<typeof spawn> {
+  const moduleUrl = pathToFileURL(join(process.cwd(), "src", "candidates", "candidate-store.ts")).href;
+  const script = `import { CandidateStore } from ${JSON.stringify(moduleUrl)};
+const store = new CandidateStore({ root: ${JSON.stringify(input.root)}, projectId: "project_example" });
+await store.review(${JSON.stringify(input.candidateId)}, {
+  action: "accept", reviewer: "child", reason: "real child crash barrier", expectedVersion: 1, expectedHash: ${JSON.stringify(input.expectedHash)},
+  onStateAtomicStage: async (stage) => { if (stage === ${JSON.stringify(input.stage)}) { console.log("atomic-barrier"); await new Promise(() => {}); } }
+});`;
+  return spawn(process.execPath, ["--import", "tsx/esm", "--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+}
+
 describe("candidate state and promotion store", () => {
+  for (const stage of ["prepared_temporary_written", "committed_temporary_written"] as const) {
+    it(`recovers after a real child process is killed at ${stage}`, { timeout: 30_000 }, async () => {
+      const root = await mkdtemp(join(tmpdir(), `candidate-state-child-${stage}-`));
+      let child: ReturnType<typeof spawn> | undefined;
+      try {
+        const store = new CandidateStore({ root, projectId: "project_example" });
+        const created = await store.create(candidate({ id: `candidate_child_${stage}` }));
+        child = childReviewAtAtomicBarrier({ root, candidateId: created.id, expectedHash: store.hash(created), stage });
+        await waitForChildOutput(child, "atomic-barrier");
+        child.kill();
+        await new Promise<void>((resolve) => child!.once("exit", () => resolve()));
+
+        const restarted = new CandidateStore({ root, projectId: "project_example" });
+        const recovered = await restarted.read(created.id);
+        expect(recovered.status).toBe(stage === "prepared_temporary_written" ? "pending_review" : "accepted");
+        expect(await readdir(join(root, ".research", "candidates", "transactions"))).toEqual([]);
+        if (stage === "prepared_temporary_written") {
+          await expect(restarted.review(created.id, { action: "accept", reviewer: "parent", reason: "retry", expectedVersion: created.version, expectedHash: restarted.hash(created) })).resolves.toMatchObject({ object: { status: "accepted" } });
+        }
+        expect((await allEntries(root)).filter((name) => name.includes("candidate_state") && name.endsWith(".tmp"))).toEqual([]);
+      } finally {
+        child?.kill();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("rejects unknown, multiple, or differently bound owned candidate transaction temp files", { timeout: 30_000 }, async () => {
+    for (const corruption of ["unknown", "multiple", "different-plan"] as const) {
+      const root = await mkdtemp(join(tmpdir(), `candidate-state-temp-${corruption}-`));
+      let child: ReturnType<typeof spawn> | undefined;
+      try {
+        const store = new CandidateStore({ root, projectId: "project_example" });
+        const created = await store.create(candidate({ id: `candidate_temp_${corruption.replace("-", "_")}` }));
+        const directory = join(root, ".research", "candidates", "transactions");
+        if (corruption === "unknown") {
+          await writeFile(join(directory, "unknown.tmp"), "{}\n", "utf8");
+        } else {
+          const stage = corruption === "multiple" ? "prepared_temporary_written" : "committed_temporary_written";
+          child = childReviewAtAtomicBarrier({ root, candidateId: created.id, expectedHash: store.hash(created), stage });
+          await waitForChildOutput(child, "atomic-barrier");
+          child.kill();
+          await new Promise<void>((resolve) => child!.once("exit", () => resolve()));
+          const tempName = (await readdir(directory)).find((name) => name.endsWith(".tmp"))!;
+          if (corruption === "multiple") {
+            const secondName = tempName.replace(/[0-9a-f-]{36}\.tmp$/i, `${randomUUID()}.tmp`);
+            await writeFile(join(directory, secondName), await readFile(join(directory, tempName), "utf8"), "utf8");
+          } else {
+            const journal = JSON.parse(await readFile(join(directory, tempName), "utf8"));
+            journal.operationId = "different_plan";
+            await writeFile(join(directory, tempName), `${JSON.stringify(journal, null, 2)}\n`, "utf8");
+          }
+        }
+        const failure = await store.read(created.id).catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(ProjectStateRecoveryRequiredError);
+        expect(failure).toMatchObject({ path: expect.stringContaining(".research/candidates/transactions") });
+      } finally {
+        child?.kill();
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("keeps the hot candidate transaction directory bounded with near-linear cost across four transactions", async () => {
     const root = await mkdtemp(join(tmpdir(), "candidate-state-hot-journal-bound-"));
     try {

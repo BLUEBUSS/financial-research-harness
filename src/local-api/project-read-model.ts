@@ -363,7 +363,7 @@ function validateReviewLineage(state: CandidateState): void {
   }
 }
 
-async function readCandidateState(projectRoot: string, projectId: string): Promise<CandidateState> {
+async function readValidatedCandidateState(projectRoot: string, projectId: string): Promise<CandidateState> {
   const statePointer = "candidates/state.json";
   const manifestPointer = "candidates/manifest.json";
   const viewPointer = "candidates/review.md";
@@ -757,7 +757,7 @@ export async function listCandidateSummaries(projectRoot: string, filterInput: u
   }
   return guarded("candidates/state.json", async () => {
     const manifest = await readManifest(projectRoot);
-    const state = await readCandidateState(projectRoot, manifest.id);
+    const state = await readValidatedCandidateState(projectRoot, manifest.id);
     const stateHash = sha256(state);
     const cursorFilter = canonicalCandidateFilter(filter);
     const ordered = state.candidates
@@ -795,10 +795,15 @@ export async function readCandidateDetail(projectRoot: string, candidateIdInput:
   }
   return guarded("candidates/state.json", async () => {
     const manifest = await readManifest(projectRoot);
-    const state = await readCandidateState(projectRoot, manifest.id);
+    const state = await readValidatedCandidateState(projectRoot, manifest.id);
     const candidate = state.candidates.find((item) => item.id === candidateId);
     if (!candidate) throw new ReviewConsoleReadError("NOT_FOUND", "candidates/state.json");
-    const summary = candidateSummary(candidate);
+    return resolveCandidateDetailFromValidatedState(projectRoot, candidate);
+  });
+}
+
+export async function resolveCandidateDetailFromValidatedState(projectRoot: string, candidate: FactCandidate): Promise<CandidateDetail> {
+    const summary = candidateSummary(FactCandidateSchema.parse(candidate));
     const provenance = candidate.provenance[0]!;
     if (candidate.sourceArtifactIds[0] !== provenance.artifactId || candidate.sourceClass !== provenance.sourceClass) {
       throw new ReviewConsoleReadError("INTEGRITY_CHECK_FAILED", "candidates/state.json");
@@ -852,7 +857,32 @@ export async function readCandidateDetail(projectRoot: string, candidateIdInput:
         sourcePointer
       }
     });
-  });
+}
+
+export async function readCandidateDetailsForConsole<T = CandidateDetail>(input: {
+  projectRoot: string;
+  projectId: string;
+  concurrency?: number;
+  readState?: () => Promise<CandidateState>;
+  resolveDetail?: (projectRoot: string, candidate: FactCandidate) => Promise<T>;
+}): Promise<{ state: CandidateState; details: T[] }> {
+  const concurrency = z.number().int().min(1).max(8).parse(input.concurrency ?? 4);
+  const state = await (input.readState ?? (() => readValidatedCandidateState(input.projectRoot, input.projectId)))();
+  const resolver = input.resolveDetail ?? (resolveCandidateDetailFromValidatedState as (projectRoot: string, candidate: FactCandidate) => Promise<T>);
+  const details = new Array<T>(state.candidates.length);
+  let nextIndex = 0;
+  const worker = async () => {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= state.candidates.length) return;
+      details[index] = await resolver(input.projectRoot, state.candidates[index]!);
+    }
+  };
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(concurrency, state.candidates.length) }, () => worker()));
+  const failed = workers.find((result) => result.status === "rejected");
+  if (failed?.status === "rejected") throw failed.reason;
+  return { state, details };
 }
 
 export async function readRecentAuditEvents(projectRoot: string, limitInput: number): Promise<AuditEventSummary[]> {
@@ -865,7 +895,7 @@ export async function readRecentAuditEvents(projectRoot: string, limitInput: num
   return guarded(".research/initial-baseline-approvals/audits", async () => {
     const manifest = await readManifest(projectRoot);
     const [state, approvals] = await Promise.all([
-      readCandidateState(projectRoot, manifest.id),
+      readValidatedCandidateState(projectRoot, manifest.id),
       readApprovalRecords(projectRoot, manifest.id)
     ]);
     return auditSummaries(state, approvals, limit);
@@ -893,20 +923,26 @@ export async function preflightInitialBaselineRecoveryForConsole(input: {
   return guarded(authorization.journalPointer, async () => {
     const manifest = await readManifest(input.projectRoot);
     if (manifest.id !== authorization.projectId || manifest.acceptedBaselineId) throw new Error("prepared recovery project identity or accepted baseline state mismatch");
-    const [primaryEntity, claims, state, approvals] = await Promise.all([
+    const scans = await Promise.allSettled([
       readPrimaryEntity(input.projectRoot, manifest),
       readClaims(input.projectRoot),
-      readCandidateState(input.projectRoot, manifest.id),
+      readCandidateDetailsForConsole({ projectRoot: input.projectRoot, projectId: manifest.id, concurrency: 4 }),
       readCommittedInitialBaselineApprovalRecords(input.projectRoot, manifest.id, {
         allowPrepared: { id: authorization.journalId, requestHash: authorization.requestHash, candidateId: authorization.candidateId }
       })
     ]);
+    const failed = scans.find((result) => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+    const primaryEntity = (scans[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof readPrimaryEntity>>>).value;
+    const claims = (scans[1] as PromiseFulfilledResult<Awaited<ReturnType<typeof readClaims>>>).value;
+    const candidateDetails = (scans[2] as PromiseFulfilledResult<Awaited<ReturnType<typeof readCandidateDetailsForConsole>>>).value;
+    const approvals = (scans[3] as PromiseFulfilledResult<ApprovalRecord[]>).value;
+    const state = candidateDetails.state;
     if (primaryEntity.id !== manifest.primaryEntityId) throw new Error("prepared recovery primary Entity mismatch");
     const baseline = await readBaselineViewInternal(input.projectRoot, manifest, claims, approvals);
     if (baseline.state !== "candidate" || baseline.candidate.id !== authorization.candidateId || baseline.candidate.candidateHash !== authorization.candidateHash) {
       throw new Error("prepared recovery baseline candidate mismatch");
     }
-    await Promise.all(state.candidates.map((candidate) => readCandidateDetail(input.projectRoot, candidate.id)));
     await Promise.all([
       dogfoodWindow(input.projectRoot, manifest, state, "baseline", false),
       dogfoodWindow(input.projectRoot, manifest, state, "update", false)
@@ -929,7 +965,7 @@ export async function readProjectOverview(projectRoot: string): Promise<ProjectO
     const [primaryEntity, claims, state, approvals] = await Promise.all([
       readPrimaryEntity(projectRoot, manifest),
       guarded("research/claims", () => readClaims(projectRoot)),
-      guarded("candidates/state.json", () => readCandidateState(projectRoot, manifest.id)),
+      guarded("candidates/state.json", () => readValidatedCandidateState(projectRoot, manifest.id)),
       guarded(".research/initial-baseline-approvals/audits", () => readApprovalRecords(projectRoot, manifest.id))
     ]);
     const baseline = await guarded(".research/baseline-candidates", () => readBaselineViewInternal(projectRoot, manifest, claims, approvals));

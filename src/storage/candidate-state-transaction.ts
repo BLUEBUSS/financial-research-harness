@@ -49,6 +49,7 @@ const CandidateStateTransactionSchema = z.discriminatedUnion("status", [
 ]);
 
 export type CandidateStateTransactionStage = "journal_prepared" | "state_written" | "manifest_written" | "view_written" | "journal_committed";
+export type CandidateStateAtomicStage = "prepared_temporary_written" | "committed_temporary_written";
 export interface CandidateStateContents { state: string; manifest: string; view: string }
 type CandidateStateTransaction = z.infer<typeof CandidateStateTransactionSchema>;
 type PreparedCandidateStateTransaction = z.infer<typeof PreparedCandidateStateTransactionSchema>;
@@ -116,6 +117,51 @@ function recovery(path = TRANSACTION_DIRECTORY): never {
   throw new ProjectStateRecoveryRequiredError(path);
 }
 
+interface LocatedCandidateTransaction {
+  journal: CandidateStateTransaction;
+  pointer: string;
+  content: string;
+  targetName: string;
+  temporary: boolean;
+}
+
+async function locateTransaction(projectRoot: string, projectId: string, entryName: string): Promise<LocatedCandidateTransaction> {
+  const temporaryMatch = /^(candidate_state_[A-Za-z0-9._-]+_[0-9a-f]{64}\.json)\.([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.tmp$/i.exec(entryName);
+  const targetName = temporaryMatch?.[1] ?? entryName;
+  if (!/^candidate_state_[A-Za-z0-9._-]+_[0-9a-f]{64}\.json$/.test(targetName)) recovery(`${TRANSACTION_DIRECTORY}/${entryName}`);
+  const pointer = `${TRANSACTION_DIRECTORY}/${entryName}`;
+  try {
+    const content = await readProjectText({ projectRoot, pointer, maxBytes: MAX_TRANSACTION_BYTES });
+    const journal = assertTransaction(JSON.parse(content), targetName);
+    if (journal.projectId !== projectId) recovery(pointer);
+    return { journal, pointer, content, targetName, temporary: Boolean(temporaryMatch) };
+  } catch (error) {
+    if (error instanceof ProjectStateRecoveryRequiredError) throw error;
+    return recovery(pointer);
+  }
+}
+
+async function currentMatchesPlan(projectRoot: string, journal: CandidateStateTransaction): Promise<{ allBefore: boolean; allAfter: boolean; valid: boolean }> {
+  let allBefore = true;
+  let allAfter = true;
+  let valid = true;
+  for (const key of ["state", "manifest", "view"] as const) {
+    const current = await currentFile(projectRoot, journal.after[key].pointer);
+    const before = matchesBefore(current, journal.before[key]);
+    const after = matchesAfter(current, journal.after[key]);
+    allBefore &&= before;
+    allAfter &&= after;
+    valid &&= before || after;
+  }
+  return { allBefore, allAfter, valid };
+}
+
+async function promoteTemporaryJournal(projectRoot: string, located: LocatedCandidateTransaction): Promise<void> {
+  const finalPointer = `${TRANSACTION_DIRECTORY}/${located.targetName}`;
+  await atomicWriteProjectText({ projectRoot, pointer: finalPointer, content: located.content, maxBytes: MAX_TRANSACTION_BYTES });
+  await removeProjectFile({ projectRoot, pointer: located.pointer });
+}
+
 async function scanTransactions(projectRoot: string, projectId: string): Promise<{ active?: CandidateStateTransaction }> {
   let entries;
   try {
@@ -123,22 +169,39 @@ async function scanTransactions(projectRoot: string, projectId: string): Promise
   } catch {
     return recovery(TRANSACTION_DIRECTORY);
   }
-  if (entries.length > MAX_HISTORY) recovery(TRANSACTION_DIRECTORY);
-  if (entries.length > 1) recovery(TRANSACTION_DIRECTORY);
-  let active: CandidateStateTransaction | undefined;
+  if (entries.length > MAX_HISTORY || entries.length > 2) recovery(TRANSACTION_DIRECTORY);
+  const located: LocatedCandidateTransaction[] = [];
   for (const entry of entries) {
-    const pointer = `${TRANSACTION_DIRECTORY}/${entry.name}`;
-    if (!entry.isFile() || !/^candidate_state_[A-Za-z0-9._-]+_[0-9a-f]{64}\.json$/.test(entry.name)) recovery(pointer);
-    try {
-      const journal = assertTransaction(JSON.parse(await readProjectText({ projectRoot, pointer, maxBytes: MAX_TRANSACTION_BYTES })), entry.name);
-      if (journal.projectId !== projectId) recovery(pointer);
-      active = journal;
-    } catch (error) {
-      if (error instanceof ProjectStateRecoveryRequiredError) throw error;
-      recovery(pointer);
-    }
+    if (!entry.isFile()) recovery(`${TRANSACTION_DIRECTORY}/${entry.name}`);
+    located.push(await locateTransaction(projectRoot, projectId, entry.name));
   }
-  return active ? { active } : {};
+  const finals = located.filter((entry) => !entry.temporary);
+  const temporaries = located.filter((entry) => entry.temporary);
+  if (finals.length > 1 || temporaries.length > 1) recovery(TRANSACTION_DIRECTORY);
+  const final = finals[0];
+  const temporary = temporaries[0];
+  if (!final && !temporary) return {};
+  if (!final && temporary) {
+    const current = await currentMatchesPlan(projectRoot, temporary.journal);
+    if (!current.valid || (temporary.journal.status === "committed" && !current.allAfter)) recovery(temporary.pointer);
+    if (temporary.journal.status === "prepared" && current.allBefore) {
+      await removeProjectFile({ projectRoot, pointer: temporary.pointer });
+      return {};
+    }
+    await promoteTemporaryJournal(projectRoot, temporary);
+    return { active: temporary.journal };
+  }
+  if (final && !temporary) return { active: final.journal };
+  if (!final || !temporary || final.journal.id !== temporary.journal.id || final.journal.planHash !== temporary.journal.planHash) recovery(TRANSACTION_DIRECTORY);
+  const current = await currentMatchesPlan(projectRoot, final.journal);
+  if (!current.valid) recovery(TRANSACTION_DIRECTORY);
+  if (temporary.journal.status === "committed") {
+    if (final.journal.status !== "prepared" || !current.allAfter) recovery(temporary.pointer);
+  } else if (final.journal.status !== temporary.journal.status || temporary.content !== final.content) {
+    recovery(temporary.pointer);
+  }
+  await removeProjectFile({ projectRoot, pointer: temporary.pointer });
+  return { active: final.journal };
 }
 
 async function currentFile(projectRoot: string, pointer: string): Promise<string | undefined> {
@@ -156,7 +219,8 @@ function matchesAfter(content: string | undefined, after: z.infer<typeof afterFi
 async function recoverPrepared(
   projectRoot: string,
   journal: PreparedCandidateStateTransaction,
-  onStage?: (stage: CandidateStateTransactionStage) => Promise<void>
+  onStage?: (stage: CandidateStateTransactionStage) => Promise<void>,
+  onAtomicStage?: (stage: CandidateStateAtomicStage) => Promise<void>
 ): Promise<void> {
   const ordered = [
     ["state", "state_written"],
@@ -176,7 +240,13 @@ async function recoverPrepared(
   }
   const committed = CommittedCandidateStateTransactionSchema.parse({ ...journal, status: "committed", receipt: receipt(journal) });
   const pointer = transactionPointer(journal.id);
-  await atomicWriteProjectText({ projectRoot, pointer, content: `${JSON.stringify(committed, null, 2)}\n`, maxBytes: MAX_TRANSACTION_BYTES });
+  await atomicWriteProjectText({
+    projectRoot,
+    pointer,
+    content: `${JSON.stringify(committed, null, 2)}\n`,
+    maxBytes: MAX_TRANSACTION_BYTES,
+    onTemporaryWritten: () => onAtomicStage?.("committed_temporary_written") ?? Promise.resolve()
+  });
   assertTransaction(JSON.parse(await readProjectText({ projectRoot, pointer, maxBytes: MAX_TRANSACTION_BYTES })), `${journal.id}.json`);
   await onStage?.("journal_committed");
   await removeProjectFile({ projectRoot, pointer });
@@ -209,6 +279,7 @@ export async function commitCandidateStateTransaction(input: {
   operationId: string;
   after: CandidateStateContents;
   onStage?: (stage: CandidateStateTransactionStage) => Promise<void>;
+  onAtomicStage?: (stage: CandidateStateAtomicStage) => Promise<void>;
 }): Promise<void> {
   SafeIdentifierSchema.parse(input.projectId);
   const operationId = SafeIdentifierSchema.parse(input.operationId);
@@ -239,9 +310,15 @@ export async function commitCandidateStateTransaction(input: {
   const journal = PreparedCandidateStateTransactionSchema.parse({ ...base, status: "prepared", id, planHash: hash });
   const pointer = transactionPointer(id);
   if (await readOptionalProjectText({ projectRoot: input.projectRoot, pointer, maxBytes: MAX_TRANSACTION_BYTES }) !== undefined) recovery(pointer);
-  await atomicWriteProjectText({ projectRoot: input.projectRoot, pointer, content: `${JSON.stringify(journal, null, 2)}\n`, maxBytes: MAX_TRANSACTION_BYTES });
+  await atomicWriteProjectText({
+    projectRoot: input.projectRoot,
+    pointer,
+    content: `${JSON.stringify(journal, null, 2)}\n`,
+    maxBytes: MAX_TRANSACTION_BYTES,
+    onTemporaryWritten: () => input.onAtomicStage?.("prepared_temporary_written") ?? Promise.resolve()
+  });
   await input.onStage?.("journal_prepared");
-  await recoverPrepared(input.projectRoot, journal, input.onStage);
+  await recoverPrepared(input.projectRoot, journal, input.onStage, input.onAtomicStage);
 }
 
 export async function assertCandidateStateTransactionHistory(projectRoot: string, projectId: string): Promise<void> {
