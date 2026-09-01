@@ -485,6 +485,8 @@ export const InitialBaselineClaimTransitionSchema = z.object({
   claimId: PortableFileIdentifierSchema,
   beforeVersion: z.number().int().positive(),
   afterVersion: z.number().int().positive(),
+  beforeStatus: z.literal("draft"),
+  afterStatus: z.literal("active"),
   beforeHash: sha256Hash,
   afterHash: sha256Hash,
   beforeEvidenceStrength: EvidenceStrengthSchema,
@@ -492,6 +494,9 @@ export const InitialBaselineClaimTransitionSchema = z.object({
 }).strict().superRefine((transition, context) => {
   if (transition.afterVersion !== transition.beforeVersion + 1) {
     context.addIssue({ code: "custom", path: ["afterVersion"], message: "Claim version must increment exactly once" });
+  }
+  if (transition.beforeHash === transition.afterHash) {
+    context.addIssue({ code: "custom", path: ["afterHash"], message: "Claim hash must change during initial activation" });
   }
   if (transition.afterEvidenceStrength !== transition.beforeEvidenceStrength) {
     context.addIssue({ code: "custom", path: ["afterEvidenceStrength"], message: "initial activation must preserve Claim evidence strength" });

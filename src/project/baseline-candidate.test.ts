@@ -5,10 +5,32 @@ import type { ZodType } from "zod";
 import { describe, expect, it } from "vitest";
 import { BaselineCandidateSchema, ClaimSchema, RelationshipSchema, WatchpointSchema } from "../domain/schemas.js";
 import { initializeProject } from "./initialize.js";
-import { buildBaselineCandidate, hashBaselineCandidate, promoteBaselineCandidate } from "./baseline-candidate.js";
+import { buildBaselineCandidate, hashBaselineCandidate, promoteBaselineCandidate, validateBaselineCandidateAgainstCurrentProject } from "./baseline-candidate.js";
 import { parseManifest } from "./manifest.js";
 import { writeFile } from "node:fs/promises";
 import { MarkdownObjectStore } from "../storage/object-store.js";
+import { serializeMarkdownObject } from "../storage/markdown-object.js";
+
+const activeClaim = { id: "claim_acme", title: "Demand", statement: "Demand is durable.", status: "active" as const, evidenceStrength: "insufficient" as const, evidenceLinks: [], risks: [], catalysts: [], invalidationConditions: [], openQuestions: [], version: 1, updatedAt: "2026-08-30T00:00:00Z" };
+const relationship = { id: "relationship_acme", fromEntityId: "entity_acme", toEntityId: "entity_customer", type: "customer" as const, status: "signal" as const, evidenceLinks: [] };
+const watchpoint = { id: "watchpoint_acme", title: "Demand monitor", description: "Watch demand.", relatedClaimIds: ["claim_acme"], status: "active" as const };
+const fact = { id: "fact_acme", subjectEntityId: "entity_acme", predicate: "revenue", value: "100", unit: "USD", period: "2026-Q1", sourceDocumentId: "doc_1", sourceLocator: "page:1", extractionStatus: "reviewed" as const };
+
+async function createBoundProject(prefix: string) {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+  const claims = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
+  const relationships = new MarkdownObjectStore({ root, directory: "research/relationships", schema: RelationshipSchema });
+  const watchpoints = new MarkdownObjectStore({ root, directory: "research/watchpoints", schema: WatchpointSchema });
+  await claims.write(activeClaim, "# Claim body\n");
+  await relationships.write(relationship, "# Relationship body\n");
+  await watchpoints.write(watchpoint, "# Watchpoint body\n");
+  const factsPath = join(root, "extracted", "documents", "doc_1", "facts.jsonl");
+  await mkdir(join(root, "extracted", "documents", "doc_1"), { recursive: true });
+  await writeFile(factsPath, `${JSON.stringify(fact)}\n`, "utf8");
+  const candidate = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T01:00:00Z" });
+  return { root, candidate, claims, relationships, watchpoints, factsPath };
+}
 
 async function expectBodyOnlyChangeToInvalidateCandidate<T extends { id: string }>(input: {
   directory: string;
@@ -107,7 +129,7 @@ describe("baseline candidate builder", () => {
           id: "claim_acme",
           title: "Demand",
           statement: "Demand is durable.",
-          status: "draft",
+          status: "active",
           evidenceStrength: "insufficient",
           evidenceLinks: [],
           risks: [],
@@ -174,6 +196,81 @@ describe("baseline candidate builder", () => {
       await expect(promoteBaselineCandidate({ projectRoot: root, candidateId: "candidate_other" })).rejects.toThrow(/project/i);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects direct legacy promotion when any current Claim is still draft", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-promote-draft-"));
+    try {
+      await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+      await new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema }).write(
+        { ...activeClaim, status: "draft" },
+        "# Draft Claim\n"
+      );
+      const candidate = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_acme", now: "2026-08-30T01:00:00Z" });
+
+      await expect(promoteBaselineCandidate({ projectRoot: root, candidateId: candidate.id })).rejects.toThrow(/draft|initial approval|user confirmation/i);
+      await expect(access(join(root, ".research", "baselines", candidate.id + ".json"))).rejects.toThrow();
+      expect(parseManifest(await readFile(join(root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("validates the complete current project snapshot and rejects every stale object class", async () => {
+    for (const mutation of ["claim-body", "claim-status", "fact", "relationship", "watchpoint"] as const) {
+      const project = await createBoundProject(`research-snapshot-${mutation}-`);
+      try {
+        await expect(validateBaselineCandidateAgainstCurrentProject({ projectRoot: project.root, candidate: project.candidate })).resolves.toMatchObject({ candidate: { id: project.candidate.id } });
+        if (mutation === "claim-body") await project.claims.write(activeClaim, "# Changed Claim body\n");
+        if (mutation === "claim-status") await project.claims.write({ ...activeClaim, status: "challenged" }, "# Claim body\n");
+        if (mutation === "fact") await writeFile(project.factsPath, `${JSON.stringify({ ...fact, value: "101" })}\n`, "utf8");
+        if (mutation === "relationship") await project.relationships.write({ ...relationship, status: "verified_external" }, "# Relationship body\n");
+        if (mutation === "watchpoint") await project.watchpoints.write({ ...watchpoint, description: "Changed monitor." }, "# Watchpoint body\n");
+
+        await expect(validateBaselineCandidateAgainstCurrentProject({ projectRoot: project.root, candidate: project.candidate })).rejects.toThrow(/stale|snapshot|binding|content/i);
+      } finally {
+        await rm(project.root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("legacy promotion revalidates the current snapshot before any accepted baseline write", async () => {
+    const project = await createBoundProject("research-promote-stale-");
+    try {
+      await project.claims.write(activeClaim, "# Claim body changed after candidate build\n");
+
+      await expect(promoteBaselineCandidate({ projectRoot: project.root, candidateId: project.candidate.id })).rejects.toThrow(/stale|snapshot|binding|content/i);
+      await expect(access(join(project.root, ".research", "baselines", project.candidate.id + ".json"))).rejects.toThrow();
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects unknown persisted Claim frontmatter and Fact JSON fields", async () => {
+    const claimRoot = await mkdtemp(join(tmpdir(), "research-strict-claim-"));
+    try {
+      await initializeProject({ root: claimRoot, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+      await writeFile(
+        join(claimRoot, "research", "claims", "claim_acme.md"),
+        serializeMarkdownObject({ ...activeClaim, unexpectedField: "must fail" }, "# Claim body\n"),
+        "utf8"
+      );
+      await expect(buildBaselineCandidate({ projectRoot: claimRoot, candidateId: "candidate_acme" })).rejects.toThrow(/unrecognized|unknown|strict/i);
+    } finally {
+      await rm(claimRoot, { recursive: true, force: true });
+    }
+
+    const factRoot = await mkdtemp(join(tmpdir(), "research-strict-fact-"));
+    try {
+      await initializeProject({ root: factRoot, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+      const factsPath = join(factRoot, "extracted", "documents", "doc_1", "facts.jsonl");
+      await mkdir(join(factRoot, "extracted", "documents", "doc_1"), { recursive: true });
+      await writeFile(factsPath, `${JSON.stringify({ ...fact, unexpectedField: "must fail" })}\n`, "utf8");
+      await expect(buildBaselineCandidate({ projectRoot: factRoot, candidateId: "candidate_acme" })).rejects.toThrow(/unrecognized|unknown|strict/i);
+    } finally {
+      await rm(factRoot, { recursive: true, force: true });
     }
   });
 

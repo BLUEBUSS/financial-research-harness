@@ -175,6 +175,8 @@ describe("initial baseline approval contracts", () => {
           claimId: "claim_demand",
           beforeVersion: 1,
           afterVersion: 2,
+          beforeStatus: "draft" as const,
+          afterStatus: "active" as const,
           beforeHash: "a".repeat(64),
           afterHash: "c".repeat(64),
           beforeEvidenceStrength: "insufficient" as const,
@@ -184,6 +186,8 @@ describe("initial baseline approval contracts", () => {
           claimId: "claim_supply",
           beforeVersion: 2,
           afterVersion: 3,
+          beforeStatus: "draft" as const,
+          afterStatus: "active" as const,
           beforeHash: "b".repeat(64),
           afterHash: "d".repeat(64),
           beforeEvidenceStrength: "insufficient" as const,
@@ -204,6 +208,14 @@ describe("initial baseline approval contracts", () => {
       ...audit,
       claimTransitions: [{ ...audit.claimTransitions[0], afterEvidenceStrength: "weak" }]
     })).toThrow(/evidence|strength|preserve/i);
+    expect(() => InitialBaselineApprovalAuditSchema.parse({
+      ...audit,
+      claimTransitions: [{ ...audit.claimTransitions[0], beforeStatus: "active" }]
+    })).toThrow(/draft|active|status|transition/i);
+    expect(() => InitialBaselineApprovalAuditSchema.parse({
+      ...audit,
+      claimTransitions: [{ ...audit.claimTransitions[0], afterHash: audit.claimTransitions[0].beforeHash }]
+    })).toThrow(/hash|change|different/i);
   });
 
   it("does not permit an approval-time timestamp to alter the expected candidate hash", () => {
