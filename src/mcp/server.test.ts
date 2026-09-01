@@ -7,10 +7,11 @@ import { describe, expect, it } from "vitest";
 import { createResearchServer } from "./server.js";
 import { initializeProject } from "../project/initialize.js";
 import { BaselineStore } from "../storage/baseline-store.js";
-import { ClaimSchema } from "../domain/schemas.js";
+import { ClaimSchema, InitialBaselineApprovalRequestSchema } from "../domain/schemas.js";
 import { buildBaselineCandidate } from "../project/baseline-candidate.js";
 import { parseManifest } from "../project/manifest.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
+import { approveInitialBaseline } from "../project/initial-baseline-approval.js";
 
 const expectedTools = [
   "research_project_init",
@@ -69,6 +70,26 @@ async function createMcpInitialApprovalFixture() {
     expectedEvidenceStrength: "insufficient"
   }));
   return { root, store, candidate, claimApprovals };
+}
+
+function mcpInitialApprovalArguments(fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>, reason: string) {
+  return {
+    projectRoot: fixture.root,
+    candidateId: fixture.candidate.id,
+    expectedCandidateHash: fixture.candidate.candidateHash,
+    claimApprovals: fixture.claimApprovals,
+    reviewer: "project_owner",
+    reason
+  };
+}
+
+function mcpInitialApprovalRequest(fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>, reason: string) {
+  const { projectRoot: _projectRoot, ...approvalFields } = mcpInitialApprovalArguments(fixture, reason);
+  return InitialBaselineApprovalRequestSchema.parse({
+    kind: "initial_baseline_approval_request",
+    projectId: "project_mcp_acme",
+    ...approvalFields
+  });
 }
 
 describe("research-core MCP server", () => {
@@ -244,6 +265,59 @@ describe("research-core MCP server", () => {
       expect((await fixture.store.read("claim_demand")).object.status).toBe("draft");
     } finally {
       await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("returns recovery-required for tampered committed records and prepared partial replay", async () => {
+    for (const target of ["audit", "baseline"] as const) {
+      const fixture = await createMcpInitialApprovalFixture();
+      const { client } = await connectedClient();
+      const reason = `Commit before ${target} tamper`;
+      try {
+        const first = await client.callTool({ name: "research_initial_baseline_approve", arguments: mcpInitialApprovalArguments(fixture, reason) });
+        expect(first.isError).not.toBe(true);
+        let sentinel = "";
+        if (target === "audit") {
+          const auditPointer = (first.structuredContent as { auditPointer: string }).auditPointer;
+          await writeFile(join(fixture.root, auditPointer), "{}\n", "utf8");
+        } else {
+          const baselinePath = join(fixture.root, ".research", "baselines", `${fixture.candidate.id}.json`);
+          const baseline = JSON.parse(await readFile(baselinePath, "utf8"));
+          sentinel = "MCP_BASELINE_TAMPER_SECRET_MUST_NOT_LEAK";
+          baseline.acceptedAt = sentinel;
+          await writeFile(baselinePath, `${JSON.stringify(baseline, null, 2)}\n`, "utf8");
+        }
+        const replay = await client.callTool({ name: "research_initial_baseline_approve", arguments: mcpInitialApprovalArguments(fixture, reason) });
+        expect(replay.isError).toBe(true);
+        expect(replay.content).toEqual([{ type: "text", text: "Error: INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED" }]);
+        if (sentinel) expect(JSON.stringify(replay)).not.toContain(sentinel);
+      } finally {
+        await rm(fixture.root, { recursive: true, force: true });
+      }
+    }
+
+    const prepared = await createMcpInitialApprovalFixture();
+    const { client } = await connectedClient();
+    const reason = "Recover MCP prepared approval";
+    const injection = new Error("MCP_TEST_INJECTION_MUST_NOT_LEAK");
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: prepared.root,
+        candidateId: prepared.candidate.id,
+        request: mcpInitialApprovalRequest(prepared, reason),
+        onStage: async (stage) => {
+          if (stage === "first_claim_replaced") throw injection;
+        }
+      })).rejects.toBe(injection);
+      const supply = await prepared.store.read("claim_supply");
+      const partialSentinel = "MCP_PARTIAL_STATE_SECRET_MUST_NOT_LEAK";
+      await prepared.store.write({ ...supply.object, statement: partialSentinel }, supply.body);
+      const replay = await client.callTool({ name: "research_initial_baseline_approve", arguments: mcpInitialApprovalArguments(prepared, reason) });
+      expect(replay.isError).toBe(true);
+      expect(replay.content).toEqual([{ type: "text", text: "Error: INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED" }]);
+      expect(JSON.stringify(replay)).not.toContain(partialSentinel);
+    } finally {
+      await rm(prepared.root, { recursive: true, force: true });
     }
   });
 

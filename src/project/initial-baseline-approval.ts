@@ -1,5 +1,5 @@
 import { mkdir, readdir, readFile, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { parse as parseYaml, stringify } from "yaml";
 import { canonicalJson } from "../change/assessment-hash.js";
 import {
@@ -39,6 +39,8 @@ import {
 import { parseMarkdownObject, serializeMarkdownObject } from "../storage/markdown-object.js";
 import {
   isOwnedInitialBaselineApprovalJournalTempName,
+  PersistedProjectStateError,
+  ProjectStateRecoveryRequiredError,
   parsePersistedProjectState,
   withInitialBaselineApprovalRecoveryMutex
 } from "../storage/project-state-coordinator.js";
@@ -58,6 +60,29 @@ export type InitialBaselineApprovalStage =
 
 export function compareApprovalClaimIds(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
+}
+
+async function asRecoveryRequired<T>(
+  path: string,
+  operation: () => Promise<T>,
+  preserve?: (error: unknown) => boolean
+): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (
+      preserve?.(error)
+      || error instanceof ProjectStateRecoveryRequiredError
+      || error instanceof PersistedProjectStateError
+    ) {
+      throw error;
+    }
+    throw new ProjectStateRecoveryRequiredError(SafeRelativePathSchema.parse(path));
+  }
+}
+
+function journalRecoveryPath(projectRoot: string, journalPath: string): string {
+  return SafeRelativePathSchema.parse(relative(resolve(projectRoot), resolve(journalPath)).replaceAll("\\", "/"));
 }
 
 export interface InitialBaselineApprovalResult {
@@ -530,6 +555,35 @@ async function findJournalForRequest(input: {
   return match;
 }
 
+async function recoverJournal(input: {
+  projectRoot: string;
+  journalPath: string;
+  journal: InitialBaselineApprovalJournal;
+  onStage?: (
+    stage: InitialBaselineApprovalStage,
+    context: { journalPath: string }
+  ) => Promise<void>;
+}): Promise<InitialBaselineApprovalResult> {
+  let didInjectError = false;
+  let injectedError: unknown;
+  const trackedOnStage = input.onStage
+    ? async (stage: InitialBaselineApprovalStage, context: { journalPath: string }) => {
+      try {
+        await input.onStage!(stage, context);
+      } catch (error) {
+        didInjectError = true;
+        injectedError = error;
+        throw error;
+      }
+    }
+    : undefined;
+  return asRecoveryRequired(
+    journalRecoveryPath(input.projectRoot, input.journalPath),
+    () => recoverForward(input.projectRoot, input.journalPath, input.journal, trackedOnStage),
+    (error) => didInjectError && error === injectedError
+  );
+}
+
 export async function approveInitialBaseline(input: {
   projectRoot: string;
   candidateId: string;
@@ -544,8 +598,9 @@ export async function approveInitialBaseline(input: {
     const candidateId = PortableFileIdentifierSchema.parse(input.candidateId);
     const request = InitialBaselineApprovalRequestSchema.parse(input.request);
     const requestHash = hashRequest(request);
-    const existing = await findJournalForRequest({ projectRoot: input.projectRoot, requestHash, request, candidateId });
-    if (existing) return recoverForward(input.projectRoot, existing.journalPath, existing.journal, input.onStage);
+    const journalDirectory = ".research/initial-baseline-approvals/journals";
+    const existing = await asRecoveryRequired(journalDirectory, () => findJournalForRequest({ projectRoot: input.projectRoot, requestHash, request, candidateId }));
+    if (existing) return recoverJournal({ projectRoot: input.projectRoot, ...existing, onStage: input.onStage });
 
     const preflight = await preflightInitialBaselineApproval({
       projectRoot: input.projectRoot,
@@ -565,6 +620,6 @@ export async function approveInitialBaseline(input: {
     await mkdir(dirname(journalPath), { recursive: true });
     await atomicWriteText(journalPath, `${JSON.stringify(journal, null, 2)}\n`);
     await input.onStage?.("journal_prepared", { journalPath });
-    return recoverForward(input.projectRoot, journalPath, journal, input.onStage);
+    return recoverJournal({ projectRoot: input.projectRoot, journalPath, journal, onStage: input.onStage });
   });
 }

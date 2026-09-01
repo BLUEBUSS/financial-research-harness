@@ -4,11 +4,12 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
 import { CandidateStore } from "./candidates/candidate-store.js";
-import { ClaimSchema, FactCandidateSchema, SourceDocumentSchema } from "./domain/schemas.js";
+import { ClaimSchema, FactCandidateSchema, InitialBaselineApprovalRequestSchema, SourceDocumentSchema } from "./domain/schemas.js";
 import { initializeProject } from "./project/initialize.js";
 import { buildBaselineCandidate } from "./project/baseline-candidate.js";
 import { parseManifest } from "./project/manifest.js";
 import { MarkdownObjectStore } from "./storage/object-store.js";
+import { approveInitialBaseline } from "./project/initial-baseline-approval.js";
 
 async function run(args: string[]) {
   const output: string[] = [];
@@ -59,6 +60,27 @@ async function createInitialApprovalFixture(prefix = "research-cli-initial-appro
   const claimsFile = join(root, "claim-approvals.json");
   await writeFile(claimsFile, `${JSON.stringify({ claimApprovals }, null, 2)}\n`, "utf8");
   return { root, claimStore, candidate, claimApprovals, claimsFile };
+}
+
+function initialApprovalArgs(fixture: Awaited<ReturnType<typeof createInitialApprovalFixture>>, reason: string) {
+  return [
+    "baseline", "approve-initial", fixture.root, fixture.candidate.id,
+    "--reviewer", "project_owner", "--reason", reason,
+    "--expected-candidate-hash", fixture.candidate.candidateHash,
+    "--claims-file", fixture.claimsFile
+  ];
+}
+
+function initialApprovalRequest(fixture: Awaited<ReturnType<typeof createInitialApprovalFixture>>, reason: string) {
+  return InitialBaselineApprovalRequestSchema.parse({
+    kind: "initial_baseline_approval_request",
+    projectId: "project_acme",
+    candidateId: fixture.candidate.id,
+    expectedCandidateHash: fixture.candidate.candidateHash,
+    claimApprovals: fixture.claimApprovals,
+    reviewer: "project_owner",
+    reason
+  });
 }
 
 describe("local research CLI", () => {
@@ -147,6 +169,45 @@ describe("local research CLI", () => {
       expect((await fixture.claimStore.read("claim_demand")).object.status).toBe("draft");
     } finally {
       await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("returns recovery-required for missing committed audit and unexpected prepared state", async () => {
+    const committed = await createInitialApprovalFixture("research-cli-missing-audit-");
+    const committedArgs = initialApprovalArgs(committed, "Commit then replay");
+    try {
+      const first = await run(committedArgs);
+      expect(first.code).toBe(0);
+      const auditPointer = (JSON.parse(first.output) as { auditPointer: string }).auditPointer;
+      await rm(join(committed.root, auditPointer));
+      const replay = await run(committedArgs);
+      expect(replay.code).toBe(1);
+      expect(replay.error).toBe("INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED\n");
+    } finally {
+      await rm(committed.root, { recursive: true, force: true });
+    }
+
+    const prepared = await createInitialApprovalFixture("research-cli-prepared-partial-");
+    const reason = "Recover prepared approval";
+    const injection = new Error("CLI_TEST_INJECTION_MUST_NOT_LEAK");
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: prepared.root,
+        candidateId: prepared.candidate.id,
+        request: initialApprovalRequest(prepared, reason),
+        onStage: async (stage) => {
+          if (stage === "first_claim_replaced") throw injection;
+        }
+      })).rejects.toBe(injection);
+      const supply = await prepared.claimStore.read("claim_supply");
+      const partialSentinel = "CLI_PARTIAL_STATE_SECRET_MUST_NOT_LEAK";
+      await prepared.claimStore.write({ ...supply.object, statement: partialSentinel }, supply.body);
+      const replay = await run(initialApprovalArgs(prepared, reason));
+      expect(replay.code).toBe(1);
+      expect(replay.error).toBe("INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED\n");
+      expect(replay.output + replay.error).not.toContain(partialSentinel);
+    } finally {
+      await rm(prepared.root, { recursive: true, force: true });
     }
   });
 

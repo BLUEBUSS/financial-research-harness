@@ -968,7 +968,7 @@ describe("recoverable initial baseline approval", () => {
         candidateId: first.candidate.id,
         request: first.request,
         now: "2026-09-01T04:00:00Z"
-      })).rejects.toThrow(/multiple|journal|request hash/i);
+      })).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED", path: ".research/initial-baseline-approvals/journals" });
       expect(parseManifest(await readFile(join(first.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
     } finally {
       await rm(first.root, { recursive: true, force: true });
@@ -1025,6 +1025,40 @@ describe("recoverable initial baseline approval", () => {
       expect((await project.store.read("claim_supply")).object.version).toBe(3);
     } finally {
       await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies missing committed records and unexpected prepared state as recovery-required", async () => {
+    const committed = await createApprovalProject();
+    try {
+      const approval = await approveInitialBaseline({ projectRoot: committed.root, candidateId: committed.candidate.id, request: committed.request, now: "2026-09-01T02:00:00Z" });
+      await rm(approval.auditPath);
+      const failure = await approveInitialBaseline({ projectRoot: committed.root, candidateId: committed.candidate.id, request: committed.request, now: "2026-09-01T03:00:00Z" }).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+      expect((failure as { path: string }).path).toMatch(/^\.research\/initial-baseline-approvals\/journals\//);
+    } finally {
+      await rm(committed.root, { recursive: true, force: true });
+    }
+
+    const prepared = await createApprovalProject();
+    const injection = new Error("test injection must remain unwrapped");
+    try {
+      await expect(approveInitialBaseline({
+        projectRoot: prepared.root,
+        candidateId: prepared.candidate.id,
+        request: prepared.request,
+        now: "2026-09-01T02:00:00Z",
+        onStage: async (stage) => {
+          if (stage === "first_claim_replaced") throw injection;
+        }
+      })).rejects.toBe(injection);
+      const supply = await prepared.store.read("claim_supply");
+      await prepared.store.write({ ...supply.object, statement: "unexpected partial recovery state" }, supply.body);
+      const failure = await approveInitialBaseline({ projectRoot: prepared.root, candidateId: prepared.candidate.id, request: prepared.request, now: "2026-09-01T03:00:00Z" }).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+      expect((failure as { path: string }).path).toMatch(/^\.research\/initial-baseline-approvals\/journals\//);
+    } finally {
+      await rm(prepared.root, { recursive: true, force: true });
     }
   });
 
