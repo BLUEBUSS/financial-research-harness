@@ -354,6 +354,26 @@ describe("initial baseline approval contracts", () => {
     expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), unexpected: true })).toThrow();
   });
 
+  it("bounds initial approval identifiers, review text, and Claim count", () => {
+    expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), projectId: `p${"x".repeat(128)}` })).toThrow(/128|project/i);
+    expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), candidateId: `c${"x".repeat(128)}` })).toThrow(/128|candidate/i);
+    expect(() => InitialBaselineApprovalRequestSchema.parse({
+      ...request(),
+      claimApprovals: [{ ...request().claimApprovals[0], claimId: `c${"x".repeat(128)}` }]
+    })).toThrow(/128|claim/i);
+    expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), reviewer: "r".repeat(129) })).toThrow(/128|reviewer/i);
+    expect(() => InitialBaselineApprovalRequestSchema.parse({ ...request(), reason: "r".repeat(2001) })).toThrow(/2000|reason/i);
+    expect(() => InitialBaselineApprovalRequestSchema.parse({
+      ...request(),
+      claimApprovals: Array.from({ length: 101 }, (_, index) => ({
+        claimId: `claim_${index}`,
+        expectedVersion: 1,
+        expectedClaimHash: index.toString(16).padStart(64, "0"),
+        expectedEvidenceStrength: "insufficient"
+      }))
+    })).toThrow(/100|claim/i);
+  });
+
   it("requires an auditable version increment while preserving evidence strength", () => {
     const audit = {
       kind: "initial_baseline_approval_audit" as const,

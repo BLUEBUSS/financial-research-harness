@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -78,6 +78,39 @@ describe("research-core MCP server", () => {
 
     expect(result.tools.map((tool) => tool.name).sort()).toEqual([...expectedTools].sort());
     expect(result.tools.every((tool) => tool.description)).toBe(true);
+    const approval = result.tools.find((tool) => tool.name === "research_initial_baseline_approve");
+    const inputSchema = approval?.inputSchema as {
+      type?: string;
+      required?: string[];
+      additionalProperties?: boolean;
+      properties?: Record<string, Record<string, unknown>>;
+    };
+    expect(inputSchema).toMatchObject({ type: "object", additionalProperties: true });
+    expect([...(inputSchema.required ?? [])].sort()).toEqual([
+      "candidateId", "claimApprovals", "expectedCandidateHash", "projectRoot", "reason", "reviewer"
+    ]);
+    expect(Object.keys(inputSchema.properties ?? {}).sort()).toEqual([
+      "candidateId", "claimApprovals", "expectedCandidateHash", "projectRoot", "reason", "reviewer"
+    ]);
+    expect(inputSchema.properties).toMatchObject({
+      projectRoot: { type: "string", maxLength: 4096 },
+      candidateId: { type: "string", maxLength: 128 },
+      expectedCandidateHash: { type: "string", minLength: 64, maxLength: 64 },
+      reviewer: { type: "string", maxLength: 128 },
+      reason: { type: "string", maxLength: 2000 },
+      claimApprovals: { type: "array", minItems: 1, maxItems: 100 }
+    });
+    const approvalsSchema = inputSchema.properties?.claimApprovals as { items?: { required?: string[]; additionalProperties?: boolean; properties?: Record<string, Record<string, unknown>> } };
+    expect(approvalsSchema.items).toMatchObject({ additionalProperties: true });
+    expect([...(approvalsSchema.items?.required ?? [])].sort()).toEqual([
+      "claimId", "expectedClaimHash", "expectedEvidenceStrength", "expectedVersion"
+    ]);
+    expect(approvalsSchema.items?.properties).toMatchObject({
+      claimId: { type: "string", maxLength: 128 },
+      expectedVersion: { type: "integer", minimum: 1 },
+      expectedClaimHash: { type: "string", minLength: 64, maxLength: 64 },
+      expectedEvidenceStrength: { type: "string", enum: ["insufficient", "weak", "moderate", "strong", "conflicted"] }
+    });
   });
 
   it("invokes project init and returns a bounded structured summary", async () => {
@@ -184,6 +217,69 @@ describe("research-core MCP server", () => {
       expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(fixture.candidate.id);
     } finally {
       await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies a malformed manifest as recovery-required without leaking its content", async () => {
+    const fixture = await createMcpInitialApprovalFixture();
+    const { client } = await connectedClient();
+    const manifestSentinel = "MALFORMED_MANIFEST_SECRET_MUST_NOT_LEAK";
+    try {
+      await writeFile(join(fixture.root, "research-project.yaml"), `not: [valid\n${manifestSentinel}`, "utf8");
+      const result = await client.callTool({
+        name: "research_initial_baseline_approve",
+        arguments: {
+          projectRoot: fixture.root,
+          candidateId: fixture.candidate.id,
+          expectedCandidateHash: fixture.candidate.candidateHash,
+          claimApprovals: fixture.claimApprovals,
+          reviewer: "project_owner",
+          reason: "Review"
+        }
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content).toEqual([{ type: "text", text: "Error: INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED" }]);
+      expect(JSON.stringify(result)).not.toContain(manifestSentinel);
+      await expect(access(join(fixture.root, ".research", "initial-baseline-approvals", "audits"))).rejects.toThrow();
+      expect((await fixture.store.read("claim_demand")).object.status).toBe("draft");
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects oversized approval fields without persistence or raw values", async () => {
+    const cases = [
+      { name: "project root", mutate: () => ({ projectRoot: `C:\\OVERSIZED_PROJECT_ROOT_SENTINEL_${"x".repeat(4097)}` }), sentinel: "OVERSIZED_PROJECT_ROOT_SENTINEL" },
+      { name: "reviewer", mutate: () => ({ reviewer: `OVERSIZED_REVIEWER_SENTINEL_${"x".repeat(129)}` }), sentinel: "OVERSIZED_REVIEWER_SENTINEL" },
+      { name: "reason", mutate: () => ({ reason: `OVERSIZED_REASON_SENTINEL_${"x".repeat(2001)}` }), sentinel: "OVERSIZED_REASON_SENTINEL" },
+      { name: "claim approvals", mutate: (fixture: Awaited<ReturnType<typeof createMcpInitialApprovalFixture>>) => ({
+        claimApprovals: Array.from({ length: 101 }, (_, index) => ({ ...fixture.claimApprovals[0], claimId: `claim_${index}` }))
+      }), sentinel: "OVERSIZED_ARRAY_SENTINEL" }
+    ];
+    for (const testCase of cases) {
+      const fixture = await createMcpInitialApprovalFixture();
+      const { client } = await connectedClient();
+      try {
+        const result = await client.callTool({
+          name: "research_initial_baseline_approve",
+          arguments: {
+            projectRoot: fixture.root,
+            candidateId: fixture.candidate.id,
+            expectedCandidateHash: fixture.candidate.candidateHash,
+            claimApprovals: fixture.claimApprovals,
+            reviewer: "project_owner",
+            reason: "Review",
+            ...testCase.mutate(fixture)
+          }
+        });
+        expect(result.isError, testCase.name).toBe(true);
+        expect(result.content, testCase.name).toEqual([{ type: "text", text: "Error: INITIAL_BASELINE_APPROVAL_REJECTED" }]);
+        expect(JSON.stringify(result), testCase.name).not.toContain(testCase.sentinel);
+        await expect(access(join(fixture.root, ".research", "initial-baseline-approvals", "audits"))).rejects.toThrow();
+        expect((await fixture.store.read("claim_demand")).object.status).toBe("draft");
+      } finally {
+        await rm(fixture.root, { recursive: true, force: true });
+      }
     }
   });
 

@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { importSourceDocument } from "./source/import-source.js";
 import { initializeProject } from "./project/initialize.js";
@@ -13,6 +13,7 @@ import { CandidateStore } from "./candidates/candidate-store.js";
 import {
   CandidateReviewActionSchema,
   CandidateStatusSchema,
+  InitialBaselineApprovalFieldsSchema,
   InitialBaselineApprovalRequestSchema,
   InitialBaselineClaimApprovalSchema,
   PortableFileIdentifierSchema,
@@ -21,7 +22,12 @@ import {
 import { bootstrapProject } from "./dogfood/bootstrap.js";
 import { dogfoodStatus, runDogfood } from "./dogfood/run.js";
 import { resetDogfood } from "./dogfood/reset.js";
-import { approveInitialBaseline, type InitialBaselineApprovalResult } from "./project/initial-baseline-approval.js";
+import { approveInitialBaseline } from "./project/initial-baseline-approval.js";
+import {
+  assembleInitialBaselineApprovalSummary,
+  initialBaselineApprovalFailureCode,
+  readInitialBaselineApprovalProjectId
+} from "./project/initial-baseline-approval-adapter.js";
 import { z } from "zod";
 
 export interface CliIO {
@@ -74,31 +80,6 @@ function strictOptions(args: string[], allowed: readonly string[]): Record<strin
   return parsed;
 }
 
-function initialBaselineApprovalSummary(result: InitialBaselineApprovalResult) {
-  return {
-    approvalId: result.approvalId,
-    candidateId: result.audit.candidateId,
-    candidateHash: result.audit.candidateHash,
-    acceptedBaselineId: result.baseline.id,
-    claimVersions: result.baseline.claimVersions,
-    counts: {
-      claims: Object.keys(result.baseline.claimVersions).length,
-      facts: result.baseline.factIds.length,
-      relationships: result.baseline.relationshipIds.length,
-      watchpoints: result.baseline.watchpointIds.length
-    },
-    auditPointer: `.research/initial-baseline-approvals/audits/${result.approvalId}.json`,
-    journalPointer: `.research/initial-baseline-approvals/journals/${result.approvalId}.json`
-  };
-}
-
-function initialBaselineApprovalFailureCode(error: unknown): string {
-  const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
-  return code === "PROJECT_STATE_RECOVERY_REQUIRED" || code === "PROJECT_STATE_PARSE_FAILED"
-    ? "INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED"
-    : "INITIAL_BASELINE_APPROVAL_REJECTED";
-}
-
 export async function runCli(args: string[], io: CliIO = {
   stdout: (value) => process.stdout.write(value),
   stderr: (value) => process.stderr.write(value)
@@ -137,7 +118,7 @@ export async function runCli(args: string[], io: CliIO = {
     if (command === "baseline" && first === "approve-initial") {
       const projectRoot = second;
       const candidateId = args[3];
-      let request;
+      let approvalFields;
       let resolvedProjectRoot: string;
       try {
         if (!projectRoot || !candidateId) throw new Error("missing required positional arguments");
@@ -145,10 +126,11 @@ export async function runCli(args: string[], io: CliIO = {
         const values = strictOptions(args.slice(4), ["--reviewer", "--reason", "--expected-candidate-hash", "--claims-file"]);
         const claimsFile = values["--claims-file"]!;
         if (claimsFile.trim().startsWith("{") || claimsFile.trim().startsWith("[")) throw new Error("claims file must be a file path");
-        const claims = InitialBaselineClaimsFileSchema.parse(JSON.parse(await readFile(resolve(claimsFile), "utf8")));
-        request = InitialBaselineApprovalRequestSchema.parse({
-          kind: "initial_baseline_approval_request",
-          projectId: await projectIdFor(resolvedProjectRoot),
+        const resolvedClaimsFile = resolve(claimsFile);
+        const claimsFileStat = await stat(resolvedClaimsFile);
+        if (!claimsFileStat.isFile() || claimsFileStat.size > 256 * 1024) throw new Error("claims file is too large");
+        const claims = InitialBaselineClaimsFileSchema.parse(JSON.parse(await readFile(resolvedClaimsFile, "utf8")));
+        approvalFields = InitialBaselineApprovalFieldsSchema.parse({
           candidateId: PortableFileIdentifierSchema.parse(candidateId),
           expectedCandidateHash: values["--expected-candidate-hash"],
           claimApprovals: claims.claimApprovals,
@@ -160,8 +142,13 @@ export async function runCli(args: string[], io: CliIO = {
         return 1;
       }
       try {
+        const request = InitialBaselineApprovalRequestSchema.parse({
+          kind: "initial_baseline_approval_request",
+          projectId: await readInitialBaselineApprovalProjectId(resolvedProjectRoot),
+          ...approvalFields
+        });
         const result = await approveInitialBaseline({ projectRoot: resolvedProjectRoot, candidateId, request });
-        write(io, initialBaselineApprovalSummary(result));
+        write(io, assembleInitialBaselineApprovalSummary(resolvedProjectRoot, result));
         return 0;
       } catch (error) {
         io.stderr?.(`${initialBaselineApprovalFailureCode(error)}\n`);

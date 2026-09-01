@@ -111,6 +111,45 @@ describe("local research CLI", () => {
     }
   });
 
+  it("rejects an oversized claims file before approval", async () => {
+    const fixture = await createInitialApprovalFixture("research-cli-oversized-claims-");
+    try {
+      const valid = JSON.stringify({ claimApprovals: fixture.claimApprovals });
+      await writeFile(fixture.claimsFile, `${valid}${" ".repeat(256 * 1024)}`, "utf8");
+      const result = await run([
+        "baseline", "approve-initial", fixture.root, fixture.candidate.id,
+        "--reviewer", "project_owner", "--reason", "Review",
+        "--expected-candidate-hash", fixture.candidate.candidateHash,
+        "--claims-file", fixture.claimsFile
+      ]);
+      expect(result.code).toBe(1);
+      expect(result.error).toBe("INITIAL_BASELINE_APPROVAL_INPUT_INVALID\n");
+      expect((await fixture.claimStore.read("claim_demand")).object.status).toBe("draft");
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies a malformed manifest as recovery-required without leaking its content", async () => {
+    const fixture = await createInitialApprovalFixture("research-cli-malformed-manifest-");
+    const manifestSentinel = "CLI_MANIFEST_SECRET_MUST_NOT_LEAK";
+    try {
+      await writeFile(join(fixture.root, "research-project.yaml"), `not: [valid\n${manifestSentinel}`, "utf8");
+      const result = await run([
+        "baseline", "approve-initial", fixture.root, fixture.candidate.id,
+        "--reviewer", "project_owner", "--reason", "Review",
+        "--expected-candidate-hash", fixture.candidate.candidateHash,
+        "--claims-file", fixture.claimsFile
+      ]);
+      expect(result.code).toBe(1);
+      expect(result.error).toBe("INITIAL_BASELINE_APPROVAL_RECOVERY_REQUIRED\n");
+      expect(result.output + result.error).not.toContain(manifestSentinel);
+      expect((await fixture.claimStore.read("claim_demand")).object.status).toBe("draft");
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
   it("fails closed on invalid initial baseline approval files and stale or partial approvals", async () => {
     const cases = [
       {

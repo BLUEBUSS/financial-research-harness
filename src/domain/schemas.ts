@@ -462,21 +462,35 @@ export const BaselineCandidateSchema = BaselineCandidateSnapshotSchema.safeExten
   candidateHash: sha256Hash
 }).strict();
 
+const InitialBaselineApprovalProjectIdSchema = safeId.refine(
+  (value) => value.length <= 128,
+  "initial baseline approval project ID must be at most 128 characters"
+);
+
+const InitialBaselineApprovalPortableIdSchema = PortableFileIdentifierSchema.refine(
+  (value) => value.length <= 128,
+  "initial baseline approval ID must be at most 128 characters"
+);
+
 export const InitialBaselineClaimApprovalSchema = z.object({
-  claimId: PortableFileIdentifierSchema,
+  claimId: InitialBaselineApprovalPortableIdSchema,
   expectedVersion: z.number().int().positive(),
   expectedClaimHash: sha256Hash,
   expectedEvidenceStrength: EvidenceStrengthSchema
 }).strict();
 
+export const InitialBaselineApprovalFieldsSchema = z.object({
+  candidateId: InitialBaselineApprovalPortableIdSchema,
+  expectedCandidateHash: sha256Hash,
+  claimApprovals: z.array(InitialBaselineClaimApprovalSchema).min(1).max(100),
+  reviewer: nonBlankString.max(128),
+  reason: nonBlankString.max(2000)
+}).strict();
+
 export const InitialBaselineApprovalRequestSchema = z.object({
   kind: z.literal("initial_baseline_approval_request"),
-  projectId: safeId,
-  candidateId: PortableFileIdentifierSchema,
-  expectedCandidateHash: sha256Hash,
-  claimApprovals: z.array(InitialBaselineClaimApprovalSchema).min(1),
-  reviewer: nonBlankString,
-  reason: nonBlankString
+  projectId: InitialBaselineApprovalProjectIdSchema,
+  ...InitialBaselineApprovalFieldsSchema.shape
 }).strict().superRefine((request, context) => {
   requireUniqueIds(request.claimApprovals.map((approval) => approval.claimId), context, ["claimApprovals"], "claim approvals");
 });
