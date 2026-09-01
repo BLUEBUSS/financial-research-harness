@@ -739,6 +739,40 @@ describe("recoverable initial baseline approval", () => {
     }
   });
 
+  for (const target of ["audit.reason", "claim.after", "manifest.afterContent"] as const) {
+    it(`blocks ordinary writers when committed journal deep field ${target} is tampered`, async () => {
+      const project = await createApprovalProject();
+      try {
+        const approval = await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" });
+        const journal = JSON.parse(await readFile(approval.journalPath, "utf8"));
+        if (target === "audit.reason") journal.audit.reason = "tampered deep audit reason";
+        if (target === "claim.after") journal.claims[0].after.object.statement = "tampered deep Claim after";
+        if (target === "manifest.afterContent") journal.manifest.afterContent += "tampered: true\n";
+        await writeFile(approval.journalPath, `${JSON.stringify(journal, null, 2)}\n`, "utf8");
+
+        const candidateId = `candidate_blocked_${target.replaceAll(".", "_")}`;
+        await expect(buildBaselineCandidate({ projectRoot: project.root, candidateId, now: "2026-09-01T03:00:00Z" })).rejects.toMatchObject({ code: "PROJECT_STATE_RECOVERY_REQUIRED" });
+        expect(await pathExists(join(project.root, ".research", "baseline-candidates", `${candidateId}.json`))).toBe(false);
+      } finally {
+        await rm(project.root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("does not let the named approval recovery path bypass prepared journal integrity", async () => {
+    const project = await createApprovalProject();
+    try {
+      const prepared = await prepareInterruptedApproval(project, "2026-09-01T02:00:00Z");
+      prepared.journal.claims[0].after.object.statement = "tampered prepared Claim";
+      await writeFile(prepared.journalPath, `${JSON.stringify(prepared.journal, null, 2)}\n`, "utf8");
+
+      await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T03:00:00Z" })).rejects.toThrow(/integrity|journal|hash|recovery/i);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
   it("blocks all baseline-bound writers after pointer commit until approval recovery creates the receipt", async () => {
     const project = await createApprovalProject();
     const promotionFixture = await setupConcurrentFactPromotion(project);
@@ -976,6 +1010,14 @@ describe("recoverable initial baseline approval", () => {
 
   it("uses ordinal code-unit Claim ordering for case-sensitive identifiers", () => {
     expect(["claim_i", "claim_I"].sort(compareApprovalClaimIds)).toEqual(["claim_I", "claim_i"]);
+  });
+
+  it("does not expose a generic prepared-transaction bypass on the ordinary project mutex", () => {
+    expect(withProjectStateMutex.length).toBe(2);
+    if (false) {
+      // @ts-expect-error prepared approval recovery is available only through the named recovery coordinator
+      void withProjectStateMutex("unused", async () => undefined, { allowPreparedInitialBaselineApproval: true });
+    }
   });
 
   it("replays a committed approval from immutable records after later legitimate project evolution", async () => {
