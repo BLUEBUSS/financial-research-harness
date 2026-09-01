@@ -7,12 +7,12 @@
 | 工作流 | 状态 | 当前证据 |
 | --- | --- | --- |
 | Research Core / trust boundaries | 已完成 | offline tests、tamper/concurrency/fail-closed gates |
-| Parser-first ingestion | 已完成，真实校准中 | 两份 SEC baseline 已锁定；6,753 artifacts |
-| Candidate review / Fact promotion | 已完成 | synthetic end-to-end；真实候选待生成 |
+| Parser-first ingestion | 已完成真实 baseline 校准 | 两份 SEC baseline 已锁定；xbrl-v2 consolidated locators 10/10 |
+| Candidate review / Fact promotion | 已完成真实 baseline 审核 | 10/10 用户接受；10 个 Verified Facts 已晋升 |
 | Baseline/update/scanner/proposal | 离线完成 | synthetic five-source replay + new baseline pointer |
-| Real NVIDIA baseline | 进行中 | 下载完成；profile/context contract 待校准；0 candidates |
-| Real update / three sessions | 未开始 | 需先完成人工 baseline review |
-| Custom frontend | 未开始 | baseline 候选稳定后进入最小 Review Console |
+| Real NVIDIA baseline | Claim 激活已确认，等待安全执行 | baseline candidate 已生成；2 条 Claim 将保持 insufficient |
+| Real update / three sessions | 未开始 | 需先完成初始 baseline 原子审批；live SEC 环境仍需核验 |
+| Custom frontend | 已批准并进入实施计划 | local API + React/Vite Review Console |
 
 ## 下一产品里程碑
 
