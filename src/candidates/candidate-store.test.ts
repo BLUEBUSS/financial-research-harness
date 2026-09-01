@@ -1,9 +1,11 @@
 import { mkdir, readFile, rm, writeFile, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { CandidateStore } from "./candidate-store.js";
 import { FactCandidateSchema, SourceDocumentSchema, type FactCandidate } from "../domain/schemas.js";
+import { withProjectStateMutex } from "../storage/project-state-coordinator.js";
 
 const sourceHash = "f".repeat(64);
 
@@ -84,6 +86,35 @@ describe("candidate state and promotion store", () => {
       expect((await readFile(join(root, "extracted", "documents", "doc_candidate", "facts.jsonl"), "utf8")).split(/\r?\n/).filter(Boolean)).toHaveLength(1);
       expect(reviewed.object.status).toBe("accepted");
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("takes the project mutex outside the candidate mutex for Fact promotion", async () => {
+    const root = await mkdtemp(join(tmpdir(), "candidate-store-project-lock-"));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await setup(root);
+      const store = new CandidateStore({ root, projectId: "project_example" });
+      const created = await store.create(candidate({ id: "candidate_project_lock" }));
+      await store.review(created.id, { action: "accept", reviewer: "user_1", reason: "Confirmed.", expectedVersion: created.version, expectedHash: store.hash(created) });
+      const source = SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", "doc_candidate", "metadata.json"), "utf8")));
+      let signalLocked!: () => void;
+      const locked = new Promise<void>((resolve) => { signalLocked = resolve; });
+      const holder = withProjectStateMutex(root, async () => {
+        signalLocked();
+        await held;
+      });
+      await locked;
+      const promotion = store.promote(created.id, { sourceDocument: source, expectedSubjectEntityId: "entity_example" });
+
+      expect(await Promise.race([promotion.then(() => "settled"), delay(75).then(() => "blocked")])).toBe("blocked");
+      release();
+      await holder;
+      await expect(promotion).resolves.toMatchObject({ id: `fact_${created.id}` });
+    } finally {
+      release?.();
       await rm(root, { recursive: true, force: true });
     }
   });

@@ -7,6 +7,7 @@ import { CandidateReviewActionSchema, FactSchema, CandidateReviewEventSchema, Fa
 import { validateFact } from "../evidence/fact-gate.js";
 import { withFileMutex } from "../storage/file-mutex.js";
 import { atomicWriteText } from "../storage/atomic-write.js";
+import { withProjectStateMutex } from "../storage/project-state-coordinator.js";
 import { actionStatus, candidateTransition } from "./review.js";
 
 const CandidateStateSchema = z.object({
@@ -339,7 +340,8 @@ export class CandidateStore {
   }
 
   async promote(id: string, input?: CandidatePromotionInput): Promise<Fact> {
-    return withFileMutex(statePaths(this.input.root).mutex, async () => {
+    // Fixed lock order: project state outer, candidate state inner.
+    return withProjectStateMutex(this.input.root, () => withFileMutex(statePaths(this.input.root).mutex, async () => {
       const state = await readStateUnlocked(this.input.root, this.input.projectId);
       const candidate = state.candidates.find((item) => item.id === id);
       if (!candidate) throw new Error(`candidate not found: ${id}`);
@@ -377,6 +379,6 @@ export class CandidateStore {
       const promoted = FactCandidateSchema.parse({ ...candidate, promotedFactId: fact.id });
       await writeStateUnlocked(this.input.root, { ...state, candidates: state.candidates.map((item) => item.id === id ? promoted : item) }, this.input.projectId);
       return fact;
-    });
+    }));
   }
 }

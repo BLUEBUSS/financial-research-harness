@@ -1,6 +1,7 @@
 import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ZodType } from "zod";
 import { describe, expect, it } from "vitest";
 import { BaselineCandidateSchema, ClaimSchema, RelationshipSchema, WatchpointSchema } from "../domain/schemas.js";
@@ -217,6 +218,32 @@ describe("baseline candidate builder", () => {
     }
   });
 
+  it("holds the project mutex across baseline candidate snapshot reads and writes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-candidate-project-lock-"));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await initializeProject({ root, id: "project_acme", name: "Acme Research", primaryEntity: { id: "entity_acme", type: "company", name: "Acme Corporation", aliases: [], identifiers: { registry: "acme" } }, now: "2026-08-30T00:00:00Z" });
+      await new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema }).write({ ...activeClaim, status: "draft" }, "# Claim\n");
+      let signalLocked!: () => void;
+      const locked = new Promise<void>((resolve) => { signalLocked = resolve; });
+      const holder = withProjectStateMutex(root, async () => {
+        signalLocked();
+        await held;
+      });
+      await locked;
+      const build = buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_locked", now: "2026-08-30T01:00:00Z" });
+
+      expect(await Promise.race([build.then(() => "settled"), delay(75).then(() => "blocked")])).toBe("blocked");
+      release();
+      await holder;
+      await expect(build).resolves.toMatchObject({ id: "candidate_locked" });
+    } finally {
+      release?.();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("rejects direct legacy promotion when any current Claim is still draft", async () => {
     const root = await mkdtemp(join(tmpdir(), "research-promote-draft-"));
     try {
@@ -302,7 +329,7 @@ describe("baseline candidate builder", () => {
         serializeMarkdownObject({ ...activeClaim, unexpectedField: "must fail" }, "# Claim body\n"),
         "utf8"
       );
-      await expect(buildBaselineCandidate({ projectRoot: claimRoot, candidateId: "candidate_acme" })).rejects.toThrow(/unrecognized|unknown|strict/i);
+      await expect(buildBaselineCandidate({ projectRoot: claimRoot, candidateId: "candidate_acme" })).rejects.toThrow(/unrecognized|unknown|strict|persisted state/i);
     } finally {
       await rm(claimRoot, { recursive: true, force: true });
     }
@@ -313,7 +340,7 @@ describe("baseline candidate builder", () => {
       const factsPath = join(factRoot, "extracted", "documents", "doc_1", "facts.jsonl");
       await mkdir(join(factRoot, "extracted", "documents", "doc_1"), { recursive: true });
       await writeFile(factsPath, `${JSON.stringify({ ...fact, unexpectedField: "must fail" })}\n`, "utf8");
-      await expect(buildBaselineCandidate({ projectRoot: factRoot, candidateId: "candidate_acme" })).rejects.toThrow(/unrecognized|unknown|strict/i);
+      await expect(buildBaselineCandidate({ projectRoot: factRoot, candidateId: "candidate_acme" })).rejects.toThrow(/unrecognized|unknown|strict|persisted state/i);
     } finally {
       await rm(factRoot, { recursive: true, force: true });
     }

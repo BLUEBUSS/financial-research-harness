@@ -2,14 +2,17 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promise
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { canonicalJson } from "../change/assessment-hash.js";
 import {
   ClaimSchema,
+  FactCandidateSchema,
   FactSchema,
   InitialBaselineApprovalAuditSchema,
   InitialBaselineApprovalRequestSchema,
   RelationshipSchema,
+  SourceDocumentSchema,
   WatchpointSchema,
   type Claim,
   type BaselineCandidate,
@@ -24,8 +27,10 @@ import {
 import { initializeProject } from "./initialize.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 import { BaselineStore } from "../storage/baseline-store.js";
+import { CandidateStore } from "../candidates/candidate-store.js";
 import { parseManifest } from "./manifest.js";
 import { approveInitialBaseline, compareApprovalClaimIds, type InitialBaselineApprovalStage } from "./initial-baseline-approval.js";
+import { PersistedProjectStateError, withProjectStateMutex } from "../storage/project-state-coordinator.js";
 
 const claims: Claim[] = [
   {
@@ -215,6 +220,45 @@ async function activateJournalClaims(
   journal: { claims: Array<{ after: { object: Claim; body: string } }> }
 ): Promise<void> {
   for (const entry of journal.claims) await project.store.write(entry.after.object, entry.after.body);
+}
+
+async function setupConcurrentFactPromotion(project: Awaited<ReturnType<typeof createApprovalProject>>) {
+  const sourceHash = "e".repeat(64);
+  const source = SourceDocumentSchema.parse({
+    id: "source_concurrent",
+    title: "Concurrent synthetic source",
+    sourceClass: "primary",
+    publisher: "Example",
+    observedAt: "2026-09-01T00:00:00Z",
+    originalPath: "sources/concurrent.html",
+    contentHash: sourceHash,
+    parseStatus: "parsed"
+  });
+  const candidate = FactCandidateSchema.parse({
+    kind: "fact_candidate",
+    id: "candidate_concurrent_fact",
+    version: 1,
+    candidateType: "structured",
+    riskTier: "high",
+    status: "pending_review",
+    subjectEntityId: "entity_acme",
+    predicate: "concurrent_metric",
+    value: "2",
+    unit: "USD",
+    period: "FY2026",
+    sourceClass: "primary",
+    sourceArtifactIds: ["artifact_concurrent"],
+    provenance: [{ artifactId: "artifact_concurrent", sourceDocumentId: source.id, sourceHash, sourceClass: "primary", locator: { sourceHash, concept: "ex:Metric", contextId: "ctx", occurrence: 1 }, parserName: "inline-xbrl", parserVersion: "xbrl-v2" }],
+    ruleId: "rule_concurrent",
+    inputHash: sourceHash,
+    profileId: "profile_concurrent",
+    profileHash: "1".repeat(64),
+    ruleHash: "2".repeat(64)
+  });
+  const store = new CandidateStore({ root: project.root, projectId: "project_acme" });
+  await store.create(candidate);
+  await store.review(candidate.id, { action: "accept", reviewer: "project_owner", reason: "Concurrent promotion test.", expectedVersion: candidate.version, expectedHash: store.hash(candidate) });
+  return { store, source, candidate };
 }
 
 describe("initial baseline approval contracts", () => {
@@ -441,7 +485,7 @@ describe("recoverable initial baseline approval", () => {
       const project = await createApprovalProject();
       try {
         await testCase.mutate(project);
-        await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" })).rejects.toThrow(/draft|accepted|unknown|unrecognized|stale|binding/i);
+        await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" })).rejects.toThrow(/draft|accepted|unknown|unrecognized|stale|binding|persisted state/i);
         expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(testCase.expectedPointer);
       } finally {
         await rm(project.root, { recursive: true, force: true });
@@ -694,6 +738,35 @@ describe("recoverable initial baseline approval", () => {
     }
   });
 
+  it("removes only an owned atomic journal temp left before domain writes", async () => {
+    const project = await createApprovalProject();
+    const journals = join(project.root, ".research", "initial-baseline-approvals", "journals");
+    const ownedTemp = join(journals, `initial_baseline_${"a".repeat(64)}.json.123e4567-e89b-42d3-a456-426614174000.tmp`);
+    try {
+      await mkdir(journals, { recursive: true });
+      await writeFile(ownedTemp, "partial journal temp", "utf8");
+      const result = await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" });
+
+      expect(result.baseline.id).toBe(project.candidate.id);
+      expect(await pathExists(ownedTemp)).toBe(false);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not generalize atomic temp cleanup to an unowned temp name", async () => {
+    const project = await createApprovalProject();
+    const journals = join(project.root, ".research", "initial-baseline-approvals", "journals");
+    try {
+      await mkdir(journals, { recursive: true });
+      await writeFile(join(journals, "unrelated.tmp"), "must not be ignored", "utf8");
+      await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" })).rejects.toThrow(/unexpected|journal|entry/i);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
   it("is idempotent for repeated and concurrent identical requests", async () => {
     const project = await createApprovalProject();
     try {
@@ -719,5 +792,89 @@ describe("recoverable initial baseline approval", () => {
 
   it("uses ordinal code-unit Claim ordering for case-sensitive identifiers", () => {
     expect(["claim_i", "claim_I"].sort(compareApprovalClaimIds)).toEqual(["claim_I", "claim_i"]);
+  });
+
+  it("replays a committed approval from immutable records after later legitimate project evolution", async () => {
+    const project = await createApprovalProject();
+    try {
+      const first = await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" });
+      const demand = await project.store.read("claim_demand");
+      await project.store.write({ ...demand.object, statement: "Legitimate later Claim update.", version: demand.object.version + 1, updatedAt: "2026-09-02T00:00:00Z" }, demand.body);
+      const factsPath = join(project.root, "extracted", "documents", "source_primary", "facts.jsonl");
+      await writeFile(factsPath, `${await readFile(factsPath, "utf8")}${JSON.stringify({ id: "fact_later", subjectEntityId: "entity_acme", predicate: "later_fact", value: "1", sourceDocumentId: "source_primary", sourceLocator: "later:1", extractionStatus: "reviewed" })}\n`, "utf8");
+      const manifestPath = join(project.root, "research-project.yaml");
+      await writeFile(manifestPath, (await readFile(manifestPath, "utf8")).replace(`acceptedBaselineId: ${project.candidate.id}`, "acceptedBaselineId: baseline_later"), "utf8");
+      const evolvedClaim = await readFile(project.store.pathFor("claim_demand"), "utf8");
+      const evolvedFacts = await readFile(factsPath, "utf8");
+      const evolvedManifest = await readFile(manifestPath, "utf8");
+
+      const replayed = await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-03T00:00:00Z" });
+      expect(replayed).toEqual(first);
+      expect(await readFile(project.store.pathFor("claim_demand"), "utf8")).toBe(evolvedClaim);
+      expect(await readFile(factsPath, "utf8")).toBe(evolvedFacts);
+      expect(await readFile(manifestPath, "utf8")).toBe(evolvedManifest);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  for (const target of ["baseline", "audit"] as const) {
+    it(`rejects committed replay when the immutable ${target} record is tampered`, async () => {
+      const project = await createApprovalProject();
+      try {
+        const first = await approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" });
+        const path = target === "baseline"
+          ? join(project.root, ".research", "baselines", `${project.candidate.id}.json`)
+          : first.auditPath;
+        await writeFile(path, `${await readFile(path, "utf8")}tampered`, "utf8");
+        await expect(approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-03T00:00:00Z" })).rejects.toThrow(/unexpected|baseline|audit|immutable|state/i);
+      } finally {
+        await rm(project.root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("maps persisted Claim parser failures to a safe coded error without source values", async () => {
+    const project = await createApprovalProject();
+    const secret = "SECRET_SENTINEL_MUST_NOT_LEAK";
+    try {
+      await writeFile(project.store.pathFor("claim_demand"), `---\nid: claim_demand\ntitle: [${secret}\n---\n${secret}\n`, "utf8");
+      const failure = await preflightInitialBaselineApproval({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request }).catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(PersistedProjectStateError);
+      expect(failure).toMatchObject({ code: "PROJECT_STATE_PARSE_FAILED", objectType: "Claim", path: "research/claims/claim_demand.md" });
+      expect(String(failure)).not.toContain(secret);
+      expect(JSON.stringify(failure)).not.toContain(secret);
+    } finally {
+      await rm(project.root, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes Candidate Fact promotion before approval and rejects the now-stale approval snapshot", async () => {
+    const project = await createApprovalProject();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      const promotionFixture = await setupConcurrentFactPromotion(project);
+      let signalLocked!: () => void;
+      const locked = new Promise<void>((resolve) => { signalLocked = resolve; });
+      const holder = withProjectStateMutex(project.root, async () => {
+        signalLocked();
+        await held;
+      });
+      await locked;
+      const promotion = promotionFixture.store.promote(promotionFixture.candidate.id, { sourceDocument: promotionFixture.source, expectedSubjectEntityId: "entity_acme" });
+      const approval = approveInitialBaseline({ projectRoot: project.root, candidateId: project.candidate.id, request: project.request, now: "2026-09-01T02:00:00Z" });
+      expect(await Promise.race([Promise.allSettled([promotion, approval]).then(() => "settled"), delay(75).then(() => "blocked")])).toBe("blocked");
+
+      release();
+      await holder;
+      await expect(promotion).resolves.toMatchObject({ id: `fact_${promotionFixture.candidate.id}` });
+      await expect(approval).rejects.toThrow(/stale|snapshot|content|binding/i);
+      expect(parseManifest(await readFile(join(project.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+    } finally {
+      release?.();
+      await rm(project.root, { recursive: true, force: true });
+    }
   });
 });

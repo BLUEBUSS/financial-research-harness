@@ -14,6 +14,7 @@ import {
 import { BaselineStore } from "../storage/baseline-store.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 import { parseMarkdownObject } from "../storage/markdown-object.js";
+import { withProjectStateMutex } from "../storage/project-state-coordinator.js";
 import { transitionProposalStatus, type ProposalDecision } from "./state-machine.js";
 
 const proposalDirectories = ["proposals/pending", "proposals/accepted", "proposals/rejected"] as const;
@@ -108,6 +109,17 @@ export class ProposalStore {
     id: string,
     decision: Exclude<ProposalDecision, "reopen">,
     input: ProposalReviewInput = {}
+  ): Promise<{ object: UpdateProposal; body: string }> {
+    if (decision === "accept" || decision === "modify") {
+      return withProjectStateMutex(this.input.root, () => this.reviewUnlocked(id, decision, input));
+    }
+    return this.reviewUnlocked(id, decision, input);
+  }
+
+  private async reviewUnlocked(
+    id: string,
+    decision: Exclude<ProposalDecision, "reopen">,
+    input: ProposalReviewInput
   ): Promise<{ object: UpdateProposal; body: string }> {
     const current = await this.read(id);
     const nextStatus = transitionProposalStatus(current.object.status, decision);

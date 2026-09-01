@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { ClaimSchema, RelationshipSchema, WatchpointSchema, type Claim, type UpdateProposal } from "../domain/schemas.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
@@ -9,6 +10,7 @@ import { buildBaselineCandidate, promoteBaselineCandidate } from "../project/bas
 import { initializeProject } from "../project/initialize.js";
 import { parseManifest } from "../project/manifest.js";
 import { ProposalStore } from "./proposal-store.js";
+import { withProjectStateMutex } from "../storage/project-state-coordinator.js";
 
 const makeClaim = (): Claim => ({
   id: "claim_acme",
@@ -94,6 +96,32 @@ describe("proposal store", () => {
       const baseline = await new BaselineStore({ root }).read("baseline_proposal_accept");
       expect(baseline.object.claimVersions).toEqual({ claim_acme: 2 });
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("holds the project mutex across accepted Proposal Claim and Baseline writes", async () => {
+    const { root, claim } = await setup();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      const store = new ProposalStore({ root, projectId: "project_acme" });
+      await store.create(proposal(claim, "proposal_project_lock", "Demand is accelerating."));
+      let signalLocked!: () => void;
+      const locked = new Promise<void>((resolve) => { signalLocked = resolve; });
+      const holder = withProjectStateMutex(root, async () => {
+        signalLocked();
+        await held;
+      });
+      await locked;
+      const review = store.review("proposal_project_lock", "accept", { reviewedAt: "2026-08-31T00:00:00Z" });
+
+      expect(await Promise.race([review.then(() => "settled"), delay(75).then(() => "blocked")])).toBe("blocked");
+      release();
+      await holder;
+      await expect(review).resolves.toMatchObject({ object: { status: "accepted" } });
+    } finally {
+      release?.();
       await rm(root, { recursive: true, force: true });
     }
   });

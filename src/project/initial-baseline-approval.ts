@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify } from "yaml";
 import { z } from "zod";
@@ -20,13 +20,13 @@ import {
 } from "../domain/schemas.js";
 import { atomicWriteText } from "../storage/atomic-write.js";
 import { parseMarkdownObject, serializeMarkdownObject } from "../storage/markdown-object.js";
+import { parsePersistedProjectState, withProjectStateMutex } from "../storage/project-state-coordinator.js";
 import { ProjectManifestSchema } from "./manifest.js";
 import {
   hashBaselineCandidate,
   hashBaselineMarkdownObject,
   preflightInitialBaselineApproval,
-  readCurrentProjectSnapshot,
-  withProjectStateMutex
+  readCurrentProjectSnapshot
 } from "./baseline-candidate.js";
 
 export type InitialBaselineApprovalStage =
@@ -148,7 +148,7 @@ function absolute(projectRoot: string, relativePath: string): string {
 }
 
 function parseStrictManifest(content: string) {
-  return StrictManifestSchema.parse(parseYaml(content));
+  return parsePersistedProjectState("ProjectManifest", "research-project.yaml", () => StrictManifestSchema.parse(parseYaml(content)));
 }
 
 function assertExactFileState(content: string | undefined, expected: StoredFilePlan): "missing" | "exact" {
@@ -174,6 +174,29 @@ function assertJournalIntegrity(journalInput: unknown): InitialBaselineApprovalJ
   ) {
     throw new Error("initial baseline approval audit file is not derived from the content-addressed audit semantics");
   }
+  if (journal.audit.projectId !== journal.request.projectId || journal.audit.candidateId !== journal.candidate.id || journal.audit.candidateHash !== journal.candidate.hash) {
+    throw new Error("initial baseline approval audit semantics do not match the request and candidate");
+  }
+  if (journal.audit.reviewer !== journal.request.reviewer || journal.audit.reason !== journal.request.reason) {
+    throw new Error("initial baseline approval audit reviewer or reason does not match the request");
+  }
+  if (journal.baseline.object.id !== journal.candidate.id || journal.baseline.object.projectId !== journal.request.projectId || journal.baseline.object.acceptedAt !== journal.audit.approvedAt) {
+    throw new Error("initial baseline approval Baseline semantics do not match the approval audit");
+  }
+  const expectedClaimVersions = Object.fromEntries(journal.audit.claimTransitions.map((transition) => [transition.claimId, transition.afterVersion]));
+  if (canonicalJson(journal.baseline.object.claimVersions) !== canonicalJson(expectedClaimVersions)) {
+    throw new Error("initial baseline approval Baseline Claim versions do not match the audit transitions");
+  }
+  const expectedBaselineContent = `${JSON.stringify(journal.baseline.object, null, 2)}\n`;
+  if (
+    journal.baseline.objectFile.path !== `.research/baselines/${journal.baseline.object.id}.json`
+    || journal.baseline.objectFile.content !== expectedBaselineContent
+    || journal.baseline.objectFile.hash !== hashText(expectedBaselineContent)
+    || journal.baseline.summaryFile.path !== `research/baselines/${journal.baseline.object.id}.md`
+    || journal.baseline.summaryFile.hash !== hashText(journal.baseline.summaryFile.content)
+  ) {
+    throw new Error("initial baseline approval Baseline files are not derived from the content-addressed Baseline semantics");
+  }
   return journal;
 }
 
@@ -187,7 +210,7 @@ async function readClaimJournalState(
   entry: z.infer<typeof ClaimJournalEntrySchema>
 ): Promise<"before" | "after"> {
   const content = await readFile(absolute(projectRoot, entry.path), "utf8");
-  const snapshot = claimSnapshotFromText(content);
+  const snapshot = parsePersistedProjectState("Claim", entry.path, () => claimSnapshotFromText(content));
   if (snapshot.object.id !== entry.claimId) throw new Error(`unexpected recovery Claim identity for ${entry.claimId}`);
   const hash = hashBaselineMarkdownObject(snapshot);
   if (hash === entry.beforeHash) return "before";
@@ -203,7 +226,7 @@ async function validateJournalProjectState(projectRoot: string, journal: Initial
   manifestState: "before" | "after";
 }> {
   const candidateText = await readFile(absolute(projectRoot, journal.candidate.path), "utf8");
-  const candidate = BaselineCandidateSchema.parse(JSON.parse(candidateText));
+  const candidate = parsePersistedProjectState("BaselineCandidate", journal.candidate.path, () => BaselineCandidateSchema.parse(JSON.parse(candidateText)));
   if (candidate.id !== journal.candidate.id || candidate.candidateHash !== journal.candidate.hash || hashBaselineCandidate(candidate) !== journal.candidate.hash) {
     throw new Error("stale recovery state: baseline candidate changed");
   }
@@ -324,14 +347,42 @@ async function writeCommittedJournal(
   return resultFromJournal(projectRoot, journalPath, committed);
 }
 
+async function validateCommittedApprovalRecords(
+  projectRoot: string,
+  journal: InitialBaselineApprovalJournal
+): Promise<void> {
+  const baselineObjectContent = await readOptionalText(absolute(projectRoot, journal.baseline.objectFile.path));
+  const baselineSummaryContent = await readOptionalText(absolute(projectRoot, journal.baseline.summaryFile.path));
+  const auditContent = await readOptionalText(absolute(projectRoot, journal.auditFile.path));
+  if (
+    assertExactFileState(baselineObjectContent, journal.baseline.objectFile) !== "exact"
+    || assertExactFileState(baselineSummaryContent, journal.baseline.summaryFile) !== "exact"
+    || assertExactFileState(auditContent, journal.auditFile) !== "exact"
+  ) {
+    throw new Error("committed initial baseline approval immutable records are incomplete");
+  }
+  const storedBaseline = parsePersistedProjectState("AcceptedBaseline", journal.baseline.objectFile.path, () =>
+    StrictBaselineSchema.parse(JSON.parse(baselineObjectContent!))
+  );
+  const storedAudit = parsePersistedProjectState("InitialBaselineApprovalAudit", journal.auditFile.path, () =>
+    InitialBaselineApprovalAuditSchema.parse(JSON.parse(auditContent!))
+  );
+  if (canonicalJson(storedBaseline) !== canonicalJson(journal.baseline.object) || canonicalJson(storedAudit) !== canonicalJson(journal.audit)) {
+    throw new Error("committed initial baseline approval immutable records do not match the journal semantics");
+  }
+}
+
 async function recoverForward(
   projectRoot: string,
   journalPath: string,
   journal: InitialBaselineApprovalJournal,
   onStage?: (stage: InitialBaselineApprovalStage, context: { journalPath: string }) => Promise<void>
 ): Promise<InitialBaselineApprovalResult> {
+  if (journal.status === "committed") {
+    await validateCommittedApprovalRecords(projectRoot, journal);
+    return resultFromJournal(projectRoot, journalPath, journal);
+  }
   const state = await validateJournalProjectState(projectRoot, journal);
-  if (journal.status === "committed") return resultFromJournal(projectRoot, journalPath, journal);
   if (state.manifestState === "after") return writeCommittedJournal(projectRoot, journalPath, journal);
 
   for (let index = 0; index < journal.claims.length; index += 1) {
@@ -524,11 +575,18 @@ async function findJournalForRequest(input: {
   }
   const matches: Array<{ journalPath: string; journal: InitialBaselineApprovalJournal }> = [];
   for (const entry of [...entries].sort((left, right) => compareApprovalClaimIds(left.name, right.name))) {
+    const entryPath = join(directory, entry.name);
+    const ownedAtomicTemp = /^initial_baseline_[0-9a-f]{64}\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/i.test(entry.name);
+    if (entry.isFile() && ownedAtomicTemp) {
+      await rm(entryPath, { force: true });
+      continue;
+    }
     if (!entry.isFile() || !entry.name.endsWith(".json")) {
       throw new Error(`unexpected initial baseline approval journal directory entry ${entry.name}`);
     }
-    const journalPath = join(directory, entry.name);
-    const journal = assertJournalIntegrity(JSON.parse(await readFile(journalPath, "utf8")));
+    const journalPath = entryPath;
+    const journalContent = await readFile(journalPath, "utf8");
+    const journal = parsePersistedProjectState("InitialBaselineApprovalJournal", `.research/initial-baseline-approvals/journals/${entry.name}`, () => assertJournalIntegrity(JSON.parse(journalContent)));
     if (entry.name !== `${journal.id}.json`) throw new Error("initial baseline approval journal filename does not match its content identity");
     if (journal.requestHash === input.requestHash) matches.push({ journalPath, journal });
   }
