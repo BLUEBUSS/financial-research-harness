@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -189,6 +189,17 @@ describe("Review Console same-origin static build", () => {
     await expect(startLocalResearchApi({ projectRoot, uiDirectory: largeDirectory, port: 0 })).rejects.toThrow("LOCAL_API_UI_BUILD_INVALID");
   });
 
+  it("rejects a sparse build whose aggregate assets exceed 64 MiB before loading them", async () => {
+    const projectRoot = await projectFixture();
+    const uiDirectory = await uiFixture();
+    for (let index = 0; index < 8; index += 1) {
+      const path = join(uiDirectory, "assets", `padding-${index}.woff2`);
+      await writeFile(path, Buffer.alloc(0));
+      await truncate(path, 8 * 1024 * 1024);
+    }
+    await expect(startLocalResearchApi({ projectRoot, uiDirectory, port: 0 })).rejects.toThrow("LOCAL_API_UI_BUILD_INVALID");
+  });
+
   it("rejects a build when an HTML entry chunk or referenced font is missing", async () => {
     const projectRoot = await projectFixture();
     const missingEntry = await uiFixture();
@@ -211,7 +222,9 @@ describe("Review Console same-origin static build", () => {
     ["queried stylesheet", '<script type="module" src="./assets/app.js"></script><link rel="stylesheet" href="./assets/app.css?v=1">'],
     ["wrong stylesheet MIME", '<script type="module" src="./assets/app.js"></script><link rel="stylesheet" href="./assets/app.js">'],
     ["missing stylesheet", '<script type="module" src="./assets/app.js"></script>'],
-    ["non-module script", '<script src="./assets/app.js"></script><link rel="stylesheet" href="./assets/app.css">']
+    ["non-module script", '<script src="./assets/app.js"></script><link rel="stylesheet" href="./assets/app.css">'],
+    ["data-only entry attributes", '<script data-type="module" data-src="./assets/app.js"></script><link data-rel="stylesheet" data-href="./assets/app.css">'],
+    ["comment-only entries", '<!-- <script type="module" src="./assets/app.js"></script> --><!-- <link rel="stylesheet" href="./assets/app.css"> -->']
   ])("rejects an index containing %s", async (_name, body) => {
     const projectRoot = await projectFixture();
     const index = `<!doctype html><html><head><meta name="research-session" content="" />${body}</head></html>`;

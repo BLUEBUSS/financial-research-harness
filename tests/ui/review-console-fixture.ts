@@ -18,7 +18,7 @@ import { writeParsedArtifacts } from "../../src/parsing/artifact-store.js";
 import { buildBaselineCandidate } from "../../src/project/baseline-candidate.js";
 import { initializeProject } from "../../src/project/initialize.js";
 import { MarkdownObjectStore } from "../../src/storage/object-store.js";
-import { startLocalResearchApi, type LocalResearchApiHandle } from "../../src/local-api/server.js";
+import { startLocalResearchApi, type LocalResearchApiHandle, type StartLocalResearchApiInput } from "../../src/local-api/server.js";
 
 const SOURCE_HASH = "b".repeat(64);
 
@@ -84,8 +84,16 @@ export interface ReviewConsoleFixture {
   close: () => Promise<void>;
 }
 
-export async function createReviewConsoleFixture(): Promise<ReviewConsoleFixture> {
+export interface ReviewConsoleFixtureOptions {
+  onRootCreated?: (root: string) => void;
+  startServer?: (input: StartLocalResearchApiInput) => Promise<LocalResearchApiHandle>;
+}
+
+export async function createReviewConsoleFixture(options: ReviewConsoleFixtureOptions = {}): Promise<ReviewConsoleFixture> {
   const root = await mkdtemp(join(tmpdir(), "review-console-e2e-"));
+  let handle: LocalResearchApiHandle | undefined;
+  try {
+  options.onRootCreated?.(root);
   await initializeProject({
     root,
     id: "project_atlas",
@@ -238,20 +246,29 @@ export async function createReviewConsoleFixture(): Promise<ReviewConsoleFixture
     candidateId: "candidate_project_atlas",
     now: "2026-09-03T02:00:00Z"
   });
-  const handle = await startLocalResearchApi({
+  handle = await (options.startServer ?? startLocalResearchApi)({
     projectRoot: root,
     uiDirectory: resolve("apps/finance-ui/dist"),
     port: 0
   });
+  const startedHandle = handle;
   return {
     root,
-    handle,
+    handle: startedHandle,
     pendingCandidate,
     pendingCandidateHash: store.hash(pendingCandidate),
     baselineCandidateId: baseline.id,
     close: async () => {
-      await handle.close();
-      await rm(root, { recursive: true, force: true });
+      try {
+        await startedHandle.close();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
     }
   };
+  } catch (error) {
+    await handle?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+    throw error;
+  }
 }

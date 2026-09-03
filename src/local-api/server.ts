@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { dirname, extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { load } from "cheerio";
 import { z } from "zod";
 import { CandidateStore } from "../candidates/candidate-store.js";
 import {
@@ -33,6 +34,7 @@ const DEFAULT_PORT = 43123;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_UI_INDEX_BYTES = 512 * 1024;
 const MAX_UI_ASSET_BYTES = 8 * 1024 * 1024;
+const MAX_UI_TOTAL_ASSET_BYTES = 64 * 1024 * 1024;
 const MAX_UI_ASSET_COUNT = 256;
 const UI_ASSET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
 const HTML_ASSET_REFERENCE = /^(?:\.\/|\/)assets\/([A-Za-z0-9][A-Za-z0-9._-]{0,254})$/;
@@ -143,19 +145,21 @@ interface StaticUiBuild {
 }
 
 function replaceCanonicalSessionPlaceholder(indexTemplate: string, sessionToken: string): string {
+  const document = load(indexTemplate);
+  const head = document("head");
+  const sessionMeta = head.find('meta[name="research-session"]');
   const sessionMarkers = indexTemplate.match(/research-session/gi) ?? [];
-  if (sessionMarkers.length !== 1 || !indexTemplate.includes(CANONICAL_SESSION_PLACEHOLDER)) throw new Error("invalid session placeholder");
+  if (head.length !== 1
+    || sessionMeta.length !== 1
+    || sessionMeta.attr("content") !== ""
+    || sessionMarkers.length !== 1
+    || !indexTemplate.includes(CANONICAL_SESSION_PLACEHOLDER)) {
+    throw new Error("invalid session placeholder");
+  }
   return indexTemplate.replace(
     CANONICAL_SESSION_PLACEHOLDER,
     `<meta name="research-session" content="${sessionToken}" />`
   );
-}
-
-function exactQuotedAttribute(tag: string, name: string): string {
-  const assignmentCount = [...tag.matchAll(new RegExp(`\\b${name}\\s*=`, "gi"))].length;
-  const match = new RegExp(`\\b${name}\\s*=\\s*(["'])([^"']*)\\1`, "i").exec(tag);
-  if (assignmentCount !== 1 || !match) throw new Error("invalid build reference attribute");
-  return match[2]!;
 }
 
 function referencedAsset(assets: ReadonlyMap<string, { body: Buffer; contentType: string }>, reference: string) {
@@ -188,19 +192,26 @@ function validateStylesheetResources(
 }
 
 function validateBuildReferences(indexTemplate: string, assets: ReadonlyMap<string, { body: Buffer; contentType: string }>): void {
-  const scriptTags = indexTemplate.match(/<script\b[^>]*>/gi) ?? [];
-  if (scriptTags.length === 0) throw new Error("missing module entry");
-  for (const tag of scriptTags) {
-    if (exactQuotedAttribute(tag, "type").toLowerCase() !== "module") throw new Error("invalid script type");
-    const { name, asset } = referencedAsset(assets, exactQuotedAttribute(tag, "src"));
+  const document = load(indexTemplate);
+  const scripts = document("script").toArray();
+  if (scripts.length === 0) throw new Error("missing module entry");
+  for (const element of scripts) {
+    const script = document(element);
+    if (script.attr("type")?.toLowerCase() !== "module") throw new Error("invalid script type");
+    const source = script.attr("src");
+    if (!source) throw new Error("missing script source");
+    const { name, asset } = referencedAsset(assets, source);
     if (extname(name).toLowerCase() !== ".js" || asset.contentType !== UI_ASSET_MIME.get(".js")) throw new Error("invalid script asset");
   }
 
-  const linkTags = indexTemplate.match(/<link\b[^>]*>/gi) ?? [];
+  const links = document("link").toArray();
   let stylesheetCount = 0;
-  for (const tag of linkTags) {
-    const relation = exactQuotedAttribute(tag, "rel").toLowerCase();
-    const { name, asset } = referencedAsset(assets, exactQuotedAttribute(tag, "href"));
+  for (const element of links) {
+    const link = document(element);
+    const relation = link.attr("rel")?.toLowerCase();
+    const reference = link.attr("href");
+    if (!relation || !reference) throw new Error("invalid link reference");
+    const { name, asset } = referencedAsset(assets, reference);
     if (relation === "stylesheet") {
       if (extname(name).toLowerCase() !== ".css" || asset.contentType !== UI_ASSET_MIME.get(".css")) throw new Error("invalid stylesheet asset");
       stylesheetCount += 1;
@@ -255,7 +266,8 @@ async function loadStaticUiBuild(directoryInput: string | undefined): Promise<St
 
     const entries = await readdir(assetsDirectory, { withFileTypes: true });
     if (entries.length === 0 || entries.length > MAX_UI_ASSET_COUNT) throw new Error("invalid asset count");
-    const assets = new Map<string, { body: Buffer; contentType: string }>();
+    const descriptors: Array<{ name: string; path: string; size: number; contentType: string }> = [];
+    let totalAssetBytes = 0;
     for (const entry of entries) {
       if (!entry.isFile() || entry.isSymbolicLink() || !UI_ASSET_NAME.test(entry.name)) throw new Error("invalid asset entry");
       const contentType = UI_ASSET_MIME.get(extname(entry.name).toLowerCase());
@@ -264,7 +276,15 @@ async function loadStaticUiBuild(directoryInput: string | undefined): Promise<St
       await assertUnlinkedPath(assetPath, "file");
       const metadata = await lstat(assetPath);
       if (metadata.size > MAX_UI_ASSET_BYTES) throw new Error("asset too large");
-      assets.set(entry.name, { body: await readFile(assetPath), contentType });
+      totalAssetBytes += metadata.size;
+      if (!Number.isSafeInteger(totalAssetBytes) || totalAssetBytes > MAX_UI_TOTAL_ASSET_BYTES) throw new Error("asset build too large");
+      descriptors.push({ name: entry.name, path: assetPath, size: metadata.size, contentType });
+    }
+    const assets = new Map<string, { body: Buffer; contentType: string }>();
+    for (const descriptor of descriptors) {
+      const body = await readFile(descriptor.path);
+      if (body.length !== descriptor.size) throw new Error("asset changed during load");
+      assets.set(descriptor.name, { body, contentType: descriptor.contentType });
     }
     validateBuildReferences(indexTemplate, assets);
     return { indexTemplate, assets };

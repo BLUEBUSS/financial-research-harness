@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats, Dirent } from "node:fs";
-import { lstat, mkdir, open, opendir, realpath, rm } from "node:fs/promises";
+import { link, lstat, mkdir, open, opendir, realpath, rm } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { SafeRelativePathSchema } from "../domain/schemas.js";
 import { replaceWithRetry } from "./atomic-write.js";
-import { BoundedFileReadError, readBoundedProjectText } from "./bounded-file.js";
+import { BoundedFileReadError, readBoundedProjectBuffer, readBoundedProjectText } from "./bounded-file.js";
 import { withFileMutex, type FileMutexOptions } from "./file-mutex.js";
 
 export class ProjectPathIntegrityError extends Error {
@@ -277,6 +277,56 @@ export async function atomicWriteProjectText(input: ProjectPathInput & {
     const contentHash = createHash("sha256").update(input.content, "utf8").digest("hex");
     if (finalContent !== input.content || createHash("sha256").update(finalContent, "utf8").digest("hex") !== contentHash) throw new ProjectPathIntegrityError(parsed.pointer);
     return { pointer: parsed.pointer, contentHash };
+  } catch (error) {
+    throw error instanceof ProjectPathIntegrityError ? error : new ProjectPathIntegrityError(parsed.pointer);
+  } finally {
+    await handle?.close().catch(() => undefined);
+    try {
+      await verifyParent(temporary);
+      if (await existingRegularFile(temporary) === "file") await rm(temporary.targetPath);
+    } catch {
+      // Never follow an unsafe parent during cleanup.
+    }
+  }
+}
+
+export async function atomicWriteProjectBuffer(input: ProjectPathInput & {
+  content: Buffer;
+  maxBytes: number;
+}): Promise<{ pointer: string; contentHash: string; byteSize: number }> {
+  const parsed = await parsePath(input);
+  const content = Buffer.from(input.content);
+  if (!Number.isSafeInteger(input.maxBytes) || input.maxBytes <= 0 || content.length > input.maxBytes) {
+    throw new ProjectPathIntegrityError(parsed.pointer);
+  }
+  const parentPointer = parsed.pointer.split("/").slice(0, -1).join("/");
+  if (parentPointer) await ensureProjectDirectory({ projectRoot: parsed.projectRoot, pointer: parentPointer });
+  await verifyParent(parsed);
+  if (await existingRegularFile(parsed) !== "missing") throw new ProjectPathIntegrityError(parsed.pointer);
+  const temporaryPointer = `${parsed.pointer}.${randomUUID()}.tmp`;
+  const temporary = await parsePath({ projectRoot: parsed.projectRoot, pointer: temporaryPointer });
+  let handle;
+  try {
+    await verifyParent(parsed);
+    handle = await open(temporary.targetPath, "wx");
+    await handle.writeFile(content);
+    await handle.close();
+    handle = undefined;
+    if (await existingRegularFile(temporary) !== "file") throw new ProjectPathIntegrityError(parsed.pointer);
+    const temporaryContent = await readBoundedProjectBuffer({ projectRoot: parsed.projectRoot, pointer: temporary.pointer, maxBytes: input.maxBytes });
+    const contentHash = createHash("sha256").update(content).digest("hex");
+    if (!temporaryContent.equals(content) || createHash("sha256").update(temporaryContent).digest("hex") !== contentHash) {
+      throw new ProjectPathIntegrityError(parsed.pointer);
+    }
+    await verifyParent(parsed);
+    if (await existingRegularFile(parsed) !== "missing") throw new ProjectPathIntegrityError(parsed.pointer);
+    await link(temporary.targetPath, parsed.targetPath);
+    if (await existingRegularFile(parsed) !== "file") throw new ProjectPathIntegrityError(parsed.pointer);
+    const finalContent = await readBoundedProjectBuffer({ projectRoot: parsed.projectRoot, pointer: parsed.pointer, maxBytes: input.maxBytes });
+    if (!finalContent.equals(content) || createHash("sha256").update(finalContent).digest("hex") !== contentHash) {
+      throw new ProjectPathIntegrityError(parsed.pointer);
+    }
+    return { pointer: parsed.pointer, contentHash, byteSize: content.length };
   } catch (error) {
     throw error instanceof ProjectPathIntegrityError ? error : new ProjectPathIntegrityError(parsed.pointer);
   } finally {

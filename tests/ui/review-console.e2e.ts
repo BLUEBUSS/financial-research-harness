@@ -1,4 +1,7 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
+import { FactSchema } from "../../src/domain/schemas.js";
 import { createReviewConsoleFixture, type ReviewConsoleFixture } from "./review-console-fixture.js";
 
 let fixture: ReviewConsoleFixture;
@@ -119,5 +122,49 @@ test.describe.serial("local Review Console workflow", () => {
       }
       expect(failures).toEqual({ consoleErrors: [], pageErrors: [], requestFailures: [] });
     });
+  }
+});
+
+test("promotes an accepted Candidate through the real UI and persists exactly one strict Fact", async ({ page }) => {
+  const promotionFixture = await createReviewConsoleFixture();
+  const failures = observeBrowserFailures(page);
+  try {
+    await page.goto(promotionFixture.handle.url, { waitUntil: "networkidle" });
+    await page.getByRole("link", { name: "候选审核 Review" }).click();
+    await page.locator(`[data-candidate-id="${promotionFixture.pendingCandidate.id}"]`).click();
+    await page.getByLabel("审核人 Reviewer").fill("promotion_reviewer");
+    await page.getByLabel("审核理由 Reason").fill("Official source and exact consolidated locator verified.");
+    await page.getByRole("button", { name: "接受 Accept", exact: true }).click();
+    const promote = page.getByRole("button", { name: "晋升事实 Promote Fact" });
+    await expect(promote).toBeVisible();
+
+    const factsPath = join(promotionFixture.root, "extracted", "documents", "source_atlas_10k", "facts.jsonl");
+    const before = (await readFile(factsPath, "utf8")).split(/\r?\n/).filter(Boolean).map((line) => FactSchema.strict().parse(JSON.parse(line)));
+    expect(before).toHaveLength(1);
+    const response = page.waitForResponse((candidate) => candidate.request().method() === "POST" && candidate.url().endsWith(`/api/candidates/${promotionFixture.pendingCandidate.id}/promote`));
+    await promote.click();
+    expect((await response).status()).toBe(200);
+
+    await expect(page.locator(`[data-candidate-id="${promotionFixture.pendingCandidate.id}"] .promoted-badge`)).toBeVisible();
+    await expect(page.getByRole("button", { name: "晋升事实 Promote Fact" })).toHaveCount(0);
+    const detailResponse = await page.request.get(`${promotionFixture.handle.url}/api/candidates/${promotionFixture.pendingCandidate.id}`);
+    expect(detailResponse.ok()).toBe(true);
+    const detail = await detailResponse.json() as { promotedFactId?: string };
+    expect(detail.promotedFactId).toBe(`fact_${promotionFixture.pendingCandidate.id}`);
+    const after = (await readFile(factsPath, "utf8")).split(/\r?\n/).filter(Boolean).map((line) => FactSchema.strict().parse(JSON.parse(line)));
+    expect(after).toHaveLength(2);
+    expect(after.filter((fact) => fact.id === detail.promotedFactId)).toEqual([expect.objectContaining({
+      id: `fact_${promotionFixture.pendingCandidate.id}`,
+      subjectEntityId: promotionFixture.pendingCandidate.subjectEntityId,
+      predicate: promotionFixture.pendingCandidate.predicate,
+      value: promotionFixture.pendingCandidate.value,
+      unit: promotionFixture.pendingCandidate.unit,
+      period: promotionFixture.pendingCandidate.period,
+      sourceDocumentId: "source_atlas_10k",
+      extractionStatus: "reviewed"
+    })]);
+    expect(failures).toEqual({ consoleErrors: [], pageErrors: [], requestFailures: [] });
+  } finally {
+    await promotionFixture.close();
   }
 });

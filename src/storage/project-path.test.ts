@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ProjectPathIntegrityError,
+  atomicWriteProjectBuffer,
   atomicWriteProjectText,
   ensureProjectDirectory,
   listProjectDirectory,
@@ -19,6 +20,57 @@ async function directoryLink(target: string, path: string): Promise<void> {
 }
 
 describe("root-bound project path primitives", () => {
+  it("publishes a bounded Buffer through an exclusive temp and verifies its final hash", async () => {
+    const root = await mkdtemp(join(tmpdir(), "project-path-buffer-"));
+    try {
+      const content = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+      const written = await atomicWriteProjectBuffer({
+        projectRoot: root,
+        pointer: "reports/ui-evals/screenshot.png",
+        content,
+        maxBytes: 1024
+      });
+      expect(written).toMatchObject({ pointer: "reports/ui-evals/screenshot.png", byteSize: content.length, contentHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(await readFile(join(root, "reports", "ui-evals", "screenshot.png"))).toEqual(content);
+      await expect(atomicWriteProjectBuffer({ projectRoot: root, pointer: written.pointer, content: Buffer.from("replacement"), maxBytes: 1024 }))
+        .rejects.toBeInstanceOf(ProjectPathIntegrityError);
+      expect(await readFile(join(root, "reports", "ui-evals", "screenshot.png"))).toEqual(content);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects pre-existing screenshot leaf links without writing outside the project", async () => {
+    for (const linkKind of ["file", "junction"] as const) {
+      const root = await mkdtemp(join(tmpdir(), `project-path-buffer-${linkKind}-root-`));
+      const outside = await mkdtemp(join(tmpdir(), `project-path-buffer-${linkKind}-outside-`));
+      try {
+        await ensureProjectDirectory({ projectRoot: root, pointer: "reports/ui-evals" });
+        const target = linkKind === "file" ? join(outside, "outside.png") : outside;
+        if (linkKind === "file") await writeFile(target, "outside", "utf8");
+        await symlink(target, join(root, "reports", "ui-evals", "screenshot.png"), linkKind === "junction" ? (process.platform === "win32" ? "junction" : "dir") : "file");
+        await expect(atomicWriteProjectBuffer({ projectRoot: root, pointer: "reports/ui-evals/screenshot.png", content: Buffer.from("inside"), maxBytes: 1024 }))
+          .rejects.toBeInstanceOf(ProjectPathIntegrityError);
+        if (linkKind === "file") expect(await readFile(target, "utf8")).toBe("outside");
+        else expect(await readdir(outside)).toEqual([]);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+        await rm(outside, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("rejects an oversized screenshot Buffer before creating its parent directory", async () => {
+    const root = await mkdtemp(join(tmpdir(), "project-path-buffer-size-"));
+    try {
+      await expect(atomicWriteProjectBuffer({ projectRoot: root, pointer: "reports/ui-evals/large.png", content: Buffer.alloc(2), maxBytes: 1 }))
+        .rejects.toBeInstanceOf(ProjectPathIntegrityError);
+      await expect(readdir(join(root, "reports"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("creates missing directories one level at a time and verifies the final content hash", async () => {
     const root = await mkdtemp(join(tmpdir(), "project-path-write-"));
     try {

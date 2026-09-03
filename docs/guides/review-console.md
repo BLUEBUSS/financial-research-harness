@@ -68,7 +68,7 @@ For a reproducible report, record only:
 - before/after candidate version and hash prefix;
 - screenshot with no source body or secret visible.
 
-Playwright keeps screenshots only for project E2E failures under ignored `test-results/`. Network traces remain disabled because they could persist the process-local mutation header. The real-project read-only evaluator starts and validates the project and UI before creating output, creates `reports/ui-evals/` through the root-bound project-path primitive, and post-validates every screenshot as a bounded regular file. Browser, context, page, and server resources close in reverse order after success or failure.
+Playwright keeps screenshots only for project E2E failures under ignored `test-results/`. Network traces remain disabled because they could persist the process-local mutation header. The real-project read-only evaluator hashes an exact bounded project-tree snapshot before server startup, then compares it again after page, context, browser, and server shutdown. Playwright returns each screenshot as an in-memory Buffer; a root-bound exclusive atomic publisher writes it under `reports/ui-evals/` and verifies its size and SHA-256. No absolute output path is passed to Playwright.
 
 ## Common errors
 
@@ -89,7 +89,7 @@ Playwright keeps screenshots only for project E2E failures under ignored `test-r
 corepack pnpm ui:e2e
 ```
 
-This builds the UI, starts a port-0 local API over a temporary company-generic project, and covers Overview, Candidate review, Evidence, stale-state rejection, Baseline confirmation, hash refresh, and responsive layouts. It never uses the real NVDA project.
+This builds the UI, starts port-0 local APIs over temporary company-generic projects, and covers Overview, Candidate review, Evidence, stale-state rejection, Fact promotion with strict persisted-Fact verification, Baseline confirmation, hash refresh, and responsive layouts. It never uses the real NVDA project.
 
 The optional real-project command is strictly read-only except for its screenshots:
 

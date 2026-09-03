@@ -1,12 +1,10 @@
-import { basename, join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Page } from "@playwright/test";
-import {
-  prepareReviewConsoleScreenshotDirectory,
-  verifyReviewConsoleScreenshot,
-  withReadonlyBrowserResources
-} from "../src/local-api/readonly-verification.js";
+import { ProjectTreeChangedError, verifyProjectTreeUnchanged } from "../src/local-api/project-tree-snapshot.js";
+import { verifyReviewConsoleScreenshot, withReadonlyBrowserResources } from "../src/local-api/readonly-verification.js";
 import { startLocalResearchApi } from "../src/local-api/server.js";
+import { atomicWriteProjectBuffer } from "../src/storage/project-path.js";
 
 export interface ReadonlyReviewConsoleVerificationResult {
   status: "passed";
@@ -27,7 +25,7 @@ export async function runReadonlyReviewConsoleVerification(projectRootInput: str
   const uiDirectory = resolve("apps/finance-ui/dist");
   const runId = new Date().toISOString().replaceAll(":", "-").replaceAll(".", "-");
 
-  return withReadonlyBrowserResources({
+  return verifyProjectTreeUnchanged(projectRoot, () => withReadonlyBrowserResources({
     // Project and UI validation happen before any screenshot directory is created.
     startServer: () => startLocalResearchApi({ projectRoot, uiDirectory, port: 0 }),
     launchBrowser: async () => {
@@ -56,10 +54,9 @@ export async function runReadonlyReviewConsoleVerification(projectRootInput: str
 
     const screenshots: string[] = [];
     const screenshot = async (label: string) => {
-      const outputDirectory = await prepareReviewConsoleScreenshotDirectory(projectRoot);
       const pointer = `reports/ui-evals/${runId}-${label}.png`;
-      const output = join(outputDirectory, basename(pointer));
-      await browserPage.screenshot({ path: output, fullPage: true });
+      const content = await browserPage.screenshot({ fullPage: true });
+      await atomicWriteProjectBuffer({ projectRoot, pointer, content, maxBytes: 16 * 1024 * 1024 });
       await verifyReviewConsoleScreenshot({ projectRoot, pointer });
       screenshots.push(pointer);
     };
@@ -134,7 +131,7 @@ export async function runReadonlyReviewConsoleVerification(projectRootInput: str
       methods: ["GET"],
       screenshots
     };
-  });
+  }));
 }
 
 const invokedAsScript = process.argv[1] !== undefined
@@ -151,7 +148,13 @@ if (invokedAsScript) {
     } catch (error) {
       const rawCode = error instanceof Error ? error.message : "";
       const code = /^[A-Z0-9_]+$/.test(rawCode) ? rawCode : "READONLY_UI_FAILED";
-      process.stderr.write(`${JSON.stringify({ status: "failed", code })}\n`);
+      process.stderr.write(`${JSON.stringify({
+        status: "failed",
+        code,
+        ...(error instanceof ProjectTreeChangedError
+          ? { changedCount: error.changedCount, changedPaths: error.changedPaths }
+          : {})
+      })}\n`);
       process.exitCode = 1;
     }
   }
