@@ -235,6 +235,7 @@ export const BaselineClaimBindingSchema = z.object({
   candidateVersion: z.number().int().positive(),
   acceptedVersion: z.number().int().positive().optional(),
   currentVersion: z.number().int().positive(),
+  currentHash: sha256,
   currentStatus: ClaimStatusSchema,
   evidenceStrength: EvidenceStrengthSchema,
   pointer: safePointer

@@ -690,7 +690,15 @@ describe("loopback local Research API", { timeout: 30_000 }, () => {
     expectSafe(result);
     expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBe(baseline.id);
     const view = await call(handle, { path: "/api/baseline-candidate" });
-    expect(view.json).toMatchObject({ state: "accepted", accepted: { id: baseline.id }, claimBindings: [{ currentStatus: "active", evidenceStrength: "insufficient" }] });
+    expect(view.json).toMatchObject({
+      state: "accepted",
+      accepted: { id: baseline.id },
+      claimBindings: [{
+        currentStatus: "active",
+        evidenceStrength: "insufficient",
+        currentHash: expect.stringMatching(/^[0-9a-f]{64}$/)
+      }]
+    });
 
     const replay = await call(handle, {
       method: "POST",
@@ -710,6 +718,45 @@ describe("loopback local Research API", { timeout: 30_000 }, () => {
     });
     expect(replay.status).toBe(200);
     expect(replay.json).toEqual(result.json);
+  });
+
+  it("returns the current Claim hash and rejects a stale approval hash before mutation", async () => {
+    const fixture = await createFixture({ baselineCandidate: true });
+    const baseline = fixture.baselineCandidate!;
+    const handle = await start(fixture);
+    const view = await call(handle, { path: "/api/baseline-candidate" });
+    expect(view.status).toBe(200);
+    expect(view.json).toMatchObject({
+      state: "candidate",
+      candidate: { id: baseline.id, candidateHash: baseline.candidateHash },
+      claimBindings: [{
+        claimId: "claim_demand",
+        currentVersion: 1,
+        currentHash: baseline.contentBindings.claims.claim_demand,
+        currentStatus: "draft",
+        evidenceStrength: "insufficient"
+      }]
+    });
+
+    const result = await call(handle, {
+      method: "POST",
+      path: `/api/baseline-candidate/${baseline.id}/approve-initial`,
+      headers: mutationHeaders(handle),
+      body: JSON.stringify({
+        expectedCandidateHash: baseline.candidateHash,
+        claimApprovals: [{
+          claimId: "claim_demand",
+          expectedVersion: 1,
+          expectedClaimHash: "f".repeat(64),
+          expectedEvidenceStrength: "insufficient"
+        }],
+        reviewer: "project_owner",
+        reason: "Reject stale Claim hashes before mutation."
+      })
+    });
+    expect(result.status).toBe(409);
+    expect(result.json).toMatchObject({ error: { code: "STALE_STATE", action: "refresh" } });
+    expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
   });
 
   it("recovers the same prepared initial Baseline approval through the guarded route", async () => {

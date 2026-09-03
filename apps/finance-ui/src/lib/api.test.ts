@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  approveInitialBaseline,
+  getBaselineCandidate,
   getCandidate,
   getCandidates,
   getProject,
@@ -8,7 +10,7 @@ import {
   ResearchApiError,
   reviewCandidate
 } from "./api";
-import { candidateDetailFixture, candidateFixture, HASH_A } from "../test/fixtures";
+import { candidateDetailFixture, candidateFixture, HASH_A, HASH_B } from "../test/fixtures";
 
 function projectPayload() {
   return {
@@ -374,5 +376,117 @@ describe("review console API client", () => {
     await expect(reviewCandidate("candidate_revenue", {
       action: "accept", reviewer: "owner", reason: "Reviewed.", expectedVersion: 1, expectedHash: HASH_A
     })).rejects.toMatchObject({ kind, code });
+  });
+
+  it("strictly parses all Baseline states and requires a current Claim hash", async () => {
+    const binding = {
+      claimId: "claim_demand",
+      candidateVersion: 1,
+      currentVersion: 1,
+      currentHash: HASH_A,
+      currentStatus: "draft",
+      evidenceStrength: "insufficient",
+      pointer: "research/claims/claim_demand.md"
+    };
+    const candidate = {
+      id: "candidate_project_acme",
+      candidateHash: HASH_B,
+      builtAt: "2026-09-01T02:00:00Z",
+      counts: { claims: 1, facts: 10, relationships: 3, watchpoints: 4 },
+      pointer: ".research/baseline-candidates/candidate_project_acme.json"
+    };
+    const accepted = {
+      id: "candidate_project_acme",
+      acceptedAt: "2026-09-01T03:00:00Z",
+      claimVersions: { claim_demand: 2 },
+      counts: candidate.counts,
+      pointer: ".research/baselines/candidate_project_acme.json"
+    };
+    const approval = {
+      id: "initial_baseline_approval_1",
+      reviewer: "project_owner",
+      reason: "Activate reviewed hypothesis without upgrading evidence strength.",
+      approvedAt: "2026-09-01T03:00:00Z",
+      auditPointer: ".research/initial-baseline-approvals/audits/initial_baseline_approval_1.json",
+      journalPointer: ".research/initial-baseline-approvals/journals/initial_baseline_approval_1.json"
+    };
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ state: "none", claimBindings: [] }))
+      .mockResolvedValueOnce(jsonResponse({ state: "candidate", candidate, claimBindings: [binding] }))
+      .mockResolvedValueOnce(jsonResponse({
+        state: "accepted",
+        candidate,
+        accepted,
+        approval,
+        claimBindings: [{ ...binding, acceptedVersion: 2, currentVersion: 2, currentStatus: "active" }]
+      }))
+      .mockResolvedValueOnce(jsonResponse({ state: "candidate", candidate, claimBindings: [{ ...binding, currentHash: undefined }] }));
+    vi.stubGlobal("fetch", fetcher);
+
+    await expect(getBaselineCandidate()).resolves.toEqual({ state: "none", claimBindings: [] });
+    await expect(getBaselineCandidate()).resolves.toMatchObject({ state: "candidate", claimBindings: [{ currentHash: HASH_A }] });
+    await expect(getBaselineCandidate()).resolves.toMatchObject({ state: "accepted", accepted: { id: candidate.id }, approval: { reviewer: "project_owner" } });
+    await expect(getBaselineCandidate()).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    expect(fetcher.mock.calls.every(([, init]) => new Headers(init?.headers).get("X-Research-Session") === null)).toBe(true);
+  });
+
+  it("posts the exact complete initial Baseline approval with the in-memory session", async () => {
+    const token = "e".repeat(64);
+    const meta = document.createElement("meta");
+    meta.name = "research-session";
+    meta.content = token;
+    document.head.append(meta);
+    const body = {
+      expectedCandidateHash: HASH_B,
+      claimApprovals: [{
+        claimId: "claim_demand",
+        expectedVersion: 1,
+        expectedClaimHash: HASH_A,
+        expectedEvidenceStrength: "insufficient"
+      }],
+      reviewer: "project_owner",
+      reason: "Activate reviewed hypothesis without upgrading evidence strength."
+    } as const;
+    const response = {
+      candidateId: "candidate_project_acme",
+      acceptedBaselineId: "candidate_project_acme",
+      candidateHash: HASH_B,
+      claimVersions: { claim_demand: 2 },
+      counts: { claims: 1, facts: 10, relationships: 3, watchpoints: 4 },
+      auditId: "initial_baseline_approval_1",
+      auditPointer: ".research/initial-baseline-approvals/audits/initial_baseline_approval_1.json",
+      journalPointer: ".research/initial-baseline-approvals/journals/initial_baseline_approval_1.json"
+    };
+    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(response));
+    vi.stubGlobal("fetch", fetcher);
+
+    await expect(approveInitialBaseline("candidate_project_acme", body)).resolves.toEqual(response);
+    const [url, init] = fetcher.mock.calls[0]!;
+    expect(url).toBe("/api/baseline-candidate/candidate_project_acme/approve-initial");
+    expect(init).toMatchObject({ method: "POST", credentials: "same-origin", body: JSON.stringify(body) });
+    expect(new Headers(init?.headers).get("X-Research-Session")).toBe(token);
+  });
+
+  it("fails before Baseline approval when the session, Claim hash, or bounded reason is invalid", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetcher);
+    const valid = {
+      expectedCandidateHash: HASH_B,
+      claimApprovals: [{ claimId: "claim_demand", expectedVersion: 1, expectedClaimHash: HASH_A, expectedEvidenceStrength: "insufficient" }],
+      reviewer: "project_owner",
+      reason: "Reviewed."
+    };
+
+    await expect(approveInitialBaseline("candidate_project_acme", valid)).rejects.toMatchObject({ code: "SESSION_REQUIRED" });
+    const meta = document.createElement("meta");
+    meta.name = "research-session";
+    meta.content = "e".repeat(64);
+    document.head.append(meta);
+    await expect(approveInitialBaseline("candidate_project_acme", {
+      ...valid,
+      claimApprovals: [{ ...valid.claimApprovals[0]!, expectedClaimHash: "missing" }]
+    })).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    await expect(approveInitialBaseline("candidate_project_acme", { ...valid, reason: "x".repeat(2_001) })).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    expect(fetcher).not.toHaveBeenCalled();
   });
 });

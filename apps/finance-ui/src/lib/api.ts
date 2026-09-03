@@ -252,6 +252,88 @@ export const CandidateDetailSchema = z.discriminatedUnion("artifactKind", [
   }).strict()
 ]);
 
+const BaselineCandidateSummarySchema = z.object({
+  id: safeId,
+  candidateHash: sha256,
+  builtAt: boundedTimestamp,
+  counts: BaselineCountsSchema,
+  pointer: safePointer
+}).strict();
+
+const BaselineClaimBindingSchema = z.object({
+  claimId: safeId,
+  candidateVersion: z.number().int().positive(),
+  acceptedVersion: z.number().int().positive().optional(),
+  currentVersion: z.number().int().positive(),
+  currentHash: sha256,
+  currentStatus: z.enum(["draft", "active", "challenged", "invalidated", "archived"]),
+  evidenceStrength: z.enum(["insufficient", "weak", "moderate", "strong", "conflicted"]),
+  pointer: safePointer
+}).strict();
+
+const BaselineClaimBindingsSchema = z.array(BaselineClaimBindingSchema).max(100).refine(
+  (bindings) => new Set(bindings.map((binding) => binding.claimId)).size === bindings.length,
+  "Baseline Claim bindings must be unique"
+);
+
+const boundedClaimVersions = z.record(safeId, z.number().int().positive()).refine(
+  (versions) => Object.keys(versions).length <= 100,
+  "Claim version count exceeds limit"
+);
+
+export const BaselineCandidateViewSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("none"), claimBindings: BaselineClaimBindingsSchema }).strict(),
+  z.object({ state: z.literal("candidate"), candidate: BaselineCandidateSummarySchema, claimBindings: BaselineClaimBindingsSchema }).strict(),
+  z.object({
+    state: z.literal("accepted"),
+    candidate: BaselineCandidateSummarySchema,
+    accepted: z.object({
+      id: safeId,
+      acceptedAt: boundedTimestamp,
+      claimVersions: boundedClaimVersions,
+      counts: BaselineCountsSchema,
+      pointer: safePointer
+    }).strict(),
+    approval: z.object({
+      id: safeId,
+      reviewer: z.string().min(1).max(128),
+      reason: z.string().min(1).max(2_000),
+      approvedAt: boundedTimestamp,
+      auditPointer: safePointer,
+      journalPointer: safePointer
+    }).strict(),
+    claimBindings: BaselineClaimBindingsSchema
+  }).strict()
+]);
+
+const InitialBaselineClaimApprovalSchema = z.object({
+  claimId: safeId,
+  expectedVersion: z.number().int().positive(),
+  expectedClaimHash: sha256,
+  expectedEvidenceStrength: z.enum(["insufficient", "weak", "moderate", "strong", "conflicted"])
+}).strict();
+
+export const InitialBaselineApprovalRequestSchema = z.object({
+  expectedCandidateHash: sha256,
+  claimApprovals: z.array(InitialBaselineClaimApprovalSchema).min(1).max(100),
+  reviewer: z.string().trim().min(1).max(128),
+  reason: z.string().trim().min(1).max(2_000)
+}).strict().refine(
+  (request) => new Set(request.claimApprovals.map((approval) => approval.claimId)).size === request.claimApprovals.length,
+  "Claim approvals must be unique"
+);
+
+export const InitialBaselineApprovalResultSchema = z.object({
+  candidateId: safeId,
+  acceptedBaselineId: safeId,
+  candidateHash: sha256,
+  claimVersions: boundedClaimVersions,
+  counts: BaselineCountsSchema,
+  auditId: safeId,
+  auditPointer: safePointer,
+  journalPointer: safePointer
+}).strict();
+
 const CandidateFilterSchema = z.object({
   status: CandidateStatusSchema.optional(),
   promoted: z.boolean().optional(),
@@ -308,6 +390,9 @@ export type CandidateReplacement = z.infer<typeof CandidateReplacementSchema>;
 export type CandidateReviewRequest = z.infer<typeof CandidateReviewRequestSchema>;
 export type CandidateReviewResult = z.infer<typeof CandidateReviewResultSchema>;
 export type FactSummary = z.infer<typeof FactSummarySchema>;
+export type BaselineCandidateView = z.infer<typeof BaselineCandidateViewSchema>;
+export type InitialBaselineApprovalRequest = z.infer<typeof InitialBaselineApprovalRequestSchema>;
+export type InitialBaselineApprovalResult = z.infer<typeof InitialBaselineApprovalResultSchema>;
 export type ResearchApiErrorKind = "disconnected" | "recovery" | "server" | "invalid-response";
 
 export class ResearchApiError extends Error {
@@ -393,6 +478,10 @@ export async function getCandidate(idInput: string, signal?: AbortSignal): Promi
   return requestJson(`/api/candidates/${encodeURIComponent(id.data)}`, CandidateDetailSchema, getInit(signal));
 }
 
+export async function getBaselineCandidate(signal?: AbortSignal): Promise<BaselineCandidateView> {
+  return requestJson("/api/baseline-candidate", BaselineCandidateViewSchema, getInit(signal));
+}
+
 function mutationInit(body: unknown): RequestInit {
   const session = readResearchSession();
   if (!session) throw new ResearchApiError("server", "SESSION_REQUIRED");
@@ -421,6 +510,17 @@ export async function promoteCandidate(idInput: string, requestInput: unknown): 
   const request = CandidatePromoteRequestSchema.safeParse(requestInput);
   if (!id.success || !request.success) throw new ResearchApiError("server", "INVALID_INPUT");
   return requestJson(`/api/candidates/${encodeURIComponent(id.data)}/promote`, FactSummarySchema, mutationInit(request.data));
+}
+
+export async function approveInitialBaseline(idInput: string, requestInput: unknown): Promise<InitialBaselineApprovalResult> {
+  const id = safeId.safeParse(idInput);
+  const request = InitialBaselineApprovalRequestSchema.safeParse(requestInput);
+  if (!id.success || !request.success) throw new ResearchApiError("server", "INVALID_INPUT");
+  return requestJson(
+    `/api/baseline-candidate/${encodeURIComponent(id.data)}/approve-initial`,
+    InitialBaselineApprovalResultSchema,
+    mutationInit(request.data)
+  );
 }
 
 export function readResearchSession(): string | undefined {

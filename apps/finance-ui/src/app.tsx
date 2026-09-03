@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { BaselineConfirmation } from "./features/baseline/baseline-confirmation";
 import { CandidateInbox } from "./features/candidates/candidate-inbox";
 import { EvidenceRail } from "./features/evidence/evidence-rail";
 import { ProjectOverviewPanel } from "./features/overview/project-overview";
@@ -21,14 +22,31 @@ function routeFromHash(): RouteId {
   return value === "review" || value === "baseline" ? value : "overview";
 }
 
-function useHashRoute(): [RouteId, (route: RouteId) => void] {
+function useHashRoute(allowRouteChange: (from: RouteId, to: RouteId) => boolean): [RouteId, (route: RouteId) => boolean] {
   const [route, setRoute] = useState<RouteId>(routeFromHash);
+  const routeRef = useRef(route);
+  const acceptedHash = useRef(window.location.hash || "#overview");
   useEffect(() => {
-    const update = () => setRoute(routeFromHash());
+    const update = () => {
+      const next = routeFromHash();
+      if (next !== routeRef.current && !allowRouteChange(routeRef.current, next)) {
+        window.history.replaceState(null, "", acceptedHash.current);
+        return;
+      }
+      routeRef.current = next;
+      acceptedHash.current = window.location.hash || `#${next}`;
+      setRoute(next);
+    };
     window.addEventListener("hashchange", update);
     return () => window.removeEventListener("hashchange", update);
-  }, []);
-  return [route, setRoute];
+  }, [allowRouteChange]);
+  const requestRoute = useCallback((next: RouteId) => {
+    if (next !== routeRef.current && !allowRouteChange(routeRef.current, next)) return false;
+    routeRef.current = next;
+    setRoute(next);
+    return true;
+  }, [allowRouteChange]);
+  return [route, requestRoute];
 }
 
 function ConnectionState({ state }: { state: LoadState }) {
@@ -126,36 +144,6 @@ function Navigation({ route, setRoute }: { route: RouteId; setRoute: (route: Rou
   );
 }
 
-function BaselineShell({ project }: { project: ProjectOverview }) {
-  const accepted = project.acceptedBaseline;
-  return (
-    <section className="page-section" aria-labelledby="baseline-title">
-      <div className="section-heading">
-        <div>
-          <span className="folio">03 / ACCEPTED RECORD</span>
-          <h1 id="baseline-title">基线 <em>Baseline</em></h1>
-        </div>
-        <p>基线是明确审批的研究快照，不代表证据强度自动升级。</p>
-      </div>
-      <div className={`baseline-register ${accepted ? "is-accepted" : "is-empty"}`}>
-        <span className={`register-seal ${accepted ? "seal-accepted" : "seal-empty"}`}>{accepted ? "ACCEPTED" : "NONE"}</span>
-        <div>
-          <span className="eyebrow">Baseline ID</span>
-          <strong>{accepted?.id ?? "尚未建立 Accepted Baseline"}</strong>
-        </div>
-        {accepted ? (
-          <dl>
-            <div><dt>Claims</dt><dd>{accepted.counts.claims}</dd></div>
-            <div><dt>Facts</dt><dd>{accepted.counts.facts}</dd></div>
-            <div><dt>Relations</dt><dd>{accepted.counts.relationships}</dd></div>
-            <div><dt>Watchpoints</dt><dd>{accepted.counts.watchpoints}</dd></div>
-          </dl>
-        ) : null}
-      </div>
-    </section>
-  );
-}
-
 function FailureView({ error, retry }: { error: ResearchApiError; retry: () => void }) {
   const content = error.kind === "disconnected"
     ? { title: "连接中断 Disconnected", body: "本地 Research API 当前不可达。现有页面不会被解释为已写入。" }
@@ -204,16 +192,33 @@ function MainRegion({
       onDirtyChange={onDirtyChange}
     />
   );
-  if (route === "baseline") return <BaselineShell project={state.project} />;
+  if (route === "baseline") return (
+    <BaselineConfirmation
+      project={state.project}
+      sessionAvailable={readResearchSession() !== undefined}
+      onProjectRefresh={retry}
+      onDirtyChange={onDirtyChange}
+    />
+  );
   return <ProjectOverviewPanel project={state.project} />;
 }
 
 export function App() {
-  const [route, setRoute] = useHashRoute();
+  const routeDirty = useRef(false);
+  const onDirtyChange = useCallback((dirty: boolean) => {
+    routeDirty.current = dirty;
+  }, []);
+  const allowRouteChange = useCallback((_from: RouteId, _to: RouteId) => {
+    if (!routeDirty.current) return true;
+    if (!window.confirm("存在未保存的审核输入，是否放弃？ Discard unsaved review input?")) return false;
+    routeDirty.current = false;
+    window.dispatchEvent(new Event("research-route-discard"));
+    return true;
+  }, []);
+  const [route, setRoute] = useHashRoute(allowRouteChange);
   const [reloadVersion, setReloadVersion] = useState(0);
   const [focusRouteChange, setFocusRouteChange] = useState(false);
   const [state, setState] = useState<LoadState>({ kind: "loading" });
-  const [reviewDirty, setReviewDirty] = useState(false);
   const [evidenceCandidate, setEvidenceCandidate] = useState<CandidateDetail>();
   const [evidenceLoading, setEvidenceLoading] = useState(false);
   const retry = useCallback(() => setReloadVersion((version) => version + 1), []);
@@ -253,12 +258,7 @@ export function App() {
   }, [focusRouteChange, route]);
 
   const navigate = (nextRoute: RouteId) => {
-    if (route === "review" && nextRoute !== "review" && reviewDirty) {
-      if (!window.confirm("存在未保存的审核输入，是否放弃？ Discard unsaved review input?")) return false;
-      window.dispatchEvent(new Event("research-review-discard"));
-      setReviewDirty(false);
-    }
-    setRoute(nextRoute);
+    if (!setRoute(nextRoute)) return false;
     setFocusRouteChange(true);
     return true;
   };
@@ -272,7 +272,7 @@ export function App() {
       <div className="workspace-grid">
         <Navigation route={route} setRoute={navigate} />
         <main id="main-content" tabIndex={-1}>
-          <MainRegion route={route} state={state} retry={retry} onEvidenceChange={onEvidenceChange} onDirtyChange={setReviewDirty} />
+          <MainRegion route={route} state={state} retry={retry} onEvidenceChange={onEvidenceChange} onDirtyChange={onDirtyChange} />
         </main>
         <EvidenceRail candidate={evidenceCandidate} loading={evidenceLoading} />
       </div>

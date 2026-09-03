@@ -497,6 +497,7 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
           if (current.state === "candidate") {
             const bindingById = new Map(current.claimBindings.map((binding) => [binding.claimId, binding]));
             if (body.claimApprovals.some((approval) => bindingById.get(approval.claimId)?.currentVersion !== approval.expectedVersion
+              || bindingById.get(approval.claimId)?.currentHash !== approval.expectedClaimHash
               || bindingById.get(approval.claimId)?.evidenceStrength !== approval.expectedEvidenceStrength)) {
               throw new ApiProblem(409, "STALE_STATE", "Claim state changed; refresh before retrying.", "refresh");
             }

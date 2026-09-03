@@ -625,7 +625,7 @@ async function readBaselineViewInternal(projectRoot: string, manifest: Manifest,
     const claimBindings = Object.entries(candidate.claimVersions).sort(([left], [right]) => compareOrdinal(left, right)).map(([claimId, candidateVersion]) => {
       const current = currentClaims.get(claimId);
       if (!current) throw new Error("baseline candidate references an orphan Claim");
-      return { claimId, candidateVersion, currentVersion: current.object.version, currentStatus: current.object.status, evidenceStrength: current.object.evidenceStrength, pointer: current.pointer };
+      return { claimId, candidateVersion, currentVersion: current.object.version, currentHash: current.hash, currentStatus: current.object.status, evidenceStrength: current.object.evidenceStrength, pointer: current.pointer };
     });
     return BaselineCandidateViewSchema.parse({ state: "candidate", candidate: baseCandidate, claimBindings });
   }
@@ -667,6 +667,7 @@ async function readBaselineViewInternal(projectRoot: string, manifest: Manifest,
       candidateVersion,
       acceptedVersion,
       currentVersion: current.object.version,
+      currentHash: current.hash,
       currentStatus: current.object.status,
       evidenceStrength: current.object.evidenceStrength,
       pointer: current.pointer

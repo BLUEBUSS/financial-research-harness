@@ -528,7 +528,15 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
       approval: { reviewer: "project_owner", reason: "Activate reviewed hypotheses while preserving insufficient evidence strength." }
     });
     expect(view.claimBindings).toEqual(expect.arrayContaining([
-      expect.objectContaining({ claimId: "claim_demand", candidateVersion: 1, acceptedVersion: 2, currentVersion: 2, currentStatus: "active", evidenceStrength: "insufficient" })
+      expect.objectContaining({
+        claimId: "claim_demand",
+        candidateVersion: 1,
+        acceptedVersion: 2,
+        currentVersion: 2,
+        currentStatus: "active",
+        evidenceStrength: "insufficient",
+        currentHash: expect.stringMatching(/^[0-9a-f]{64}$/)
+      })
     ]));
     expect(audits).toHaveLength(11);
     expect(audits[0]).toMatchObject({ kind: "initial_baseline_approval", candidateId: "candidate_project_nvda", transitions: { count: 2 } });

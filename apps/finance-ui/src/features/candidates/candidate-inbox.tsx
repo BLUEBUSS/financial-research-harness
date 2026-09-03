@@ -15,6 +15,7 @@ import {
 } from "../../lib/api";
 import { CandidateDetailPanel } from "./candidate-detail";
 import { CandidateReviewForm } from "./candidate-review-form";
+import { useBeforeUnloadGuard } from "../../lib/use-unsaved-changes";
 
 interface CandidateInboxProps {
   project: ProjectOverview;
@@ -191,6 +192,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   const seenCursors = useRef(new Set<string>());
   const reviewDirtyRef = useRef(false);
   const currentReviewHash = useRef(reviewLocationFromHash().canonical);
+  useBeforeUnloadGuard(reviewDirtyRef);
 
   const invalidateLoadMore = useCallback(() => {
     loadMoreGeneration.current += 1;
@@ -236,19 +238,9 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   }, []);
 
   useEffect(() => {
-    const preventUnsavedUnload = (event: BeforeUnloadEvent) => {
-      if (!reviewDirtyRef.current) return;
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", preventUnsavedUnload);
-    return () => window.removeEventListener("beforeunload", preventUnsavedUnload);
-  }, []);
-
-  useEffect(() => {
     const discard = () => updateDirty(false);
-    window.addEventListener("research-review-discard", discard);
-    return () => window.removeEventListener("research-review-discard", discard);
+    window.addEventListener("research-route-discard", discard);
+    return () => window.removeEventListener("research-route-discard", discard);
   }, [updateDirty]);
 
   useEffect(() => {

@@ -1,0 +1,370 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
+import {
+  approveInitialBaseline,
+  getBaselineCandidate,
+  ResearchApiError,
+  type BaselineCandidateView,
+  type InitialBaselineApprovalResult,
+  type ProjectOverview
+} from "../../lib/api";
+import { useBeforeUnloadGuard } from "../../lib/use-unsaved-changes";
+
+interface BaselineConfirmationProps {
+  project: ProjectOverview;
+  sessionAvailable: boolean;
+  onProjectRefresh: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+}
+
+type LoadState =
+  | { kind: "loading" }
+  | { kind: "ready"; view: BaselineCandidateView }
+  | { kind: "error"; error: ResearchApiError };
+
+type FieldName = "claims" | "acknowledgement" | "reviewer" | "reason";
+type FieldErrors = Partial<Record<FieldName, string>>;
+
+function asApiError(error: unknown): ResearchApiError {
+  return error instanceof ResearchApiError ? error : new ResearchApiError("invalid-response", "INVALID_RESPONSE");
+}
+
+function isAbort(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+function mutationMessage(error: unknown): { text: string; refresh?: boolean; recovery?: boolean } {
+  if (!(error instanceof ResearchApiError)) return { text: "本地接口未完成审批 Baseline approval failed" };
+  if (error.code === "STALE_STATE") return { text: "Baseline 或 Claim 已变化，请刷新后重试", refresh: true };
+  if (error.kind === "recovery" || error.code === "RECOVERY_REQUIRED" || error.code === "INTEGRITY_CHECK_FAILED") {
+    return { text: "研究状态需要恢复，Baseline 审批已锁定", recovery: true };
+  }
+  if (error.code === "DOMAIN_REJECTED" || error.code === "INVALID_INPUT") return { text: "审批未通过研究规则校验" };
+  if (error.code === "SESSION_REQUIRED" || error.code === "SESSION_INVALID" || error.code === "ORIGIN_FORBIDDEN") {
+    return { text: "本地会话无效，请重新启动控制台" };
+  }
+  if (error.kind === "disconnected") return { text: "本地 Research API 连接中断" };
+  return { text: "本地接口未完成审批 Baseline approval failed" };
+}
+
+function checkedAssociation(project: ProjectOverview, view: Exclude<BaselineCandidateView, { state: "none" }>) {
+  const claims = new Map<string, ProjectOverview["claims"][number]>();
+  for (const claim of project.claims) {
+    if (claims.has(claim.id)) return undefined;
+    claims.set(claim.id, claim);
+  }
+  if (view.candidate.counts.claims !== view.claimBindings.length || claims.size !== view.claimBindings.length) return undefined;
+  const joined = view.claimBindings.map((binding) => {
+    const claim = claims.get(binding.claimId);
+    if (!claim
+      || claim.version !== binding.currentVersion
+      || claim.status !== binding.currentStatus
+      || claim.evidenceStrength !== binding.evidenceStrength
+      || claim.pointer !== binding.pointer) return undefined;
+    if (view.state === "candidate" && binding.acceptedVersion !== undefined) return undefined;
+    if (view.state === "accepted") {
+      if (binding.acceptedVersion === undefined
+        || view.accepted.claimVersions[binding.claimId] !== binding.acceptedVersion) return undefined;
+    }
+    return { binding, claim };
+  });
+  if (joined.some((item) => item === undefined)) return undefined;
+  if (new Set(view.claimBindings.map((binding) => binding.claimId)).size !== view.claimBindings.length) return undefined;
+  return joined as Array<{ binding: (typeof view.claimBindings)[number]; claim: ProjectOverview["claims"][number] }>;
+}
+
+function CountLedger({ counts }: { counts: { claims: number; facts: number; relationships: number; watchpoints: number } }) {
+  return (
+    <dl className="baseline-counts">
+      <div aria-label={`Claims: ${counts.claims}`}><dt>Claims</dt><dd>{counts.claims}</dd></div>
+      <div aria-label={`Facts: ${counts.facts}`}><dt>Facts</dt><dd>{counts.facts}</dd></div>
+      <div aria-label={`Relationships: ${counts.relationships}`}><dt>Relations</dt><dd>{counts.relationships}</dd></div>
+      <div aria-label={`Watchpoints: ${counts.watchpoints}`}><dt>Watchpoints</dt><dd>{counts.watchpoints}</dd></div>
+    </dl>
+  );
+}
+
+function Trace({ label, value }: { label: string; value: string }) {
+  return <div className="baseline-trace"><dt>{label}</dt><dd className="tabular-value bounded-copy">{value}</dd></div>;
+}
+
+function ClaimRecord({
+  item,
+  selectable,
+  checked,
+  onChecked,
+  error,
+  inputRef
+}: {
+  item: NonNullable<ReturnType<typeof checkedAssociation>>[number];
+  selectable: boolean;
+  checked?: boolean;
+  onChecked?: (checked: boolean) => void;
+  error?: string;
+  inputRef?: Ref<HTMLInputElement>;
+}) {
+  const { claim, binding } = item;
+  return (
+    <fieldset className="baseline-claim-record" aria-label={`${claim.title} Claim`}>
+      <legend>
+        {selectable ? (
+          <label className="claim-confirmation">
+            <input
+              ref={inputRef}
+              type="checkbox"
+              aria-label={`确认 Claim ${claim.id}`}
+              checked={checked}
+              onChange={(event) => onChecked?.(event.currentTarget.checked)}
+              aria-invalid={error ? true : undefined}
+            />
+            <span>确认纳入 Confirm Claim</span>
+          </label>
+        ) : <span className="accepted-mark">已纳入 Accepted Claim</span>}
+      </legend>
+      <div className="claim-record-heading">
+        <div><span className="folio">{claim.id}</span><h2>{claim.title}</h2></div>
+        <div className="claim-state-stack">
+          <span className={`status-badge status-${binding.currentStatus}`}>{binding.currentStatus}</span>
+          <span className={`evidence-badge evidence-${binding.evidenceStrength}`}>{binding.evidenceStrength}</span>
+        </div>
+      </div>
+      <p className="claim-statement bounded-copy">{claim.statement}</p>
+      <dl className="claim-binding-ledger">
+        <Trace label="Candidate version" value={`v${binding.candidateVersion}`} />
+        {binding.acceptedVersion ? <Trace label="Accepted version" value={`v${binding.acceptedVersion}`} /> : null}
+        <Trace label="Current version" value={`v${binding.currentVersion}`} />
+        <Trace label="Claim hash" value={binding.currentHash} />
+        <Trace label="Pointer" value={binding.pointer} />
+      </dl>
+      <div className="claim-questions">
+        <div><h3>待回答 Open questions</h3>{claim.openQuestions.length ? <ul>{claim.openQuestions.map((question) => <li key={question}>{question}</li>)}</ul> : <p>无 None</p>}</div>
+        <div><h3>失效条件 Invalidation</h3>{claim.invalidationConditions.length ? <ul>{claim.invalidationConditions.map((condition) => <li key={condition}>{condition}</li>)}</ul> : <p>无 None</p>}</div>
+      </div>
+    </fieldset>
+  );
+}
+
+function ReadFailure({ error, retry }: { error: ResearchApiError; retry: () => void }) {
+  const recovery = error.kind === "recovery";
+  const text = error.kind === "disconnected"
+    ? "本地 Research API 连接中断 Disconnected"
+    : recovery
+      ? "研究状态需要恢复 Recovery required"
+      : error.kind === "invalid-response"
+        ? "Baseline 数据不一致，已停止解释 Invalid response"
+        : "Baseline 暂不可用 Data unavailable";
+  return (
+    <div className={`baseline-failure ${recovery ? "is-recovery" : ""}`} role="alert">
+      <strong>{text}</strong>
+      <code>{error.code}</code>
+      {error.pointer ? <code>{error.pointer}</code> : null}
+      {!recovery ? <button type="button" onClick={retry}>刷新 Baseline Refresh</button> : null}
+    </div>
+  );
+}
+
+export function BaselineConfirmation({ project, sessionAvailable, onProjectRefresh, onDirtyChange }: BaselineConfirmationProps) {
+  const [loadVersion, setLoadVersion] = useState(0);
+  const [state, setState] = useState<LoadState>({ kind: "loading" });
+  const [selectedClaims, setSelectedClaims] = useState<ReadonlySet<string>>(() => new Set());
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [reviewer, setReviewer] = useState("");
+  const [reason, setReason] = useState("");
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [busy, setBusy] = useState(false);
+  const [recoveryLocked, setRecoveryLocked] = useState(false);
+  const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string; refresh?: boolean; result?: InitialBaselineApprovalResult }>();
+  const mounted = useRef(true);
+  const busyRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const firstClaimRef = useRef<HTMLInputElement>(null);
+  const acknowledgementRef = useRef<HTMLInputElement>(null);
+  const reviewerRef = useRef<HTMLInputElement>(null);
+  const reasonRef = useRef<HTMLTextAreaElement>(null);
+  useBeforeUnloadGuard(dirtyRef);
+
+  const updateDirty = useCallback((dirty: boolean) => {
+    dirtyRef.current = dirty;
+    onDirtyChange?.(dirty);
+  }, [onDirtyChange]);
+
+  const refresh = useCallback(() => {
+    setLoadVersion((version) => version + 1);
+  }, []);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  useEffect(() => {
+    const discard = () => {
+      setSelectedClaims(new Set());
+      setAcknowledged(false);
+      setReviewer("");
+      setReason("");
+      setErrors({});
+      updateDirty(false);
+    };
+    window.addEventListener("research-route-discard", discard);
+    return () => window.removeEventListener("research-route-discard", discard);
+  }, [updateDirty]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setState({ kind: "loading" });
+    void getBaselineCandidate(controller.signal).then(
+      (view) => {
+        if (!controller.signal.aborted && mounted.current) setState({ kind: "ready", view });
+      },
+      (error: unknown) => {
+        if (controller.signal.aborted || isAbort(error) || !mounted.current) return;
+        const apiError = asApiError(error);
+        if (apiError.kind === "recovery") setRecoveryLocked(true);
+        setState({ kind: "error", error: apiError });
+      }
+    );
+    return () => controller.abort();
+  }, [loadVersion]);
+
+  const view = state.kind === "ready" ? state.view : undefined;
+  const association = useMemo(() => {
+    if (!view || view.state === "none") return undefined;
+    return checkedAssociation(project, view);
+  }, [project, view]);
+
+  const formChanged = () => updateDirty(true);
+  const toggleClaim = (claimId: string, checked: boolean) => {
+    setSelectedClaims((current) => {
+      const next = new Set(current);
+      if (checked) next.add(claimId); else next.delete(claimId);
+      return next;
+    });
+    setErrors((current) => ({ ...current, claims: undefined }));
+    formChanged();
+  };
+
+  const submit = async () => {
+    if (busyRef.current || recoveryLocked || !sessionAvailable || !association || !view || view.state !== "candidate") return;
+    const nextErrors: FieldErrors = {};
+    if (selectedClaims.size !== association.length || association.some(({ binding }) => !selectedClaims.has(binding.claimId))) nextErrors.claims = "请确认全部 Claims";
+    if (!acknowledged) nextErrors.acknowledgement = "必须确认证据强度不会自动提高";
+    const cleanReviewer = reviewer.trim();
+    const cleanReason = reason.trim();
+    if (!cleanReviewer || cleanReviewer.length > 128) nextErrors.reviewer = "审核人必填且不得超过 128 字符";
+    if (!cleanReason || cleanReason.length > 2_000) nextErrors.reason = "审核理由必填且不得超过 2000 字符";
+    setErrors(nextErrors);
+    const firstError = (["claims", "acknowledgement", "reviewer", "reason"] as const).find((field) => nextErrors[field]);
+    if (firstError) {
+      ({ claims: firstClaimRef, acknowledgement: acknowledgementRef, reviewer: reviewerRef, reason: reasonRef }[firstError].current)?.focus();
+      return;
+    }
+    busyRef.current = true;
+    setBusy(true);
+    setNotice(undefined);
+    try {
+      const result = await approveInitialBaseline(view.candidate.id, {
+        expectedCandidateHash: view.candidate.candidateHash,
+        claimApprovals: association.map(({ binding }) => ({
+          claimId: binding.claimId,
+          expectedVersion: binding.currentVersion,
+          expectedClaimHash: binding.currentHash,
+          expectedEvidenceStrength: binding.evidenceStrength
+        })),
+        reviewer: cleanReviewer,
+        reason: cleanReason
+      });
+      updateDirty(false);
+      onProjectRefresh();
+      if (mounted.current) {
+        setNotice({ kind: "success", text: "Baseline 已接纳 Approval committed", result });
+        setLoadVersion((version) => version + 1);
+      }
+    } catch (error) {
+      const message = mutationMessage(error);
+      if (message.recovery) setRecoveryLocked(true);
+      if (mounted.current) setNotice({ kind: "error", text: message.text, refresh: message.refresh });
+    } finally {
+      busyRef.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  };
+
+  return (
+    <section className="page-section baseline-page" aria-labelledby="baseline-title" aria-busy={state.kind === "loading" || busy}>
+      <div className="section-heading baseline-heading">
+        <div><span className="folio">03 / CONTROLLED SNAPSHOT</span><h1 id="baseline-title">基线 <em>Baseline</em></h1></div>
+        <p>Baseline 是经明确确认的研究快照。激活工作假设不会自动提高证据强度。</p>
+      </div>
+      {state.kind === "loading" ? <div className="baseline-loading" role="status" aria-live="polite">正在核对 Baseline… Verifying snapshot…</div> : null}
+      {state.kind === "error" ? <ReadFailure error={state.error} retry={refresh} /> : null}
+      {view?.state === "none" ? (
+        <div className="baseline-none"><span className="register-seal seal-empty">NONE</span><strong>尚无 Baseline candidate</strong><p>当前没有可供确认的研究快照。此状态不代表已建立或已接纳 Baseline。</p></div>
+      ) : null}
+      {view && view.state !== "none" && !association ? (
+        <div className="baseline-failure" role="alert"><strong>Baseline 数据不一致，已停止解释</strong><p>Claim ID、版本、状态、证据强度或 pointer 未能与项目总览精确关联。</p></div>
+      ) : null}
+      {view && view.state !== "none" && association ? (
+        <>
+          <article className={`baseline-snapshot ${view.state === "accepted" ? "is-accepted" : "is-candidate"}`}>
+            <div className="baseline-snapshot-heading">
+              <div><span className={`register-seal ${view.state === "accepted" ? "seal-accepted" : "seal-candidate"}`}>{view.state === "accepted" ? "已接纳 Accepted" : "待确认 Candidate"}</span><h2>{view.candidate.id}</h2></div>
+              <CountLedger counts={view.state === "accepted" ? view.accepted.counts : view.candidate.counts} />
+            </div>
+            <dl className="baseline-metadata">
+              <Trace label="Candidate hash" value={view.candidate.candidateHash} />
+              <Trace label="Built at" value={view.candidate.builtAt} />
+              <Trace label="Candidate pointer" value={view.candidate.pointer} />
+              {view.state === "accepted" ? <><Trace label="Accepted at" value={view.accepted.acceptedAt} /><Trace label="Accepted pointer" value={view.accepted.pointer} /></> : null}
+            </dl>
+          </article>
+          <div className="baseline-claims">
+            {association.map((item, index) => <ClaimRecord key={item.binding.claimId} item={item} selectable={view.state === "candidate"} checked={selectedClaims.has(item.binding.claimId)} onChecked={(checked) => toggleClaim(item.binding.claimId, checked)} error={errors.claims} inputRef={index === 0 ? firstClaimRef : undefined} />)}
+          </div>
+          {view.state === "candidate" ? (
+            <form className="baseline-approval-form" aria-label="初始 Baseline 确认 Initial baseline approval" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+              <fieldset disabled={busy || recoveryLocked}>
+                <legend>完整确认 Complete confirmation</legend>
+                {errors.claims ? <p className="field-error" id="claims-error">{errors.claims}</p> : null}
+                <label className="evidence-acknowledgement">
+                  <input ref={acknowledgementRef} type="checkbox" checked={acknowledged} onChange={(event) => { setAcknowledged(event.currentTarget.checked); setErrors((current) => ({ ...current, acknowledgement: undefined })); formChanged(); }} aria-invalid={errors.acknowledgement ? true : undefined} />
+                  <span>我理解激活工作假设不等于提高证据强度；<strong>insufficient 仍表示证据不足</strong>。</span>
+                </label>
+                {errors.acknowledgement ? <small className="field-error">{errors.acknowledgement}</small> : null}
+                <div className="baseline-reviewer-grid">
+                  <label>审核人 Reviewer<input ref={reviewerRef} value={reviewer} maxLength={128} autoComplete="off" onChange={(event) => { setReviewer(event.currentTarget.value); setErrors((current) => ({ ...current, reviewer: undefined })); formChanged(); }} aria-invalid={errors.reviewer ? true : undefined} /></label>
+                  {errors.reviewer ? <small className="field-error">{errors.reviewer}</small> : null}
+                  <label>审核理由 Reason<textarea ref={reasonRef} value={reason} maxLength={2_000} rows={4} onChange={(event) => { setReason(event.currentTarget.value); setErrors((current) => ({ ...current, reason: undefined })); formChanged(); }} aria-invalid={errors.reason ? true : undefined} /></label>
+                  {errors.reason ? <small className="field-error">{errors.reason}</small> : null}
+                </div>
+                {!sessionAvailable ? <p className="session-warning">缺少本地会话，Baseline 审批已停用 Session required</p> : null}
+                {recoveryLocked ? <p className="recovery-banner">研究状态需要恢复，Baseline 审批已锁定 Recovery required</p> : null}
+                <button className="baseline-approve" type="submit" disabled={!sessionAvailable || recoveryLocked || busy}>{busy ? "正在提交… Approving…" : "确认并激活 Approve baseline"}</button>
+              </fieldset>
+            </form>
+          ) : (
+            <section className="baseline-audit" aria-labelledby="baseline-audit-title">
+              <div><span className="folio">IMMUTABLE APPROVAL</span><h2 id="baseline-audit-title">确认审计 Approval audit</h2></div>
+              <dl>
+                <Trace label="Approval ID" value={view.approval.id} />
+                <Trace label="Reviewer" value={view.approval.reviewer} />
+                <Trace label="Reason" value={view.approval.reason} />
+                <Trace label="Approved at" value={view.approval.approvedAt} />
+                <Trace label="Audit pointer" value={view.approval.auditPointer} />
+                <Trace label="Journal pointer" value={view.approval.journalPointer} />
+              </dl>
+              <p className="evidence-caveat">insufficient 仍表示证据不足；Accepted 不代表 strong。</p>
+            </section>
+          )}
+        </>
+      ) : null}
+      {busy ? <p className="mutation-progress" role="status" aria-live="polite">正在提交 Baseline 审批…</p> : null}
+      {notice ? (
+        <div className={`mutation-notice notice-${notice.kind}`} role={notice.kind === "error" ? "alert" : "status"} aria-live="polite">
+          <span>{notice.text}</span>
+          {notice.result ? <code>{notice.result.auditId}</code> : null}
+          {notice.refresh ? <button type="button" onClick={refresh}>刷新 Baseline Refresh</button> : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}

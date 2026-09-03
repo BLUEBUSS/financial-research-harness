@@ -81,9 +81,49 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+function baselinePayload(project = projectPayload()) {
+  if (!project.project.acceptedBaselineId || !project.acceptedBaseline) return { state: "none", claimBindings: [] };
+  return {
+    state: "accepted",
+    candidate: {
+      id: project.project.acceptedBaselineId,
+      candidateHash: "a".repeat(64),
+      builtAt: "2026-08-30T08:00:00Z",
+      counts: project.acceptedBaseline.counts,
+      pointer: `.research/baseline-candidates/${project.project.acceptedBaselineId}.json`
+    },
+    accepted: {
+      id: project.acceptedBaseline.id,
+      acceptedAt: project.acceptedBaseline.acceptedAt,
+      claimVersions: Object.fromEntries(project.claims.map((claim) => [claim.id, claim.version])),
+      counts: project.acceptedBaseline.counts,
+      pointer: project.acceptedBaseline.pointer
+    },
+    approval: {
+      id: "initial_baseline_approval_1",
+      reviewer: "project_owner",
+      reason: "Primary sources verified.",
+      approvedAt: project.acceptedBaseline.acceptedAt,
+      auditPointer: ".research/initial-baseline-approvals/audits/initial_baseline_approval_1.json",
+      journalPointer: ".research/initial-baseline-approvals/journals/initial_baseline_approval_1.json"
+    },
+    claimBindings: project.claims.map((claim, index) => ({
+      claimId: claim.id,
+      candidateVersion: Math.max(1, claim.version - 1),
+      acceptedVersion: claim.version,
+      currentVersion: claim.version,
+      currentHash: String(index ? "b" : "a").repeat(64),
+      currentStatus: claim.status,
+      evidenceStrength: claim.evidenceStrength,
+      pointer: claim.pointer
+    }))
+  };
+}
+
 function stubProject(payload: unknown = projectPayload()): void {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
+    if (url === "/api/baseline-candidate") return jsonResponse(baselinePayload(payload as ReturnType<typeof projectPayload>));
     if (url.startsWith("/api/candidates")) return jsonResponse({ items: [] });
     return jsonResponse(payload);
   }));
@@ -320,12 +360,58 @@ describe("analyst ledger shell", () => {
     expect(document.activeElement).not.toBe(screen.getByRole("main"));
   });
 
+  it("loads the bounded Baseline route instead of projecting the overview summary", async () => {
+    window.location.hash = "#baseline";
+    const payload = projectPayload();
+    const view = baselinePayload(payload);
+    if (!view.approval) throw new Error("accepted Baseline fixture required");
+    view.approval.reason = "Independent bounded Baseline record.";
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/baseline-candidate" ? jsonResponse(view) : jsonResponse(payload)));
+
+    render(<App />);
+
+    expect(await screen.findByText("Independent bounded Baseline record.")).toBeInTheDocument();
+    expect(screen.getByText("initial_baseline_approval_1")).toBeInTheDocument();
+  });
+
+  it("guards Baseline edits across link and direct hash navigation without writing form data to the URL", async () => {
+    window.location.hash = "#baseline";
+    const payload = projectPayload();
+    const { acceptedBaseline: _accepted, ...pendingPayload } = payload;
+    const { acceptedBaselineId: _acceptedId, ...pendingProject } = pendingPayload.project;
+    const pending = { ...pendingPayload, project: pendingProject };
+    pending.claims = pending.claims.map((claim) => ({ ...claim, status: "draft", version: 1 }));
+    const candidate = {
+      state: "candidate",
+      candidate: { id: "candidate_project_atlas", candidateHash: "c".repeat(64), builtAt: "2026-09-01T02:00:00Z", counts: { claims: 2, facts: 10, relationships: 3, watchpoints: 4 }, pointer: ".research/baseline-candidates/candidate_project_atlas.json" },
+      claimBindings: pending.claims.map((claim, index) => ({ claimId: claim.id, candidateVersion: 1, currentVersion: 1, currentHash: String(index ? "b" : "a").repeat(64), currentStatus: "draft", evidenceStrength: claim.evidenceStrength, pointer: claim.pointer }))
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/baseline-candidate" ? jsonResponse(candidate) : jsonResponse(pending)));
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    render(<App />);
+    await screen.findByText("candidate_project_atlas");
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Sensitive local reason" } });
+    expect(window.location.href).not.toContain("Sensitive");
+
+    fireEvent.click(screen.getByRole("link", { name: /项目总览/ }));
+    expect(screen.getByRole("heading", { name: "基线 Baseline" })).toBeInTheDocument();
+    window.location.hash = "#overview";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await waitFor(() => expect(window.location.hash).toBe("#baseline"));
+    expect(confirm).toHaveBeenCalledTimes(2);
+
+    vi.mocked(confirm).mockReturnValue(true);
+    fireEvent.click(screen.getByRole("link", { name: /项目总览/ }));
+    expect(await screen.findByRole("heading", { name: "研究概览 Overview" })).toBeInTheDocument();
+  });
+
   it("uses accepted styling only when an accepted Baseline exists", async () => {
     stubProject();
     const acceptedView = render(<App />);
     expect(await screen.findByText("baseline_atlas_001")).toHaveClass("is-accepted");
     fireEvent.click(screen.getByRole("link", { name: /基线/ }));
-    expect(screen.getByText("ACCEPTED")).toHaveClass("seal-accepted");
+    expect(await screen.findByText("已接纳 Accepted")).toHaveClass("seal-accepted");
     acceptedView.unmount();
 
     const payload = projectPayload();
@@ -335,7 +421,7 @@ describe("analyst ledger shell", () => {
     render(<App />);
     expect(await screen.findByText("未建立 None")).toHaveClass("is-empty");
     fireEvent.click(screen.getByRole("link", { name: /基线/ }));
-    expect(screen.getByText("NONE")).toHaveClass("seal-empty");
+    expect(await screen.findByText("NONE")).toHaveClass("seal-empty");
   });
 
   it("ignores a late response from an aborted StrictMode request", async () => {
