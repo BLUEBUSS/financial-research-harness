@@ -217,6 +217,7 @@ describe("analyst ledger shell", () => {
     meta.name = "research-session";
     meta.content = "c".repeat(64);
     document.head.append(meta);
+    vi.stubGlobal("confirm", vi.fn(() => true));
     const pendingReview = deferred<Response>();
     let projectReads = 0;
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -251,6 +252,34 @@ describe("analyst ledger shell", () => {
     })));
     await waitFor(() => expect(projectReads).toBeGreaterThanOrEqual(2));
     expect(consoleError.mock.calls.flat().join(" ")).not.toMatch(/unmounted|state update/i);
+  });
+
+  it("blocks internal route navigation while review input is unsaved unless confirmed", async () => {
+    const meta = document.createElement("meta");
+    meta.name = "research-session";
+    meta.content = "c".repeat(64);
+    document.head.append(meta);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/project") return jsonResponse(projectPayload());
+      if (url.startsWith("/api/candidates?")) return jsonResponse({ items: [candidateFixture()] });
+      if (url === "/api/candidates/candidate_revenue") return jsonResponse(candidateDetailFixture());
+      return jsonResponse({ error: { code: "NOT_FOUND", message: "Not found." } }, 404);
+    }));
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    render(<App />);
+    await screen.findByText("Atlas Systems Research");
+    fireEvent.click(screen.getByRole("link", { name: /候选审核/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /Revenue/ }));
+    await screen.findByRole("heading", { name: "Revenue" });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Unsaved" } });
+    fireEvent.click(screen.getByRole("link", { name: /项目总览/ }));
+    expect(screen.getByRole("heading", { name: "候选审核 Review" })).toBeInTheDocument();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    vi.mocked(confirm).mockReturnValue(true);
+    fireEvent.click(screen.getByRole("link", { name: /项目总览/ }));
+    expect(await screen.findByRole("heading", { name: "研究概览 Overview" })).toBeInTheDocument();
   });
 
   it("leaves modified, non-primary and non-self navigation clicks to the browser", async () => {

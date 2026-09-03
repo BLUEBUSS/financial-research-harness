@@ -83,6 +83,19 @@ describe("CandidateReviewForm", () => {
     expect(document.activeElement).toBe(reviewer);
   });
 
+  it("marks and focuses only the first invalid structured field", async () => {
+    render(<CandidateReviewForm candidate={candidateDetailFixture()} sessionAvailable onReview={vi.fn()} onPromote={vi.fn()} onRefresh={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Correction." } });
+    fireEvent.click(screen.getByRole("button", { name: "修改 Modify" }));
+    fireEvent.change(screen.getByLabelText("单位 Unit"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交修改 Submit modification" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("单位");
+    expect(screen.getByLabelText("单位 Unit")).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByLabelText("单位 Unit")).toHaveFocus();
+    expect(screen.getByLabelText("谓词 Predicate")).not.toHaveAttribute("aria-invalid");
+  });
+
   it("announces mutation progress and exposes busy state without leaking input", async () => {
     const pending = deferred<void>();
     render(<CandidateReviewForm candidate={candidateDetailFixture()} sessionAvailable onReview={() => pending.promise} onPromote={vi.fn()} onRefresh={vi.fn()} />);
@@ -91,8 +104,30 @@ describe("CandidateReviewForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "接受 Accept" }));
     expect(screen.getByRole("form")).toHaveAttribute("aria-busy", "true");
     expect(screen.getByRole("status")).toHaveTextContent("正在提交审核 Submitting review");
-    expect(screen.getByRole("button", { name: "正在提交 Submitting" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "正在提交审核 Submitting review" })).toBeDisabled();
     await act(async () => pending.resolve());
+  });
+
+  it("uses distinct live and button progress copy for Fact promotion", async () => {
+    const pending = deferred<void>();
+    render(<CandidateReviewForm candidate={candidateDetailFixture({ status: "accepted" })} sessionAvailable onReview={vi.fn()} onPromote={() => pending.promise} onRefresh={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "晋升事实 Promote Fact" }));
+    expect(screen.getByRole("status")).toHaveTextContent("正在晋升事实 Promoting Fact");
+    expect(screen.getByRole("button", { name: "正在晋升事实 Promoting Fact" })).toBeDisabled();
+    await act(async () => pending.resolve());
+  });
+
+  it("reports unsaved edits and clears dirty state only after a successful submit", async () => {
+    const pending = deferred<void>();
+    const onDirtyChange = vi.fn();
+    render(<CandidateReviewForm candidate={candidateDetailFixture()} sessionAvailable onReview={() => pending.promise} onPromote={vi.fn()} onRefresh={vi.fn()} onDirtyChange={onDirtyChange} />);
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Unsaved" } });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
+    fireEvent.click(screen.getByRole("button", { name: "接受 Accept" }));
+    expect(onDirtyChange).not.toHaveBeenCalledWith(false);
+    await act(async () => pending.resolve());
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
   });
 
   it.each([

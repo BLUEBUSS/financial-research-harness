@@ -81,7 +81,7 @@ function StatusBand({ state }: { state: LoadState }) {
   );
 }
 
-function Navigation({ route, setRoute }: { route: RouteId; setRoute: (route: RouteId) => void }) {
+function Navigation({ route, setRoute }: { route: RouteId; setRoute: (route: RouteId) => boolean }) {
   return (
     <aside className="navigation-rail">
       <div className="rail-heading">
@@ -106,8 +106,8 @@ function Navigation({ route, setRoute }: { route: RouteId; setRoute: (route: Rou
                 || (target !== null && target !== "_self")
               ) return;
               event.preventDefault();
+              if (!setRoute(item.id)) return;
               window.location.hash = item.id;
-              setRoute(item.id);
             }}
           >
             <span className="nav-mark" aria-hidden="true">{item.mark}</span>
@@ -177,12 +177,14 @@ function MainRegion({
   route,
   state,
   retry,
-  onEvidenceChange
+  onEvidenceChange,
+  onDirtyChange
 }: {
   route: RouteId;
   state: LoadState;
   retry: () => void;
   onEvidenceChange: (candidate: CandidateDetail | undefined, loading?: boolean) => void;
+  onDirtyChange: (dirty: boolean) => void;
 }) {
   if (state.kind === "loading") {
     return (
@@ -199,6 +201,7 @@ function MainRegion({
       sessionAvailable={readResearchSession() !== undefined}
       onEvidenceChange={onEvidenceChange}
       onProjectRefresh={retry}
+      onDirtyChange={onDirtyChange}
     />
   );
   if (route === "baseline") return <BaselineShell project={state.project} />;
@@ -210,6 +213,7 @@ export function App() {
   const [reloadVersion, setReloadVersion] = useState(0);
   const [focusRouteChange, setFocusRouteChange] = useState(false);
   const [state, setState] = useState<LoadState>({ kind: "loading" });
+  const [reviewDirty, setReviewDirty] = useState(false);
   const [evidenceCandidate, setEvidenceCandidate] = useState<CandidateDetail>();
   const [evidenceLoading, setEvidenceLoading] = useState(false);
   const retry = useCallback(() => setReloadVersion((version) => version + 1), []);
@@ -249,8 +253,14 @@ export function App() {
   }, [focusRouteChange, route]);
 
   const navigate = (nextRoute: RouteId) => {
+    if (route === "review" && nextRoute !== "review" && reviewDirty) {
+      if (!window.confirm("存在未保存的审核输入，是否放弃？ Discard unsaved review input?")) return false;
+      window.dispatchEvent(new Event("research-review-discard"));
+      setReviewDirty(false);
+    }
     setRoute(nextRoute);
     setFocusRouteChange(true);
+    return true;
   };
 
   const routeLabel = NAVIGATION.find((item) => item.id === route)!;
@@ -262,7 +272,7 @@ export function App() {
       <div className="workspace-grid">
         <Navigation route={route} setRoute={navigate} />
         <main id="main-content" tabIndex={-1}>
-          <MainRegion route={route} state={state} retry={retry} onEvidenceChange={onEvidenceChange} />
+          <MainRegion route={route} state={state} retry={retry} onEvidenceChange={onEvidenceChange} onDirtyChange={setReviewDirty} />
         </main>
         <EvidenceRail candidate={evidenceCandidate} loading={evidenceLoading} />
       </div>

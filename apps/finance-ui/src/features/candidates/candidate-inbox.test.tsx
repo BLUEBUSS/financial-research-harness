@@ -117,6 +117,22 @@ describe("CandidateInbox", () => {
     expect(screen.getByText("Revenue")).toBeInTheDocument();
   });
 
+  it("rejects an opaque cursor cycle A to B to A without losing verified rows", async () => {
+    getCandidates
+      .mockResolvedValueOnce({ items: [candidateFixture({ id: "candidate_a", predicate: "Fact A" })], nextCursor: "cursor_A" })
+      .mockResolvedValueOnce({ items: [candidateFixture({ id: "candidate_b", predicate: "Fact B" })], nextCursor: "cursor_B" })
+      .mockResolvedValueOnce({ items: [candidateFixture({ id: "candidate_c", predicate: "Fact C" })], nextCursor: "cursor_A" });
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    await screen.findByText("Fact A");
+    fireEvent.click(screen.getByRole("button", { name: "加载更多 Load more" }));
+    await screen.findByText("Fact B");
+    fireEvent.click(screen.getByRole("button", { name: "加载更多 Load more" }));
+    expect(await screen.findByText("候选响应未通过契约校验 Invalid response")).toBeInTheDocument();
+    expect(screen.getByText("Fact A")).toBeInTheDocument();
+    expect(screen.getByText("Fact B")).toBeInTheDocument();
+    expect(screen.queryByText("Fact C")).not.toBeInTheDocument();
+  });
+
   it.each<[api.CandidatePage, string]>([
     [{ items: [candidateFixture({ id: "candidate_existing" })], nextCursor: "cursor_2" }, "duplicate candidate ID"],
     [{ items: [candidateFixture({ id: "candidate_margin" })], nextCursor: "cursor_1" }, "non-advancing cursor"]
@@ -139,6 +155,7 @@ describe("CandidateInbox", () => {
       ? candidateDetailFixture({ id, predicate: "Gross profit" })
       : candidateDetailFixture());
     reviewCandidate.mockReturnValueOnce(pending.promise);
+    vi.stubGlobal("confirm", vi.fn(() => true));
     render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
     fireEvent.click(await screen.findByRole("option", { name: /Revenue/ }));
     await screen.findByRole("heading", { name: "Revenue" });
@@ -188,6 +205,62 @@ describe("CandidateInbox", () => {
     expect(screen.queryByText("Stale cursor fact")).not.toBeInTheDocument();
   });
 
+  it("keeps an in-flight mutation refresh valid across candidate-only history state", async () => {
+    window.location.hash = "#review?candidate=candidate_revenue";
+    const refreshedPage = deferred<api.CandidatePage>();
+    const other = candidateFixture({ id: "candidate_other", predicate: "Gross profit" });
+    getCandidates
+      .mockResolvedValueOnce({ items: [candidateFixture(), other] })
+      .mockImplementationOnce(() => refreshedPage.promise);
+    getCandidate.mockImplementation(async (id) => id === "candidate_other"
+      ? candidateDetailFixture({ id, predicate: "Gross profit" })
+      : candidateDetailFixture());
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    await screen.findByRole("heading", { name: "Revenue" });
+    fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Verified." } });
+    fireEvent.click(screen.getByRole("button", { name: "接受 Accept" }));
+    await waitFor(() => expect(getCandidates).toHaveBeenCalledTimes(2));
+
+    window.location.hash = "#review?candidate=candidate_other";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(await screen.findByRole("heading", { name: "Gross profit" })).toBeInTheDocument();
+    await act(async () => refreshedPage.resolve({ items: [candidateFixture({ predicate: "Fresh revenue" }), other] }));
+    expect(await screen.findByText("Fresh revenue")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Gross profit" })).toBeInTheDocument();
+  });
+
+  it("keeps a compatible deep-page selection outside the first 50 rows", async () => {
+    window.location.hash = "#review?filter=accepted&candidate=candidate_deep";
+    getCandidates.mockResolvedValue({
+      items: Array.from({ length: 50 }, (_, index) => candidateFixture({ id: `candidate_page_${index}`, status: "accepted", predicate: `Page fact ${index}` })),
+      nextCursor: "cursor_1"
+    });
+    getCandidate.mockResolvedValue(candidateDetailFixture({ id: "candidate_deep", status: "accepted", predicate: "Deep page fact" }));
+    vi.mocked(api.promoteCandidate).mockResolvedValue({ id: "fact_deep", subjectEntityId: "entity_atlas", predicate: "Deep page fact", value: "1", sourceDocumentId: "source_atlas_q1", pointer: "extracted/documents/source_atlas_q1/facts.jsonl" });
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    expect(await screen.findByRole("heading", { name: "Deep page fact" })).toBeInTheDocument();
+    expect(window.location.hash).toBe("#review?filter=accepted&candidate=candidate_deep");
+    expect(screen.getAllByRole("option")).toHaveLength(50);
+    fireEvent.click(screen.getByRole("button", { name: "晋升事实 Promote Fact" }));
+    await waitFor(() => expect(getCandidates).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("heading", { name: "Deep page fact" })).toBeInTheDocument();
+    expect(window.location.hash).toContain("candidate_deep");
+  });
+
+  it.each([
+    [new api.ResearchApiError("server", "NOT_FOUND"), "accepted"],
+    [candidateDetailFixture({ id: "candidate_deep", status: "accepted" }), "pending"]
+  ] as const)("removes an invalid or filter-incompatible deep selection", async (detailResult, filterId) => {
+    window.location.hash = `#review?filter=${filterId}&candidate=candidate_deep`;
+    getCandidates.mockResolvedValueOnce({ items: [candidateFixture()] });
+    if (detailResult instanceof Error) getCandidate.mockRejectedValueOnce(detailResult);
+    else getCandidate.mockResolvedValueOnce(detailResult);
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    await waitFor(() => expect(window.location.hash).toBe(`#review?filter=${filterId}`));
+    expect(screen.queryByRole("heading", { name: /Revenue/ })).not.toBeInTheDocument();
+  });
+
   it("shows parser and safe pointer at a glance without inventing a locator", async () => {
     render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
     const row = await screen.findByRole("option", { name: /Revenue/ });
@@ -198,6 +271,7 @@ describe("CandidateInbox", () => {
 
   it("restores safe filter and selection state from the review hash and follows history changes", async () => {
     window.location.hash = "#review?filter=modified&candidate=candidate_revenue";
+    getCandidate.mockResolvedValueOnce(candidateDetailFixture({ status: "modified" }));
     render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
     await waitFor(() => expect(getCandidates).toHaveBeenCalledWith({ status: "modified", promoted: false, limit: 50 }, expect.any(AbortSignal)));
     expect(await screen.findByRole("heading", { name: "Revenue" })).toBeInTheDocument();
@@ -224,6 +298,48 @@ describe("CandidateInbox", () => {
     window.location.hash = "#overview";
     window.dispatchEvent(new HashChangeEvent("hashchange"));
     expect(window.location.hash).toBe("#overview");
+  });
+
+  it("confirms before discarding unsaved review input on selection, history and filter changes", async () => {
+    window.location.hash = "#review?candidate=candidate_revenue";
+    const other = candidateFixture({ id: "candidate_other", predicate: "Gross profit" });
+    getCandidates.mockResolvedValueOnce({ items: [candidateFixture(), other] });
+    getCandidate.mockImplementation(async (id) => id === "candidate_other"
+      ? candidateDetailFixture({ id, predicate: "Gross profit" })
+      : candidateDetailFixture());
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    await screen.findByRole("heading", { name: "Revenue" });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Unsaved reasoning" } });
+    fireEvent.click(screen.getByRole("option", { name: /Gross profit/ }));
+    expect(screen.getByRole("heading", { name: "Revenue" })).toBeInTheDocument();
+    expect(window.location.hash).toContain("candidate_revenue");
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    window.location.hash = "#review?filter=accepted";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(window.location.hash).toContain("candidate_revenue");
+    vi.mocked(confirm).mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "已接受 Accepted" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "已接受 Accepted" })).toHaveAttribute("aria-pressed", "true"));
+    expect(window.location.hash).toBe("#review?filter=accepted");
+  });
+
+  it("blocks beforeunload while review input is dirty and resets dirty after submit", async () => {
+    window.location.hash = "#review?candidate=candidate_revenue";
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    await screen.findByRole("heading", { name: "Revenue" });
+    fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Verified." } });
+    const beforeSubmit = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(beforeSubmit);
+    expect(beforeSubmit.defaultPrevented).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "接受 Accept" }));
+    await screen.findByText("审核已提交 Review recorded");
+    const afterSubmit = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(afterSubmit);
+    expect(afterSubmit.defaultPrevented).toBe(false);
   });
 
   it("loads a selected detail, marks aria-selected and publishes it to the persistent rail", async () => {

@@ -21,6 +21,7 @@ interface CandidateInboxProps {
   sessionAvailable: boolean;
   onEvidenceChange: (candidate: CandidateDetail | undefined, loading?: boolean) => void;
   onProjectRefresh: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 interface FilterDefinition {
@@ -63,6 +64,29 @@ function writeReviewLocation(filterId: string, candidateId?: string): void {
   const query = params.toString();
   const next = query ? `#review?${query}` : "#review";
   if (window.location.hash !== next) window.location.hash = next;
+}
+
+function replaceReviewLocation(filterId: string, candidateId?: string): string {
+  const params = new URLSearchParams();
+  if (filterId !== "all") params.set("filter", filterId);
+  if (candidateId) params.set("candidate", candidateId);
+  const query = params.toString();
+  const next = query ? `#review?${query}` : "#review";
+  window.history.replaceState(null, "", next);
+  return next;
+}
+
+function candidateMatchesFilter(candidate: CandidateDetail, filterId: string): boolean {
+  if (filterId === "all") return true;
+  if (filterId === "promoted") return Boolean(candidate.promotedFactId);
+  const statusByFilter: Record<string, CandidateStatus> = {
+    pending: "pending_review",
+    accepted: "accepted",
+    modified: "modified",
+    rejected: "rejected",
+    deferred: "deferred"
+  };
+  return candidate.status === statusByFilter[filterId] && !candidate.promotedFactId;
 }
 
 type ListState =
@@ -145,7 +169,7 @@ function ListFailure({ error, retry }: { error: ResearchApiError; retry: () => v
   );
 }
 
-export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, onProjectRefresh }: CandidateInboxProps) {
+export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, onProjectRefresh, onDirtyChange }: CandidateInboxProps) {
   const [filterId, setFilterId] = useState(() => reviewLocationFromHash().filterId);
   const filter = FILTERS.find((item) => item.id === filterId) ?? FILTERS[0]!;
   const [listState, setListState] = useState<ListState>({ kind: "loading" });
@@ -155,6 +179,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   const [loadingMore, setLoadingMore] = useState(false);
   const [recoveryLocked, setRecoveryLocked] = useState(false);
   const [mutatingCandidateIds, setMutatingCandidateIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [reviewDirty, setReviewDirty] = useState(false);
   const mounted = useRef(true);
   const activeFilter = useRef(filterId);
   const selectedIdRef = useRef<string | undefined>(undefined);
@@ -162,6 +187,10 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   const mutatingCandidateIdsRef = useRef(new Set<string>());
   const listGeneration = useRef(0);
   const loadMoreGeneration = useRef(0);
+  const detailGeneration = useRef(0);
+  const seenCursors = useRef(new Set<string>());
+  const reviewDirtyRef = useRef(false);
+  const currentReviewHash = useRef(reviewLocationFromHash().canonical);
 
   const invalidateLoadMore = useCallback(() => {
     loadMoreGeneration.current += 1;
@@ -170,12 +199,35 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
     if (mounted.current) setLoadingMore(false);
   }, []);
 
+  const updateDirty = useCallback((dirty: boolean) => {
+    reviewDirtyRef.current = dirty;
+    if (mounted.current) setReviewDirty(dirty);
+    onDirtyChange?.(dirty);
+  }, [onDirtyChange]);
+
+  const confirmDiscard = useCallback(() => {
+    if (!reviewDirtyRef.current) return true;
+    if (!window.confirm("存在未保存的审核输入，是否放弃？ Discard unsaved review input?")) return false;
+    updateDirty(false);
+    return true;
+  }, [updateDirty]);
+
+  const clearInvalidSelection = useCallback((activeFilterId: string) => {
+    detailGeneration.current += 1;
+    selectedIdRef.current = undefined;
+    setSelectedId(undefined);
+    setDetailState({ kind: "empty" });
+    onEvidenceChange(undefined);
+    currentReviewHash.current = replaceReviewLocation(activeFilterId);
+  }, [onEvidenceChange]);
+
   useEffect(() => {
     mounted.current = true;
     const initialLocation = reviewLocationFromHash();
     if (window.location.hash.startsWith("#review") && window.location.hash !== initialLocation.canonical) {
       window.history.replaceState(null, "", initialLocation.canonical);
     }
+    currentReviewHash.current = initialLocation.canonical;
     return () => {
       mounted.current = false;
       loadMoreGeneration.current += 1;
@@ -184,14 +236,46 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   }, []);
 
   useEffect(() => {
+    const preventUnsavedUnload = (event: BeforeUnloadEvent) => {
+      if (!reviewDirtyRef.current) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", preventUnsavedUnload);
+    return () => window.removeEventListener("beforeunload", preventUnsavedUnload);
+  }, []);
+
+  useEffect(() => {
+    const discard = () => updateDirty(false);
+    window.addEventListener("research-review-discard", discard);
+    return () => window.removeEventListener("research-review-discard", discard);
+  }, [updateDirty]);
+
+  useEffect(() => {
     const restoreLocation = () => {
-      if (window.location.hash.slice(1).split("?", 1)[0] !== "review") return;
+      if (window.location.hash.slice(1).split("?", 1)[0] !== "review") {
+        if (!confirmDiscard()) {
+          window.history.replaceState(null, "", currentReviewHash.current);
+          window.dispatchEvent(new HashChangeEvent("hashchange"));
+        }
+        return;
+      }
       const location = reviewLocationFromHash();
+      if (location.canonical !== currentReviewHash.current && !confirmDiscard()) {
+        window.history.replaceState(null, "", currentReviewHash.current);
+        return;
+      }
       if (window.location.hash !== location.canonical) window.history.replaceState(null, "", location.canonical);
+      currentReviewHash.current = location.canonical;
       if (location.filterId === activeFilter.current && location.candidateId === selectedIdRef.current) return;
-      listGeneration.current += 1;
-      invalidateLoadMore();
-      setFilterId(location.filterId);
+      const filterChanged = location.filterId !== activeFilter.current;
+      if (filterChanged) {
+        listGeneration.current += 1;
+        invalidateLoadMore();
+        setFilterId(location.filterId);
+      }
+      detailGeneration.current += 1;
+      selectedIdRef.current = location.candidateId;
       setSelectedId(location.candidateId);
       if (!location.candidateId) {
         setDetailState({ kind: "empty" });
@@ -200,7 +284,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
     };
     window.addEventListener("hashchange", restoreLocation);
     return () => window.removeEventListener("hashchange", restoreLocation);
-  }, [invalidateLoadMore, onEvidenceChange]);
+  }, [confirmDiscard, invalidateLoadMore, onEvidenceChange]);
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -217,6 +301,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   useEffect(() => {
     const generation = ++listGeneration.current;
     invalidateLoadMore();
+    seenCursors.current = new Set();
     const controller = new AbortController();
     setListState((current) => current.kind === "ready" || (current.kind === "error" && current.page) ? current : { kind: "loading" });
     setLoadingMore(false);
@@ -225,12 +310,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
       (page) => {
         if (!controller.signal.aborted && mounted.current && listGeneration.current === generation && activeFilter.current === requestedFilter) {
           setListState({ kind: "ready", page });
-          const selected = selectedIdRef.current;
-          if (selected && !page.items.some((candidate) => candidate.id === selected)) {
-            setSelectedId(undefined);
-            setDetailState({ kind: "empty" });
-            onEvidenceChange(undefined);
-          }
+          if (page.nextCursor) seenCursors.current.add(page.nextCursor);
         }
       },
       (error: unknown) => {
@@ -248,32 +328,36 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
 
   useEffect(() => {
     if (!selectedId) return;
+    const generation = ++detailGeneration.current;
     const controller = new AbortController();
     const requestedId = selectedId;
+    const requestedFilter = filterId;
     setDetailState({ kind: "loading", candidateId: requestedId });
     onEvidenceChange(undefined, true);
     void getCandidate(requestedId, controller.signal).then(
       (candidate) => {
-        if (controller.signal.aborted || !mounted.current || selectedIdRef.current !== requestedId) return;
-        if (candidate.id !== requestedId) {
-          const error = new ResearchApiError("invalid-response", "INVALID_RESPONSE");
-          setDetailState({ kind: "error", candidateId: requestedId, error });
-          onEvidenceChange(undefined);
+        if (controller.signal.aborted || !mounted.current || detailGeneration.current !== generation || selectedIdRef.current !== requestedId) return;
+        if (candidate.id !== requestedId || !candidateMatchesFilter(candidate, requestedFilter)) {
+          clearInvalidSelection(requestedFilter);
           return;
         }
         setDetailState({ kind: "ready", candidate });
         onEvidenceChange(candidate);
       },
       (error: unknown) => {
-        if (controller.signal.aborted || isAbort(error) || !mounted.current || selectedIdRef.current !== requestedId) return;
+        if (controller.signal.aborted || isAbort(error) || !mounted.current || detailGeneration.current !== generation || selectedIdRef.current !== requestedId) return;
         const apiError = toApiError(error);
+        if (apiError.kind === "invalid-response" || apiError.code === "NOT_FOUND" || apiError.code === "INVALID_INPUT") {
+          clearInvalidSelection(requestedFilter);
+          return;
+        }
         if (apiError.kind === "recovery") setRecoveryLocked(true);
         setDetailState({ kind: "error", candidateId: requestedId, error: apiError });
         onEvidenceChange(undefined);
       }
     );
     return () => controller.abort();
-  }, [onEvidenceChange, refreshVersion, selectedId]);
+  }, [clearInvalidSelection, filterId, onEvidenceChange, refreshVersion, selectedId]);
 
   const retry = useCallback(() => {
     listGeneration.current += 1;
@@ -314,8 +398,12 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   const selectedIsVisible = selectedId !== undefined && items.some((candidate) => candidate.id === selectedId);
   const itemIndex = useMemo(() => new Map(items.map((candidate, index) => [candidate.id, index])), [items]);
   const selectCandidate = (candidateId: string) => {
+    if (!confirmDiscard()) return;
     invalidateLoadMore();
+    detailGeneration.current += 1;
+    selectedIdRef.current = candidateId;
     writeReviewLocation(filterId, candidateId);
+    currentReviewHash.current = window.location.hash;
     setSelectedId(candidateId);
   };
   const selectByIndex = (index: number) => {
@@ -340,7 +428,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
       const page = await getCandidates({ ...filter.query, limit: 50, cursor: requestedCursor }, controller.signal);
       const verifiedPage = CandidatePageSchema.safeParse(page);
       const existingIds = new Set(listState.page.items.map((candidate) => candidate.id));
-      if (!verifiedPage.success || page.nextCursor === requestedCursor || page.items.some((candidate) => existingIds.has(candidate.id))) {
+      if (!seenCursors.current.has(requestedCursor) || !verifiedPage.success || (page.nextCursor !== undefined && seenCursors.current.has(page.nextCursor)) || page.items.some((candidate) => existingIds.has(candidate.id))) {
         throw new ResearchApiError("invalid-response", "INVALID_RESPONSE");
       }
       if (!controller.signal.aborted && mounted.current && activeFilter.current === requestedFilter
@@ -349,6 +437,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
           if (current.kind !== "ready" || current.page.nextCursor !== requestedCursor) return current;
           return { kind: "ready", page: { items: [...current.page.items, ...page.items], ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) } };
         });
+        if (page.nextCursor) seenCursors.current.add(page.nextCursor);
       }
     } catch (error) {
       if (!controller.signal.aborted && !isAbort(error) && mounted.current && activeFilter.current === requestedFilter
@@ -369,6 +458,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
         <div><span className="folio">02 / CANDIDATE REGISTER</span><h1 id="review-title">候选审核 <em>Review</em></h1></div>
         <p>{project.candidateLifecycle.pending} 条候选等待判断。所有写入均在服务器确认后呈现。</p>
       </div>
+      {reviewDirty ? <div className="unsaved-banner" role="status">存在未保存审核输入 Unsaved review input</div> : null}
       {recoveryLocked ? <div className="recovery-banner" role="alert">研究状态需要恢复，审核已锁定 Recovery required</div> : null}
       <div className="filter-tabs" role="group" aria-label="候选筛选 Candidate filters">
         {FILTERS.map((item) => (
@@ -377,9 +467,13 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
             type="button"
             aria-pressed={filterId === item.id}
             onClick={() => {
+              if (item.id === filterId || !confirmDiscard()) return;
               listGeneration.current += 1;
               invalidateLoadMore();
+              detailGeneration.current += 1;
+              selectedIdRef.current = undefined;
               writeReviewLocation(item.id);
+              currentReviewHash.current = window.location.hash;
               setSelectedId(undefined);
               setFilterId(item.id);
             }}
@@ -429,6 +523,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
                 onPromote={promote}
                 onRefresh={retry}
                 onRecoveryLock={() => setRecoveryLocked(true)}
+                onDirtyChange={updateDirty}
               />
             </>
           ) : null}
