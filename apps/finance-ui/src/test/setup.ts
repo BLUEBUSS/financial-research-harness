@@ -5,5 +5,6 @@ import { afterEach, vi } from "vitest";
 afterEach(() => {
   cleanup();
   window.location.hash = "";
+  document.head.querySelectorAll('meta[name="research-session"]').forEach((meta) => meta.remove());
   vi.unstubAllGlobals();
 });

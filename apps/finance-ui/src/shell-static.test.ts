@@ -26,6 +26,19 @@ function contrastRatio(left: string, right: string): number {
   return (lighter! + 0.05) / (darker! + 0.05);
 }
 
+function cssBlockAfter(selector: string): string {
+  const start = appCss.indexOf(selector);
+  if (start < 0) throw new Error(`missing CSS block: ${selector}`);
+  const open = appCss.indexOf("{", start);
+  let depth = 0;
+  for (let index = open; index < appCss.length; index += 1) {
+    if (appCss[index] === "{") depth += 1;
+    if (appCss[index] === "}") depth -= 1;
+    if (depth === 0) return appCss.slice(open + 1, index);
+  }
+  throw new Error(`unterminated CSS block: ${selector}`);
+}
+
 describe("review console static shell contract", () => {
   it("publishes the charcoal browser theme color", () => {
     expect(indexHtml).toContain('<meta name="theme-color" content="#111210" />');
@@ -46,9 +59,12 @@ describe("review console static shell contract", () => {
   });
 
   it("restores mobile navigation labels without shrinking the touch target", () => {
-    expect(appCss).toMatch(/@media \(max-width: 720px\)[\s\S]*?\.nav-copy\s*\{[^}]*position:\s*static/);
-    const target = /\.navigation-rail nav a\s*\{[^}]*min-height:\s*([0-9.]+)rem/.exec(appCss);
+    const mobile = cssBlockAfter("@media (max-width: 720px)");
+    expect(mobile).toMatch(/\.nav-copy\s*\{[^}]*position:\s*static/);
+    const target = /\.navigation-rail nav a\s*\{[^}]*min-height:\s*([0-9.]+)rem/.exec(mobile);
     expect(Number(target?.[1])).toBeGreaterThanOrEqual(2.75);
+    const actionTarget = /\.review-actions button\s*\{[^}]*min-height:\s*([0-9.]+)rem/.exec(mobile);
+    expect(Number(actionTarget?.[1])).toBeGreaterThanOrEqual(2.75);
   });
 
   it("protects bounded dynamic copy from continuous-string overflow", () => {

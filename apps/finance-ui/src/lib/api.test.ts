@@ -1,5 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import { getProject, readResearchSession, ResearchApiError } from "./api";
+import {
+  getCandidate,
+  getCandidates,
+  getProject,
+  promoteCandidate,
+  readResearchSession,
+  ResearchApiError,
+  reviewCandidate
+} from "./api";
+import { candidateDetailFixture, candidateFixture, HASH_A } from "../test/fixtures";
 
 function projectPayload() {
   return {
@@ -191,5 +200,151 @@ describe("review console API client", () => {
 
     await expect(getProject()).rejects.toMatchObject({ kind: "disconnected", code: "API_UNAVAILABLE" });
     expect(consoleSpies.every((spy) => spy.mock.calls.flat().every((entry) => !String(entry).includes(token)))).toBe(true);
+  });
+
+  it("encodes the exact server-side candidate filter and cursor without client sorting", async () => {
+    const page = { items: [candidateFixture()], nextCursor: "cursor_1" };
+    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(page));
+    vi.stubGlobal("fetch", fetcher);
+
+    await expect(getCandidates({ status: "accepted", promoted: false, limit: 50, cursor: "cursor_0" })).resolves.toEqual(page);
+
+    const [url, init] = fetcher.mock.calls[0]!;
+    expect(url).toBe("/api/candidates?status=accepted&promoted=false&limit=50&cursor=cursor_0");
+    expect(init).toMatchObject({ method: "GET", credentials: "same-origin", cache: "no-store" });
+    expect(new Headers(init?.headers).get("X-Research-Session")).toBeNull();
+  });
+
+  it("strictly parses candidate pages and all four locator variants", async () => {
+    const variants = [
+      candidateDetailFixture(),
+      candidateDetailFixture({
+        artifactKind: "table_cell",
+        provenance: { ...candidateDetailFixture().provenance, locator: { sourceHash: "b".repeat(64), table: "Income statement", row: "Revenue", column: "2025" } }
+      }),
+      candidateDetailFixture({
+        artifactKind: "pdf_page_text",
+        provenance: { ...candidateDetailFixture().provenance, locator: { sourceHash: "b".repeat(64), pageNumber: 7 } }
+      }),
+      candidateDetailFixture({
+        artifactKind: "text_block",
+        provenance: { ...candidateDetailFixture().provenance, locator: { sourceHash: "b".repeat(64), section: "Risk factors", charStart: 12, charEnd: 48 } }
+      })
+    ];
+    const fetcher = vi.fn<typeof fetch>();
+    for (const variant of variants) fetcher.mockResolvedValueOnce(jsonResponse(variant));
+    vi.stubGlobal("fetch", fetcher);
+
+    for (const variant of variants) {
+      await expect(getCandidate(variant.id)).resolves.toMatchObject({ artifactKind: variant.artifactKind });
+    }
+  });
+
+  it("rejects unknown candidate response fields and unbounded excerpts", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ items: [{ ...candidateFixture(), sourceBody: "forbidden" }] })));
+    await expect(getCandidates({ limit: 50 })).rejects.toMatchObject({ kind: "invalid-response", code: "INVALID_RESPONSE" });
+
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(candidateDetailFixture({ excerpt: "x".repeat(601) }))));
+    await expect(getCandidate("candidate_revenue")).rejects.toMatchObject({ kind: "invalid-response", code: "INVALID_RESPONSE" });
+  });
+
+  it.each([
+    ["accept", undefined],
+    ["reject", undefined],
+    ["defer", undefined],
+    ["modify", { predicate: "Adjusted revenue", value: "26044000001" }]
+  ] as const)("posts %s review with the session header and exact bounded payload", async (action, replacement) => {
+    const token = "c".repeat(64);
+    const meta = document.createElement("meta");
+    meta.name = "research-session";
+    meta.content = token;
+    document.head.append(meta);
+    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse({
+      id: "candidate_revenue",
+      status: action === "accept" ? "accepted" : action === "modify" ? "modified" : action === "reject" ? "rejected" : "deferred",
+      version: 1,
+      currentHash: HASH_A,
+      auditId: "review_candidate_revenue_1"
+    }));
+    vi.stubGlobal("fetch", fetcher);
+
+    await reviewCandidate("candidate_revenue", {
+      action,
+      reviewer: "research_owner",
+      reason: "Official source and locator verified.",
+      expectedVersion: 1,
+      expectedHash: HASH_A,
+      ...(replacement ? { replacement } : {})
+    });
+
+    const [url, init] = fetcher.mock.calls[0]!;
+    expect(url).toBe("/api/candidates/candidate_revenue/review");
+    expect(init).toMatchObject({ method: "POST", credentials: "same-origin", body: JSON.stringify({
+      action,
+      reviewer: "research_owner",
+      reason: "Official source and locator verified.",
+      expectedVersion: 1,
+      expectedHash: HASH_A,
+      ...(replacement ? { replacement } : {})
+    }) });
+    const headers = new Headers(init?.headers);
+    expect(headers.get("Content-Type")).toBe("application/json");
+    expect(headers.get("X-Research-Session")).toBe(token);
+  });
+
+  it("posts promotion only after a valid session and strictly parses the Fact summary", async () => {
+    const token = "d".repeat(64);
+    const meta = document.createElement("meta");
+    meta.name = "research-session";
+    meta.content = token;
+    document.head.append(meta);
+    const response = {
+      id: "fact_revenue",
+      subjectEntityId: "entity_atlas",
+      predicate: "Revenue",
+      value: "26044000000",
+      unit: "iso4217:USD",
+      period: "2025-Q1",
+      sourceDocumentId: "source_atlas_q1",
+      pointer: "extracted/documents/source_atlas_q1/facts.jsonl"
+    };
+    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(response));
+    vi.stubGlobal("fetch", fetcher);
+
+    await expect(promoteCandidate("candidate_revenue", { expectedVersion: 1, expectedHash: HASH_A })).resolves.toEqual(response);
+    const [, init] = fetcher.mock.calls[0]!;
+    expect(new Headers(init?.headers).get("X-Research-Session")).toBe(token);
+  });
+
+  it("fails before mutation when the session is absent and rejects unsafe replacement keys", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetcher);
+
+    await expect(reviewCandidate("candidate_revenue", {
+      action: "accept", reviewer: "owner", reason: "Reviewed.", expectedVersion: 1, expectedHash: HASH_A
+    })).rejects.toMatchObject({ code: "SESSION_REQUIRED" });
+    await expect(reviewCandidate("candidate_revenue", {
+      action: "modify", reviewer: "owner", reason: "Reviewed.", expectedVersion: 1, expectedHash: HASH_A,
+      replacement: { predicate: "Revenue", provenance: "forbidden" } as never
+    })).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [409, "STALE_STATE", "server"],
+    [422, "DOMAIN_REJECTED", "server"],
+    [503, "RECOVERY_REQUIRED", "recovery"],
+    [401, "SESSION_REQUIRED", "server"],
+    [403, "SESSION_INVALID", "server"]
+  ] as const)("maps %s %s without exposing the raw response", async (status, code, kind) => {
+    const meta = document.createElement("meta");
+    meta.name = "research-session";
+    meta.content = "e".repeat(64);
+    document.head.append(meta);
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ error: { code, message: "safe", ...(status === 409 ? { action: "refresh" } : status === 503 ? { action: "recover" } : {}) } }, status)));
+
+    await expect(reviewCandidate("candidate_revenue", {
+      action: "accept", reviewer: "owner", reason: "Reviewed.", expectedVersion: 1, expectedHash: HASH_A
+    })).rejects.toMatchObject({ kind, code });
   });
 });

@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { getProject, ResearchApiError, type ProjectOverview } from "./lib/api";
+import { CandidateInbox } from "./features/candidates/candidate-inbox";
+import { EvidenceRail } from "./features/evidence/evidence-rail";
+import { ProjectOverviewPanel } from "./features/overview/project-overview";
+import { getProject, readResearchSession, ResearchApiError, type CandidateDetail, type ProjectOverview } from "./lib/api";
 
 type RouteId = "overview" | "review" | "baseline";
 type LoadState =
@@ -26,12 +29,6 @@ function useHashRoute(): [RouteId, (route: RouteId) => void] {
     return () => window.removeEventListener("hashchange", update);
   }, []);
   return [route, setRoute];
-}
-
-function currentAction(project: ProjectOverview): string {
-  return project.dogfood.update?.nextRequiredAction
-    ?? project.dogfood.baseline?.nextRequiredAction
-    ?? "No orchestrated action is currently recorded.";
 }
 
 function ConnectionState({ state }: { state: LoadState }) {
@@ -129,81 +126,6 @@ function Navigation({ route, setRoute }: { route: RouteId; setRoute: (route: Rou
   );
 }
 
-function Metric({ value, label, english }: { value: number; label: string; english: string }) {
-  return (
-    <div className="metric" aria-label={`${label} ${english}: ${value}`}>
-      <span className="metric-value">{value}</span>
-      <span className="metric-label">{label}</span>
-      <small>{english}</small>
-    </div>
-  );
-}
-
-function Overview({ project }: { project: ProjectOverview }) {
-  const activeClaims = project.claims.filter((claim) => claim.status === "active").length;
-  return (
-    <section className="page-section page-overview" aria-labelledby="overview-title">
-      <div className="section-heading">
-        <div>
-          <span className="folio">01 / PROJECT RECORD</span>
-          <h1 id="overview-title">研究概览 <em>Overview</em></h1>
-        </div>
-        <p>可信事实、工作假设与下一步动作保持分层。</p>
-      </div>
-      <div className="metrics-ledger" aria-label="研究对象计数 Research object counts">
-        <Metric value={project.candidateLifecycle.total} label="候选" english="Candidates" />
-        <Metric value={project.claims.length} label="论点" english="Claims" />
-        <Metric value={activeClaims} label="活跃论点" english="Active" />
-        <Metric value={project.candidateLifecycle.pending} label="待审核" english="Pending" />
-      </div>
-      <div className="ledger-block next-action-block">
-        <div className="ledger-label">
-          <span>当前动作</span>
-          <small>NEXT REQUIRED ACTION</small>
-        </div>
-        <p className="bounded-copy">{currentAction(project)}</p>
-        <span className="ledger-rule" aria-hidden="true" />
-      </div>
-      <div className="ledger-block claims-block">
-        <div className="ledger-label">
-          <span>论点状态</span>
-          <small>CLAIM REGISTER</small>
-        </div>
-        <ol className="claim-register">
-          {project.claims.map((claim) => (
-            <li key={claim.id}>
-              <span className={`claim-state claim-${claim.status}`}>{claim.status}</span>
-              <div className="bounded-copy">
-                <strong>{claim.title}</strong>
-                <span>{claim.id} · v{claim.version} · {claim.evidenceStrength}</span>
-              </div>
-            </li>
-          ))}
-        </ol>
-      </div>
-    </section>
-  );
-}
-
-function ReviewShell({ project }: { project: ProjectOverview }) {
-  return (
-    <section className="page-section" aria-labelledby="review-title">
-      <div className="section-heading">
-        <div>
-          <span className="folio">02 / CANDIDATE REGISTER</span>
-          <h1 id="review-title">候选审核 <em>Review</em></h1>
-        </div>
-        <p>{project.candidateLifecycle.pending} 条候选等待判断；具体审核动作将在下一阶段接入。</p>
-      </div>
-      <div className="ledger-placeholder">
-        <span className="placeholder-index">QUEUE / {String(project.candidateLifecycle.total).padStart(3, "0")}</span>
-        <strong>候选清单将在下一阶段接入</strong>
-        <p>本阶段仅呈现安全的应用壳，不伪造候选内容或审核结果。</p>
-      </div>
-    </section>
-  );
-}
-
 function BaselineShell({ project }: { project: ProjectOverview }) {
   const accepted = project.acceptedBaseline;
   return (
@@ -251,7 +173,17 @@ function FailureView({ error, retry }: { error: ResearchApiError; retry: () => v
   );
 }
 
-function MainRegion({ route, state, retry }: { route: RouteId; state: LoadState; retry: () => void }) {
+function MainRegion({
+  route,
+  state,
+  retry,
+  onEvidenceChange
+}: {
+  route: RouteId;
+  state: LoadState;
+  retry: () => void;
+  onEvidenceChange: (candidate: CandidateDetail | undefined, loading?: boolean) => void;
+}) {
   if (state.kind === "loading") {
     return (
       <section className="loading-ledger" aria-label="正在载入研究项目">
@@ -261,30 +193,16 @@ function MainRegion({ route, state, retry }: { route: RouteId; state: LoadState;
     );
   }
   if (state.kind === "error") return <FailureView error={state.error} retry={retry} />;
-  if (route === "review") return <ReviewShell project={state.project} />;
-  if (route === "baseline") return <BaselineShell project={state.project} />;
-  return <Overview project={state.project} />;
-}
-
-function EvidenceRail() {
-  return (
-    <aside className="evidence-rail" role="complementary" aria-label="证据轨 Evidence Rail">
-      <div className="evidence-heading">
-        <span className="evidence-coordinate">E / 00</span>
-        <div><strong>证据轨</strong><small>EVIDENCE RAIL</small></div>
-      </div>
-      <div className="evidence-empty">
-        <span className="locator-crosshair" aria-hidden="true" />
-        <strong>当前未选中证据</strong>
-        <span>No evidence selected</span>
-        <p>选择候选后，来源、定位符与解析上下文将在此处持续可见。</p>
-      </div>
-      <div className="evidence-boundary">
-        <span>BOUNDED VIEW</span>
-        <span>NO FULL BODY</span>
-      </div>
-    </aside>
+  if (route === "review") return (
+    <CandidateInbox
+      project={state.project}
+      sessionAvailable={readResearchSession() !== undefined}
+      onEvidenceChange={onEvidenceChange}
+      onProjectRefresh={retry}
+    />
   );
+  if (route === "baseline") return <BaselineShell project={state.project} />;
+  return <ProjectOverviewPanel project={state.project} />;
 }
 
 export function App() {
@@ -292,11 +210,17 @@ export function App() {
   const [reloadVersion, setReloadVersion] = useState(0);
   const [focusRouteChange, setFocusRouteChange] = useState(false);
   const [state, setState] = useState<LoadState>({ kind: "loading" });
+  const [evidenceCandidate, setEvidenceCandidate] = useState<CandidateDetail>();
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
   const retry = useCallback(() => setReloadVersion((version) => version + 1), []);
+  const onEvidenceChange = useCallback((candidate: CandidateDetail | undefined, loading = false) => {
+    setEvidenceCandidate(candidate);
+    setEvidenceLoading(loading);
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
-    setState({ kind: "loading" });
+    setState((current) => current.kind === "ready" ? current : { kind: "loading" });
     void getProject(controller.signal).then(
       (project) => {
         if (!controller.signal.aborted) setState({ kind: "ready", project });
@@ -313,6 +237,10 @@ export function App() {
     );
     return () => controller.abort();
   }, [reloadVersion]);
+
+  useEffect(() => {
+    if (route !== "review") onEvidenceChange(undefined);
+  }, [onEvidenceChange, route]);
 
   useEffect(() => {
     if (!focusRouteChange) return;
@@ -334,9 +262,9 @@ export function App() {
       <div className="workspace-grid">
         <Navigation route={route} setRoute={navigate} />
         <main id="main-content" tabIndex={-1}>
-          <MainRegion route={route} state={state} retry={retry} />
+          <MainRegion route={route} state={state} retry={retry} onEvidenceChange={onEvidenceChange} />
         </main>
-        <EvidenceRail />
+        <EvidenceRail candidate={evidenceCandidate} loading={evidenceLoading} />
       </div>
       <p className="route-announcement" aria-live="polite" aria-atomic="true">
         {routeLabel.label} {routeLabel.english}

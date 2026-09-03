@@ -1,5 +1,5 @@
 import { StrictMode } from "react";
-import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./app";
@@ -81,7 +81,11 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 function stubProject(payload: unknown = projectPayload()): void {
-  vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(payload)));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.startsWith("/api/candidates")) return jsonResponse({ items: [] });
+    return jsonResponse(payload);
+  }));
 }
 
 function deferred<T>() {
@@ -144,10 +148,67 @@ describe("analyst ledger shell", () => {
     expect(window.location.hash).toBe("#review");
     expect(reviewLink).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("heading", { name: "候选审核 Review" })).toBeInTheDocument();
-    expect(screen.getByText("候选清单将在下一阶段接入")).toBeInTheDocument();
-    expect(screen.queryByText("候选清单接口已连接")).not.toBeInTheDocument();
+    expect(await screen.findByText("当前筛选没有候选 No candidates")).toBeInTheDocument();
+    expect(screen.queryByText("候选清单将在下一阶段接入")).not.toBeInTheDocument();
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("main")));
     expect(document.querySelector(".route-announcement")).toHaveTextContent("候选审核 Review");
+  });
+
+  it("keeps selected candidate evidence in the global rail", async () => {
+    const candidate = {
+      id: "candidate_revenue",
+      version: 1,
+      status: "pending_review",
+      candidateType: "structured",
+      riskTier: "high",
+      predicate: "Revenue",
+      value: "26044000000",
+      unit: "iso4217:USD",
+      period: "2025-Q1",
+      subjectEntityId: "entity_atlas",
+      sourceClass: "primary",
+      sourceDocumentId: "source_atlas_q1",
+      parserVersion: "xbrl-v2",
+      excerpt: "Bounded revenue excerpt.",
+      expectedHash: "a".repeat(64),
+      currentHash: "a".repeat(64),
+      pointer: "candidates/state.json"
+    };
+    const detail = {
+      ...candidate,
+      artifactKind: "xbrl_fact",
+      source: {
+        id: "source_atlas_q1",
+        title: "Atlas Form 10-Q",
+        publisher: "Atlas Systems",
+        sourceUrl: "https://example.com/filing",
+        observedAt: "2026-05-20T00:00:00Z",
+        parseStatus: "parsed",
+        pointer: "extracted/documents/source_atlas_q1/metadata.json"
+      },
+      provenance: {
+        artifactId: "artifact_revenue",
+        sourceDocumentId: "source_atlas_q1",
+        sourceHash: "b".repeat(64),
+        sourceClass: "primary",
+        parserName: "inline_xbrl",
+        parserVersion: "xbrl-v2",
+        locator: { sourceHash: "b".repeat(64), concept: "us-gaap:Revenue", contextId: "Q1", occurrence: 1, contextScope: "consolidated", dimensions: [] },
+        sourcePointer: "extracted/documents/source_atlas_q1/metadata.json"
+      }
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/project") return jsonResponse(projectPayload());
+      if (url === "/api/candidates/candidate_revenue") return jsonResponse(detail);
+      if (url.startsWith("/api/candidates?")) return jsonResponse({ items: [candidate] });
+      return jsonResponse({ error: { code: "NOT_FOUND", message: "Not found." } }, 404);
+    }));
+    render(<App />);
+    await screen.findByText("Atlas Systems Research");
+    fireEvent.click(screen.getByRole("link", { name: /候选审核/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /Revenue/ }));
+    expect(await within(screen.getByRole("complementary", { name: "证据轨 Evidence Rail" })).findByText("Atlas Form 10-Q")).toBeInTheDocument();
   });
 
   it("leaves modified, non-primary and non-self navigation clicks to the browser", async () => {

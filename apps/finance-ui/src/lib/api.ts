@@ -4,6 +4,7 @@ const safeId = z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
 const boundedText = z.string().max(2_000);
 const boundedTimestamp = z.string().min(1).max(64);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
+const candidateCursor = z.string().min(1).max(512).regex(/^[A-Za-z0-9_-]+$/);
 const safePointer = z.string().min(1).max(1_024).refine((value) => {
   if (/^(?:[A-Za-z]:[\\/]|[\\/])/.test(value)) return false;
   return value.split(/[\\/]/).every((segment) => segment !== ".." && segment !== ".");
@@ -148,7 +149,161 @@ const ErrorEnvelopeSchema = z.object({
   }).strict()
 }).strict();
 
+const CandidateStatusSchema = z.enum(["pending_review", "accepted", "modified", "rejected", "deferred"]);
+const CandidateRiskTierSchema = z.enum(["low", "medium", "high"]);
+const CandidateTypeSchema = z.enum(["structured", "narrative"]);
+const SourceClassSchema = z.enum(["primary", "verified_external", "external_signal", "user_material"]);
+
+export const CandidateSummarySchema = z.object({
+  id: safeId,
+  version: z.number().int().positive(),
+  status: CandidateStatusSchema,
+  candidateType: CandidateTypeSchema,
+  riskTier: CandidateRiskTierSchema,
+  predicate: boundedText,
+  value: z.string().min(1).max(2_000),
+  unit: boundedText.optional(),
+  period: boundedText.optional(),
+  subjectEntityId: safeId.optional(),
+  sourceClass: SourceClassSchema,
+  sourceDocumentId: safeId,
+  parserVersion: safeId,
+  promotedFactId: safeId.optional(),
+  excerpt: z.string().min(1).max(600).optional(),
+  expectedHash: sha256,
+  currentHash: sha256,
+  pointer: safePointer
+}).strict();
+
+export const CandidatePageSchema = z.object({
+  items: z.array(CandidateSummarySchema).max(100),
+  nextCursor: candidateCursor.optional()
+}).strict();
+
+const TextLocatorSchema = z.object({
+  sourceHash: sha256,
+  section: boundedText,
+  charStart: z.number().int().nonnegative(),
+  charEnd: z.number().int().positive()
+}).strict().refine((value) => value.charEnd > value.charStart, "character range must be addressable");
+
+const TableLocatorSchema = z.object({ sourceHash: sha256, table: boundedText, row: boundedText, column: boundedText }).strict();
+const XbrlDimensionSchema = z.object({
+  kind: z.enum(["explicit", "typed"]),
+  dimension: z.string().min(1).max(200),
+  member: z.string().min(1).max(500)
+}).strict();
+const XbrlLocatorSchema = z.object({
+  sourceHash: sha256,
+  concept: boundedText,
+  contextId: boundedText,
+  occurrence: z.number().int().positive(),
+  contextScope: z.enum(["consolidated", "dimensional", "other"]),
+  dimensions: z.array(XbrlDimensionSchema).max(100)
+}).strict();
+const PdfLocatorSchema = z.object({ sourceHash: sha256, pageNumber: z.number().int().positive() }).strict();
+
+const CandidateSourceSchema = z.object({
+  id: safeId,
+  title: boundedText,
+  publisher: boundedText,
+  sourceUrl: z.string().url().max(2_048).optional(),
+  publishedAt: boundedTimestamp.optional(),
+  observedAt: boundedTimestamp,
+  effectivePeriod: boundedText.optional(),
+  parseStatus: z.enum(["pending", "parsed", "partial", "failed"]),
+  pointer: safePointer
+}).strict();
+
+const provenanceBase = {
+  artifactId: safeId,
+  sourceDocumentId: safeId,
+  sourceHash: sha256,
+  sourceClass: SourceClassSchema,
+  parserName: boundedText,
+  parserVersion: safeId,
+  sourcePointer: safePointer
+};
+
+export const CandidateDetailSchema = z.discriminatedUnion("artifactKind", [
+  CandidateSummarySchema.extend({
+    artifactKind: z.literal("text_block"),
+    source: CandidateSourceSchema,
+    provenance: z.object({ ...provenanceBase, locator: TextLocatorSchema }).strict()
+  }).strict(),
+  CandidateSummarySchema.extend({
+    artifactKind: z.literal("table_cell"),
+    source: CandidateSourceSchema,
+    provenance: z.object({ ...provenanceBase, locator: TableLocatorSchema }).strict()
+  }).strict(),
+  CandidateSummarySchema.extend({
+    artifactKind: z.literal("xbrl_fact"),
+    source: CandidateSourceSchema,
+    provenance: z.object({ ...provenanceBase, locator: XbrlLocatorSchema }).strict()
+  }).strict(),
+  CandidateSummarySchema.extend({
+    artifactKind: z.literal("pdf_page_text"),
+    source: CandidateSourceSchema,
+    provenance: z.object({ ...provenanceBase, locator: PdfLocatorSchema }).strict()
+  }).strict()
+]);
+
+const CandidateFilterSchema = z.object({
+  status: CandidateStatusSchema.optional(),
+  promoted: z.boolean().optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+  cursor: candidateCursor.optional()
+}).strict();
+
+export const CandidateReplacementSchema = z.object({
+  subjectEntityId: safeId.optional(),
+  predicate: z.string().min(1).max(2_000).optional(),
+  value: z.string().min(1).max(2_000).optional(),
+  unit: z.string().min(1).max(2_000).optional(),
+  period: z.string().min(1).max(2_000).optional(),
+  excerpt: z.string().min(1).max(600).optional()
+}).strict().refine((value) => Object.keys(value).length > 0, "replacement must not be empty");
+
+const reviewCommon = {
+  reviewer: z.string().trim().min(1).max(128),
+  reason: z.string().trim().min(1).max(2_000),
+  expectedVersion: z.number().int().positive(),
+  expectedHash: sha256
+};
+export const CandidateReviewRequestSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("accept"), ...reviewCommon }).strict(),
+  z.object({ action: z.literal("reject"), ...reviewCommon }).strict(),
+  z.object({ action: z.literal("defer"), ...reviewCommon }).strict(),
+  z.object({ action: z.literal("modify"), ...reviewCommon, replacement: CandidateReplacementSchema }).strict()
+]);
+const CandidateReviewResultSchema = z.object({
+  id: safeId,
+  status: z.enum(["accepted", "modified", "rejected", "deferred"]),
+  version: z.number().int().positive(),
+  currentHash: sha256,
+  auditId: safeId
+}).strict();
+const CandidatePromoteRequestSchema = z.object({ expectedVersion: z.number().int().positive(), expectedHash: sha256 }).strict();
+const FactSummarySchema = z.object({
+  id: safeId,
+  subjectEntityId: safeId,
+  predicate: boundedText,
+  value: z.unknown(),
+  unit: boundedText.optional(),
+  period: boundedText.optional(),
+  sourceDocumentId: safeId,
+  pointer: safePointer
+}).strict();
+
 export type ProjectOverview = z.infer<typeof ProjectOverviewSchema>;
+export type CandidateStatus = z.infer<typeof CandidateStatusSchema>;
+export type CandidateSummary = z.infer<typeof CandidateSummarySchema>;
+export type CandidatePage = z.infer<typeof CandidatePageSchema>;
+export type CandidateDetail = z.infer<typeof CandidateDetailSchema>;
+export type CandidateReplacement = z.infer<typeof CandidateReplacementSchema>;
+export type CandidateReviewRequest = z.infer<typeof CandidateReviewRequestSchema>;
+export type CandidateReviewResult = z.infer<typeof CandidateReviewResultSchema>;
+export type FactSummary = z.infer<typeof FactSummarySchema>;
 export type ResearchApiErrorKind = "disconnected" | "recovery" | "server" | "invalid-response";
 
 export class ResearchApiError extends Error {
@@ -175,35 +330,89 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
-export async function getProject(signal?: AbortSignal): Promise<ProjectOverview> {
+function errorFromEnvelope(response: Response, payload: unknown): ResearchApiError {
+  const envelope = ErrorEnvelopeSchema.safeParse(payload);
+  if (!envelope.success) return new ResearchApiError("invalid-response", "INVALID_RESPONSE");
+  const { code, action, pointer } = envelope.data.error;
+  if (response.status === 503 || action === "recover" || code === "RECOVERY_REQUIRED" || code === "INTEGRITY_CHECK_FAILED") {
+    return new ResearchApiError("recovery", code, pointer);
+  }
+  return new ResearchApiError("server", code, pointer);
+}
+
+async function requestJson<T>(path: string, schema: z.ZodType<T>, init: RequestInit): Promise<T> {
   let response: Response;
   try {
-    response = await fetch("/api/project", {
-      method: "GET",
-      credentials: "same-origin",
-      cache: "no-store",
-      headers: { Accept: "application/json" },
-      ...(signal ? { signal } : {})
-    });
+    response = await fetch(path, init);
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new ResearchApiError("disconnected", "API_UNAVAILABLE");
   }
-
   const payload = await readJson(response);
-  if (!response.ok) {
-    const envelope = ErrorEnvelopeSchema.safeParse(payload);
-    if (!envelope.success) throw new ResearchApiError("invalid-response", "INVALID_RESPONSE");
-    const { code, action, pointer } = envelope.data.error;
-    if (action === "recover" || code === "RECOVERY_REQUIRED" || code === "INTEGRITY_CHECK_FAILED") {
-      throw new ResearchApiError("recovery", code, pointer);
-    }
-    throw new ResearchApiError("server", code, pointer);
-  }
-
-  const parsed = ProjectOverviewSchema.safeParse(payload);
+  if (!response.ok) throw errorFromEnvelope(response, payload);
+  const parsed = schema.safeParse(payload);
   if (!parsed.success) throw new ResearchApiError("invalid-response", "INVALID_RESPONSE");
   return parsed.data;
+}
+
+const getInit = (signal?: AbortSignal): RequestInit => ({
+  method: "GET",
+  credentials: "same-origin",
+  cache: "no-store",
+  headers: { Accept: "application/json" },
+  ...(signal ? { signal } : {})
+});
+
+export async function getProject(signal?: AbortSignal): Promise<ProjectOverview> {
+  return requestJson("/api/project", ProjectOverviewSchema, getInit(signal));
+}
+
+export async function getCandidates(filterInput: unknown = {}, signal?: AbortSignal): Promise<CandidatePage> {
+  const parsed = CandidateFilterSchema.safeParse(filterInput);
+  if (!parsed.success) throw new ResearchApiError("server", "INVALID_INPUT");
+  const filter = parsed.data;
+  const query = new URLSearchParams();
+  if (filter.status !== undefined) query.set("status", filter.status);
+  if (filter.promoted !== undefined) query.set("promoted", String(filter.promoted));
+  query.set("limit", String(filter.limit));
+  if (filter.cursor !== undefined) query.set("cursor", filter.cursor);
+  return requestJson(`/api/candidates?${query.toString()}`, CandidatePageSchema, getInit(signal));
+}
+
+export async function getCandidate(idInput: string, signal?: AbortSignal): Promise<CandidateDetail> {
+  const id = safeId.safeParse(idInput);
+  if (!id.success) throw new ResearchApiError("server", "INVALID_INPUT");
+  return requestJson(`/api/candidates/${encodeURIComponent(id.data)}`, CandidateDetailSchema, getInit(signal));
+}
+
+function mutationInit(body: unknown): RequestInit {
+  const session = readResearchSession();
+  if (!session) throw new ResearchApiError("server", "SESSION_REQUIRED");
+  return {
+    method: "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "X-Research-Session": session
+    },
+    body: JSON.stringify(body)
+  };
+}
+
+export async function reviewCandidate(idInput: string, requestInput: unknown): Promise<CandidateReviewResult> {
+  const id = safeId.safeParse(idInput);
+  const request = CandidateReviewRequestSchema.safeParse(requestInput);
+  if (!id.success || !request.success) throw new ResearchApiError("server", "INVALID_INPUT");
+  return requestJson(`/api/candidates/${encodeURIComponent(id.data)}/review`, CandidateReviewResultSchema, mutationInit(request.data));
+}
+
+export async function promoteCandidate(idInput: string, requestInput: unknown): Promise<FactSummary> {
+  const id = safeId.safeParse(idInput);
+  const request = CandidatePromoteRequestSchema.safeParse(requestInput);
+  if (!id.success || !request.success) throw new ResearchApiError("server", "INVALID_INPUT");
+  return requestJson(`/api/candidates/${encodeURIComponent(id.data)}/promote`, FactSummarySchema, mutationInit(request.data));
 }
 
 export function readResearchSession(): string | undefined {
