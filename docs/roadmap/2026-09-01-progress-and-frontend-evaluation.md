@@ -12,7 +12,7 @@
 | Baseline/update/scanner/proposal | 离线完成 | synthetic five-source replay + new baseline pointer |
 | Real NVIDIA baseline | 已接受 | 10 Facts；2 active Claims v2；3 Relationships；4 Watchpoints；evidenceStrength 保持 insufficient |
 | Real update / three sessions | 未开始 | acceptedBaselineId 已建立；live SEC 环境仍需核验 |
-| Custom frontend | 已批准并进入实施计划 | local API + React/Vite Review Console |
+| Custom frontend | 最小 Review Console 已完成浏览器验收 | same-origin local API + React/Vite；Overview/Review/Evidence/Baseline；项目 E2E 与真实 NVDA 只读 gate |
 
 ## 下一产品里程碑
 
@@ -36,6 +36,8 @@
 6. Baseline confirmation。
 
 Change Inbox / Proposal review 紧随真实 update；Chat 与复杂专业图表延后。
+
+当前最小界面已覆盖上述 1–6 项，并通过 1440/1366/1024/720 浏览器检查。下一产品里程碑仍是 Real update -> Change Inbox -> Proposal Review；本次前端完成不改变该 pending 边界。
 
 ## 用户前端评测方式
 

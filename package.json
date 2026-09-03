@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "pretest": "pnpm ui:build",
     "test": "vitest run src tests skills fixtures",
     "test:watch": "vitest src tests skills fixtures",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -18,7 +19,9 @@
     "ui:dev": "pnpm --filter @frh/finance-ui dev",
     "ui:test": "pnpm --filter @frh/finance-ui test",
     "ui:typecheck": "pnpm --filter @frh/finance-ui typecheck",
-    "ui:build": "pnpm --filter @frh/finance-ui build"
+    "ui:build": "pnpm --filter @frh/finance-ui build",
+    "ui:e2e": "pnpm ui:build && playwright test",
+    "ui:verify-readonly": "pnpm ui:build && tsx scripts/verify-review-console-readonly.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
@@ -29,6 +32,7 @@
     "zod": "^4.5.4"
   },
   "devDependencies": {
+    "@playwright/test": "^1.62.1",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.4.0",
     "tsx": "^4.23.12",

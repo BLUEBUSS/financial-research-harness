@@ -11,6 +11,8 @@ node_modules/
 target/
 dist/
 build/
+playwright-report/
+test-results/
 
 # Local databases and transient state
 *.db

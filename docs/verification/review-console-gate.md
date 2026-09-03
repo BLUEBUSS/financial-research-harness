@@ -1,0 +1,92 @@
+# Review Console Verification Gate
+
+Date: 2026-09-04
+
+## Scope and trust boundary
+
+This gate verifies the local same-origin Review Console without treating synthetic browser fixtures as real research evidence. Automated mutation tests use a temporary company-generic project. The real NVDA acceptance uses only `GET` requests and writes only screenshots to `reports/ui-evals/`.
+
+Real SEC update ingestion, new Fact review, change assessment, Proposal review, and the three-session live workflow remain pending.
+
+## Automated gate
+
+Run from the repository root:
+
+```powershell
+corepack pnpm install --frozen-lockfile
+corepack pnpm test
+corepack pnpm typecheck
+corepack pnpm build
+corepack pnpm ui:test
+corepack pnpm ui:typecheck
+corepack pnpm ui:build
+corepack pnpm ui:e2e
+git diff --check
+```
+
+Browser coverage:
+
+- the built React bundle is served by the local API from the same origin;
+- the root injects exactly one process-memory session token into an empty meta placeholder and remains `no-store`;
+- flat assets have strict MIME types and immutable cache headers;
+- missing, linked, oversized, unknown, queried, nested, and encoded-traversal static targets fail closed;
+- 1440px covers Overview -> Candidate list/detail -> Evidence locator -> review mutation -> hash refresh -> stale 409 -> Initial Baseline approval;
+- 1366px, 1024px, and 720px have no page-level horizontal overflow and preserve the main-before-Evidence reading order;
+- key 720px controls are at least 44px high;
+- console errors, page errors, and request failures remain zero;
+- Playwright screenshots are retained only on failure; network traces stay disabled so the process-local mutation header is never persisted.
+
+Project E2E uses `@playwright/test` 1.62.1 with Chromium 151.0.7922.34. The fixture contains real domain shapes and synthetic company-generic content; it contains no copied filing body or secret.
+
+Recorded results on the final Task 9 worktree state:
+
+- static/local API focused: 2 files / 41 tests passed;
+- root suite: 58 files / 418 tests passed;
+- UI component suite: 9 files / 120 tests passed;
+- Chromium project E2E: 4/4 passed twice consecutively;
+- root and UI typecheck/build, frozen install, and `git diff --check`: passed;
+- compiled `dist/src/local-api/server.js` resolved and served the repository UI build with no token in its URL.
+
+## Real NVDA read-only acceptance
+
+Command:
+
+```powershell
+corepack pnpm ui:verify-readonly "C:\Users\Administrator\Research\NVDA"
+```
+
+Verified on 2026-09-04:
+
+- project: `project_nvda`;
+- Claims: 2;
+- Candidates: 10;
+- accepted Baseline: `candidate_project_nvda`;
+- accepted Baseline Facts: 10;
+- recent bounded audit events: 11;
+- one Candidate detail and its resolved Evidence locator;
+- browser method set: `GET` only;
+- console errors, page errors, and request failures: 0;
+- all project files outside `reports/ui-evals/` retained the same path, length, and last-write timestamp before and after the run.
+
+Screenshots:
+
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T20-18-58-239Z-overview.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T20-18-58-239Z-candidate-evidence.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T20-18-58-239Z-baseline-audit.png`
+
+These screenshots demonstrate the accepted historical Baseline only. They do not establish that a real update replay has completed.
+
+## User evaluation score sheet
+
+Score each item from 1 (unacceptable) to 5 (interview-demo ready), then add one concrete reason.
+
+| Metric | Score 1–5 | Evidence or reason |
+| --- | ---: | --- |
+| Time to trust |  | How quickly can you decide whether one Candidate is trustworthy? |
+| Information density |  | Is the screen too dense, too sparse, or appropriately compact? |
+| Citation clarity |  | Can you understand the source, parser, locator, and hash without opening the full filing? |
+| Action confidence |  | Are accept/modify/reject/defer and Baseline confirmation consequences clear? |
+| Context continuity |  | After navigation or reopening, is the research state easy to recover? |
+| Visual professionalism |  | Does this look credible for a professional investment-research workflow? |
+
+For debugging, attach only the viewport, route, candidate ID, source/locator identifiers, chosen action, bounded error code, before/after version and hash prefix, and a redacted screenshot. Never attach the session token, environment values, complete source body, complete artifact text, or project absolute path in public reports.

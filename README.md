@@ -151,9 +151,9 @@ MCP 对应工具为 `research_initial_baseline_approve`，使用相同的严格�
 
 旧的 `research_baseline_promote` 仍保留，但只适用于完整 Claim 快照已经非 draft 且 candidate 仍 fresh 的情况；它不会执行首次 Claim 激活。
 
-## 本地 Review Console API
+## 本地 Review Console
 
-Task 5 提供受保护的本地 HTTP 适配层；React Review Console 尚未在本任务中创建。启动时必须明确选择一个项目目录，该绝对目录会固定到当前 server 进程，HTTP 请求不能切换或传入其他 `projectRoot`：
+本地 Review Console 已完成 React/Vite 界面、受保护的 HTTP 适配层和 Chromium E2E。生产模式由 local API 同源托管 `apps/finance-ui/dist`；启动时必须明确选择一个项目目录，该绝对目录会固定到当前 server 进程，HTTP 请求不能切换或传入其他 `projectRoot`：
 
 ```powershell
 corepack pnpm research ui <project-root> --port 43123
@@ -173,3 +173,5 @@ corepack pnpm research ui <project-root> --port 43123
 - Candidate state、manifest 与 review projection 通过 content-addressed transaction journal recover-forward；Initial Baseline 的 HTTP recovery 只有在 matching prepared journal 及完整项目只读预检同时通过后才获授权。
 
 当前 API surface：`GET /api/project`、`/api/candidates`、`/api/candidates/:id`、`/api/baseline-candidate`、`/api/audit/recent`，以及对应的 candidate review/promote 与 initial Baseline approval POST route。
+
+构建、启动、停止、错误处理和浏览器验收详见 `docs/guides/review-console.md`；自动化与真实 NVDA 只读证据详见 `docs/verification/review-console-gate.md`。真实 update / Change / Proposal live replay 仍未完成。

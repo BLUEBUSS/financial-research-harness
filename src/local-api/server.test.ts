@@ -310,7 +310,7 @@ describe("loopback local Research API", { timeout: 30_000 }, () => {
     expect(shell.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
     expect(shell.headers["x-content-type-options"]).toBe("nosniff");
     expect(shell.headers["referrer-policy"]).toBe("no-referrer");
-    expect(shell.text).toContain(`<meta name="research-session" content="${TEST_TOKEN}">`);
+    expect(shell.text).toMatch(new RegExp(`<meta\\s+name="research-session"\\s+content="${TEST_TOKEN}"\\s*/?>`));
     expect(shell.text).not.toContain("bootstrap.js");
     expect((await call(handle, { path: "/bootstrap.js" })).status).toBe(404);
 

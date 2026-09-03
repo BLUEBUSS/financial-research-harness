@@ -1,8 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { resolve } from "node:path";
+import { dirname, extname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { CandidateStore } from "../candidates/candidate-store.js";
 import {
@@ -30,6 +31,22 @@ import {
 const MAX_JSON_BODY_BYTES = 256 * 1024;
 const DEFAULT_PORT = 43123;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const MAX_UI_INDEX_BYTES = 512 * 1024;
+const MAX_UI_ASSET_BYTES = 8 * 1024 * 1024;
+const MAX_UI_ASSET_COUNT = 256;
+const UI_ASSET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
+const UI_ASSET_MIME = new Map<string, string>([
+  [".css", "text/css; charset=utf-8"],
+  [".js", "text/javascript; charset=utf-8"],
+  [".woff", "font/woff"],
+  [".woff2", "font/woff2"],
+  [".svg", "image/svg+xml"],
+  [".png", "image/png"],
+  [".jpg", "image/jpeg"],
+  [".jpeg", "image/jpeg"],
+  [".webp", "image/webp"],
+  [".ico", "image/x-icon"]
+]);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const boundedReviewer = z.string().trim().min(1).max(128);
 const boundedReason = z.string().trim().min(1).max(2_000);
@@ -111,8 +128,84 @@ export interface StartLocalResearchApiInput {
   port?: number;
   requestTimeoutMs?: number;
   allowTrustedNoOriginMutations?: boolean;
+  /** Tests may inject a built UI directory. Production resolves apps/finance-ui/dist from this module. */
+  uiDirectory?: string;
   /** Tests only. Production callers must let the server generate this in memory. */
   testOnlySessionToken?: string;
+}
+
+interface StaticUiBuild {
+  indexTemplate: string;
+  assets: ReadonlyMap<string, { body: Buffer; contentType: string }>;
+}
+
+async function assertUnlinkedPath(path: string, kind: "file" | "directory"): Promise<void> {
+  const metadata = await lstat(path);
+  if (metadata.isSymbolicLink()) throw new Error("linked path");
+  if (kind === "file" ? !metadata.isFile() : !metadata.isDirectory()) throw new Error("wrong path kind");
+}
+
+function defaultUiDirectories(): string[] {
+  const moduleDirectory = dirname(fileURLToPath(import.meta.url));
+  return [
+    resolve(moduleDirectory, "../../apps/finance-ui/dist"),
+    resolve(moduleDirectory, "../../../apps/finance-ui/dist")
+  ];
+}
+
+async function resolveDefaultUiDirectory(): Promise<string> {
+  for (const candidate of defaultUiDirectories()) {
+    try {
+      const metadata = await lstat(candidate);
+      if (metadata.isDirectory()) return candidate;
+    } catch {
+      // Continue to the source-layout or compiled-layout alternative.
+    }
+  }
+  throw new Error("LOCAL_API_UI_BUILD_INVALID");
+}
+
+async function loadStaticUiBuild(directoryInput: string | undefined): Promise<StaticUiBuild> {
+  try {
+    const directory = resolve(directoryInput ?? await resolveDefaultUiDirectory());
+    const indexPath = resolve(directory, "index.html");
+    const assetsDirectory = resolve(directory, "assets");
+    await assertUnlinkedPath(directory, "directory");
+    await assertUnlinkedPath(indexPath, "file");
+    await assertUnlinkedPath(assetsDirectory, "directory");
+    const indexMetadata = await lstat(indexPath);
+    if (indexMetadata.size > MAX_UI_INDEX_BYTES) throw new Error("index too large");
+    const indexTemplate = await readFile(indexPath, "utf8");
+    const sessionTags = indexTemplate.match(/<meta\b[^>]*\bname\s*=\s*["']research-session["'][^>]*>/gi) ?? [];
+    if (sessionTags.length !== 1 || !/\bcontent\s*=\s*(["'])\1/i.test(sessionTags[0]!)) {
+      throw new Error("invalid session placeholder");
+    }
+
+    const entries = await readdir(assetsDirectory, { withFileTypes: true });
+    if (entries.length === 0 || entries.length > MAX_UI_ASSET_COUNT) throw new Error("invalid asset count");
+    const assets = new Map<string, { body: Buffer; contentType: string }>();
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.isSymbolicLink() || !UI_ASSET_NAME.test(entry.name)) throw new Error("invalid asset entry");
+      const contentType = UI_ASSET_MIME.get(extname(entry.name).toLowerCase());
+      if (!contentType) throw new Error("unsupported asset type");
+      const assetPath = resolve(assetsDirectory, entry.name);
+      await assertUnlinkedPath(assetPath, "file");
+      const metadata = await lstat(assetPath);
+      if (metadata.size > MAX_UI_ASSET_BYTES) throw new Error("asset too large");
+      assets.set(entry.name, { body: await readFile(assetPath), contentType });
+    }
+    return { indexTemplate, assets };
+  } catch (error) {
+    if (error instanceof Error && error.message === "LOCAL_API_UI_BUILD_INVALID") throw error;
+    throw new Error("LOCAL_API_UI_BUILD_INVALID");
+  }
+}
+
+function injectSessionToken(indexTemplate: string, sessionToken: string): string {
+  return indexTemplate.replace(
+    /(<meta\b[^>]*\bname\s*=\s*["']research-session["'][^>]*\bcontent\s*=\s*)(["'])\2([^>]*>)/i,
+    `$1$2${sessionToken}$2$3`
+  );
 }
 
 function headerValues(request: IncomingMessage, name: string): string[] {
@@ -129,9 +222,9 @@ function exactSingleHeader(request: IncomingMessage, name: string): string | und
   return values[0];
 }
 
-function securityHeaders(contentType: string): Record<string, string> {
+function securityHeaders(contentType: string, cacheControl = "no-store"): Record<string, string> {
   return {
-    "Cache-Control": "no-store",
+    "Cache-Control": cacheControl,
     "Content-Type": contentType,
     "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
@@ -140,10 +233,10 @@ function securityHeaders(contentType: string): Record<string, string> {
   };
 }
 
-function send(response: ServerResponse, status: number, contentType: string, body: string): void {
+function send(response: ServerResponse, status: number, contentType: string, body: string | Buffer, cacheControl = "no-store"): void {
   if (response.headersSent || response.destroyed) return;
   response.writeHead(status, {
-    ...securityHeaders(contentType),
+    ...securityHeaders(contentType, cacheControl),
     ...(status === 408 || status === 413 ? { Connection: "close" } : {})
   });
   response.end(body);
@@ -323,6 +416,7 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
   } catch {
     throw new Error("LOCAL_API_PROJECT_INVALID");
   }
+  const staticUi = await loadStaticUiBuild(input.uiDirectory);
   const portInput = z.number().int().min(0).max(65_535).parse(input.port ?? DEFAULT_PORT);
   if (portInput !== 0 && portInput < 1024) throw new Error("LOCAL_API_PORT_INVALID");
   const port = portInput;
@@ -345,8 +439,15 @@ export async function startLocalResearchApi(input: StartLocalResearchApiInput): 
 
       if (method === "GET" && rawPath === "/") {
         assertNoQuery(url, hasRawQuery);
-        const html = `<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="research-session" content="${sessionToken}"><title>Financial Research Review Console</title></head><body><main><h1>Financial Research Review Console</h1><p>The local API is ready.</p></main></body></html>\n`;
-        send(response, 200, "text/html; charset=utf-8", html);
+        send(response, 200, "text/html; charset=utf-8", injectSessionToken(staticUi.indexTemplate, sessionToken));
+        return;
+      }
+      const assetMatch = /^\/assets\/([A-Za-z0-9][A-Za-z0-9._-]{0,254})$/.exec(rawPath);
+      if (method === "GET" && assetMatch) {
+        assertNoQuery(url, hasRawQuery);
+        const asset = staticUi.assets.get(assetMatch[1]!);
+        if (!asset) throw new ApiProblem(404, "NOT_FOUND", "Static asset was not found.");
+        send(response, 200, asset.contentType, asset.body, "public, max-age=31536000, immutable");
         return;
       }
       if (method === "GET" && rawPath === "/api/project") {
