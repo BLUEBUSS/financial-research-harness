@@ -1498,6 +1498,38 @@ main {
   gap: 1rem;
 }
 
+.baseline-claim-group {
+  min-width: 0;
+  margin: 1rem 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.baseline-claim-group > legend {
+  color: var(--amber-300);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.baseline-claim-group > p {
+  margin: 0.45rem 0 0;
+  color: var(--ivory-400);
+  font-size: 0.74rem;
+}
+
+.screen-reader-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .baseline-claim-record {
   min-width: 0;
   margin: 0;

@@ -55,6 +55,7 @@ export const ClaimSummarySchema = z.object({
   status: ClaimStatusSchema,
   evidenceStrength: EvidenceStrengthSchema,
   version: z.number().int().positive(),
+  currentHash: sha256,
   userConfirmedAt: boundedTimestamp.optional(),
   openQuestions: z.array(boundedText).max(100),
   invalidationConditions: z.array(boundedText).max(100),
@@ -275,7 +276,51 @@ export const BaselineCandidateViewSchema = z.discriminatedUnion("state", [
     approval: ApprovalSummarySchema,
     claimBindings: z.array(BaselineClaimBindingSchema).max(100)
   }).strict()
-]);
+]).superRefine((view, context) => {
+  const bindings = view.claimBindings;
+  const bindingIds = bindings.map((binding) => binding.claimId);
+  if (new Set(bindingIds).size !== bindingIds.length) {
+    context.addIssue({ code: "custom", path: ["claimBindings"], message: "Baseline Claim bindings must be unique" });
+  }
+  if (view.state === "none") {
+    if (bindings.length !== 0) context.addIssue({ code: "custom", path: ["claimBindings"], message: "empty Baseline state cannot bind Claims" });
+    return;
+  }
+  if (view.candidate.counts.claims !== bindings.length) {
+    context.addIssue({ code: "custom", path: ["candidate", "counts", "claims"], message: "Baseline Claim count must match bindings" });
+  }
+  if (view.state === "candidate") {
+    for (const [index, binding] of bindings.entries()) {
+      if (binding.acceptedVersion !== undefined || binding.currentVersion < binding.candidateVersion) {
+        context.addIssue({ code: "custom", path: ["claimBindings", index], message: "pending Claim binding versions are inconsistent" });
+      }
+    }
+    return;
+  }
+  if (view.accepted.id !== view.candidate.id) {
+    context.addIssue({ code: "custom", path: ["accepted", "id"], message: "accepted Baseline must match candidate identity" });
+  }
+  if (view.accepted.counts.claims !== view.candidate.counts.claims
+    || view.accepted.counts.facts !== view.candidate.counts.facts
+    || view.accepted.counts.relationships !== view.candidate.counts.relationships
+    || view.accepted.counts.watchpoints !== view.candidate.counts.watchpoints) {
+    context.addIssue({ code: "custom", path: ["accepted", "counts"], message: "accepted Baseline counts must match candidate counts" });
+  }
+  const versionIds = Object.keys(view.accepted.claimVersions).sort();
+  const sortedBindingIds = [...bindingIds].sort();
+  if (versionIds.join(",") !== sortedBindingIds.join(",")) {
+    context.addIssue({ code: "custom", path: ["accepted", "claimVersions"], message: "accepted Claim versions must match bindings" });
+  }
+  for (const [index, binding] of bindings.entries()) {
+    const acceptedVersion = view.accepted.claimVersions[binding.claimId];
+    if (binding.acceptedVersion === undefined
+      || acceptedVersion !== binding.acceptedVersion
+      || binding.acceptedVersion !== binding.candidateVersion + 1
+      || binding.currentVersion < binding.acceptedVersion) {
+      context.addIssue({ code: "custom", path: ["claimBindings", index], message: "accepted Claim binding versions are inconsistent" });
+    }
+  }
+});
 
 export const CandidatePageSchema = z.object({
   items: z.array(CandidateSummarySchema).max(100),

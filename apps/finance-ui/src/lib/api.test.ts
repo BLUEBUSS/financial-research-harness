@@ -40,6 +40,7 @@ function projectPayload() {
         status: "active",
         evidenceStrength: "insufficient",
         version: 2,
+        currentHash: "a".repeat(64),
         userConfirmedAt: "2026-08-30T09:00:00Z",
         openQuestions: ["How durable is customer concentration?"],
         invalidationConditions: ["Material demand contraction"],
@@ -52,6 +53,7 @@ function projectPayload() {
         status: "active",
         evidenceStrength: "insufficient",
         version: 2,
+        currentHash: "b".repeat(64),
         openQuestions: [],
         invalidationConditions: [],
         pointer: "research/claims/claim_supply.md"
@@ -118,6 +120,7 @@ describe("review console API client", () => {
     const result = await getProject();
 
     expect(result.project).toMatchObject({ id: "project_acme", name: "Acme Semiconductor Research" });
+    expect(result.claims[0]).toMatchObject({ id: "claim_demand", currentHash: "a".repeat(64) });
     expect(fetcher).toHaveBeenCalledTimes(1);
     const [url, init] = fetcher.mock.calls[0]!;
     expect(url).toBe("/api/project");
@@ -428,6 +431,40 @@ describe("review console API client", () => {
     await expect(getBaselineCandidate()).resolves.toMatchObject({ state: "accepted", accepted: { id: candidate.id }, approval: { reviewer: "project_owner" } });
     await expect(getBaselineCandidate()).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
     expect(fetcher.mock.calls.every(([, init]) => new Headers(init?.headers).get("X-Research-Session") === null)).toBe(true);
+  });
+
+  it("rejects semantically inconsistent Baseline view responses", async () => {
+    const binding = {
+      claimId: "claim_demand", candidateVersion: 1, currentVersion: 1, currentHash: HASH_A,
+      currentStatus: "draft", evidenceStrength: "insufficient", pointer: "research/claims/claim_demand.md"
+    };
+    const candidate = {
+      id: "candidate_project_acme", candidateHash: HASH_B, builtAt: "2026-09-01T02:00:00Z",
+      counts: { claims: 1, facts: 10, relationships: 3, watchpoints: 4 }, pointer: ".research/baseline-candidates/candidate_project_acme.json"
+    };
+    const accepted = {
+      id: candidate.id, acceptedAt: "2026-09-01T03:00:00Z", claimVersions: { claim_demand: 2 },
+      counts: candidate.counts, pointer: ".research/baselines/candidate_project_acme.json"
+    };
+    const approval = {
+      id: "initial_baseline_approval_1", reviewer: "owner", reason: "Reviewed.", approvedAt: "2026-09-01T03:00:00Z",
+      auditPointer: ".research/initial-baseline-approvals/audits/initial_baseline_approval_1.json",
+      journalPointer: ".research/initial-baseline-approvals/journals/initial_baseline_approval_1.json"
+    };
+    const acceptedBinding = { ...binding, acceptedVersion: 2, currentVersion: 2, currentStatus: "active" };
+    const invalid = [
+      { state: "none", claimBindings: [binding] },
+      { state: "candidate", candidate: { ...candidate, counts: { ...candidate.counts, claims: 2 } }, claimBindings: [binding] },
+      { state: "candidate", candidate, claimBindings: [binding, binding] },
+      { state: "accepted", candidate, accepted: { ...accepted, id: "candidate_other" }, approval, claimBindings: [acceptedBinding] },
+      { state: "accepted", candidate, accepted: { ...accepted, counts: { ...accepted.counts, facts: 9 } }, approval, claimBindings: [acceptedBinding] },
+      { state: "accepted", candidate, accepted: { ...accepted, claimVersions: { claim_demand: 2, claim_extra: 2 } }, approval, claimBindings: [acceptedBinding] },
+      { state: "accepted", candidate, accepted, approval, claimBindings: [{ ...acceptedBinding, acceptedVersion: 3 }] }
+    ];
+    for (const payload of invalid) {
+      vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(payload)));
+      await expect(getBaselineCandidate()).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    }
   });
 
   it("posts the exact complete initial Baseline approval with the in-memory session", async () => {

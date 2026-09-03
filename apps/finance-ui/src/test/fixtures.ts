@@ -30,6 +30,7 @@ export function projectFixture(overrides: Partial<ProjectOverview> = {}): Projec
       status: "active",
       evidenceStrength: "insufficient",
       version: 2,
+      currentHash: HASH_A,
       openQuestions: [],
       invalidationConditions: [],
       pointer: "research/claims/claim_demand.md"

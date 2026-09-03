@@ -994,13 +994,14 @@ export async function readProjectOverview(projectRoot: string): Promise<ProjectO
         counts: baseline.accepted.counts,
         pointer: baseline.accepted.pointer
       } } : {}),
-      claims: claims.map(({ object, pointer }) => ({
+      claims: claims.map(({ object, pointer, hash }) => ({
         id: object.id,
         title: bounded(object.title, 2_000),
         statement: bounded(object.statement, 2_000),
         status: object.status,
         evidenceStrength: object.evidenceStrength,
         version: object.version,
+        currentHash: hash,
         ...(object.userConfirmedAt ? { userConfirmedAt: object.userConfirmedAt } : {}),
         openQuestions: object.openQuestions.slice(0, 100).map((question) => bounded(question, 2_000)),
         invalidationConditions: object.invalidationConditions.slice(0, 100).map((condition) => bounded(condition, 2_000)),

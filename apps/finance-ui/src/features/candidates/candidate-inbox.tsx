@@ -21,7 +21,7 @@ interface CandidateInboxProps {
   project: ProjectOverview;
   sessionAvailable: boolean;
   onEvidenceChange: (candidate: CandidateDetail | undefined, loading?: boolean) => void;
-  onProjectRefresh: () => void;
+  onProjectRefresh: () => Promise<ProjectOverview> | void;
   onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -357,7 +357,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
     setRefreshVersion((value) => value + 1);
   }, [invalidateLoadMore]);
   const mutationCommitted = useCallback(() => {
-    onProjectRefresh();
+    void Promise.resolve(onProjectRefresh()).catch(() => undefined);
     if (!mounted.current) return;
     listGeneration.current += 1;
     invalidateLoadMore();

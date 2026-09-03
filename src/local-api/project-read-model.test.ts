@@ -22,7 +22,7 @@ import { approveInitialBaseline } from "../project/initial-baseline-approval.js"
 import { initializeProject } from "../project/initialize.js";
 import { MarkdownObjectStore } from "../storage/object-store.js";
 import * as publicApi from "../index.js";
-import { BoundedProvenanceLocatorSchema } from "./contracts.js";
+import { BaselineCandidateViewSchema, BoundedProvenanceLocatorSchema } from "./contracts.js";
 import {
   listCandidateSummaries,
   readBaselineCandidateView,
@@ -458,6 +458,36 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
     expect(() => BoundedProvenanceLocatorSchema.parse({ sourceHash, section: "MD&A", charStart: 10, charEnd: 10 })).toThrow(/range|addressable/i);
   });
 
+  it("rejects semantically inconsistent Baseline state DTOs", () => {
+    const binding = {
+      claimId: "claim_demand", candidateVersion: 1, currentVersion: 1, currentHash: "a".repeat(64),
+      currentStatus: "draft" as const, evidenceStrength: "insufficient" as const,
+      pointer: "research/claims/claim_demand.md"
+    };
+    const candidate = {
+      id: "candidate_project_nvda", candidateHash: "b".repeat(64), builtAt: "2026-09-01T02:00:00Z",
+      counts: { claims: 1, facts: 10, relationships: 3, watchpoints: 4 },
+      pointer: ".research/baseline-candidates/candidate_project_nvda.json"
+    };
+    const accepted = {
+      id: candidate.id, acceptedAt: "2026-09-01T03:00:00Z", claimVersions: { claim_demand: 2 },
+      counts: candidate.counts, pointer: ".research/baselines/candidate_project_nvda.json"
+    };
+    const approval = {
+      id: "initial_baseline_approval_1", reviewer: "owner", reason: "Reviewed.", approvedAt: "2026-09-01T03:00:00Z",
+      auditPointer: ".research/initial-baseline-approvals/audits/initial_baseline_approval_1.json",
+      journalPointer: ".research/initial-baseline-approvals/journals/initial_baseline_approval_1.json"
+    };
+    expect(() => BaselineCandidateViewSchema.parse({ state: "none", claimBindings: [binding] })).toThrow();
+    expect(() => BaselineCandidateViewSchema.parse({ state: "candidate", candidate: { ...candidate, counts: { ...candidate.counts, claims: 2 } }, claimBindings: [binding] })).toThrow();
+    expect(() => BaselineCandidateViewSchema.parse({ state: "candidate", candidate, claimBindings: [binding, binding] })).toThrow();
+    const acceptedBinding = { ...binding, acceptedVersion: 2, currentVersion: 2, currentStatus: "active" as const };
+    expect(() => BaselineCandidateViewSchema.parse({ state: "accepted", candidate, accepted: { ...accepted, id: "candidate_other" }, approval, claimBindings: [acceptedBinding] })).toThrow();
+    expect(() => BaselineCandidateViewSchema.parse({ state: "accepted", candidate, accepted: { ...accepted, counts: { ...accepted.counts, facts: 9 } }, approval, claimBindings: [acceptedBinding] })).toThrow();
+    expect(() => BaselineCandidateViewSchema.parse({ state: "accepted", candidate, accepted: { ...accepted, claimVersions: { claim_demand: 2, claim_extra: 2 } }, approval, claimBindings: [acceptedBinding] })).toThrow();
+    expect(() => BaselineCandidateViewSchema.parse({ state: "accepted", candidate, accepted, approval, claimBindings: [{ ...acceptedBinding, acceptedVersion: 3 }] })).toThrow();
+  });
+
   it("assembles the accepted real-shape overview without source, artifact, journal, or secret bodies", async () => {
     const { root } = await createAcceptedProject();
 
@@ -473,7 +503,7 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
     });
     expect(overview.claims).toHaveLength(2);
     expect(overview.claims).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: "claim_demand", status: "active", evidenceStrength: "insufficient", version: 2, userConfirmedAt: "2026-09-01T03:00:00Z", pointer: "research/claims/claim_demand.md" }),
+      expect.objectContaining({ id: "claim_demand", status: "active", evidenceStrength: "insufficient", version: 2, currentHash: expect.stringMatching(/^[0-9a-f]{64}$/), userConfirmedAt: "2026-09-01T03:00:00Z", pointer: "research/claims/claim_demand.md" }),
       expect.objectContaining({ id: "claim_supply", status: "active", evidenceStrength: "insufficient", version: 2, userConfirmedAt: "2026-09-01T03:00:00Z", pointer: "research/claims/claim_supply.md" })
     ]));
     expect(overview.dogfood.baseline).toMatchObject({

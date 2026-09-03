@@ -33,6 +33,7 @@ function projectPayload() {
         status: "active",
         evidenceStrength: "insufficient",
         version: 2,
+        currentHash: "a".repeat(64),
         openQuestions: [],
         invalidationConditions: [],
         pointer: "research/claims/claim_demand.md"
@@ -44,6 +45,7 @@ function projectPayload() {
         status: "active",
         evidenceStrength: "insufficient",
         version: 2,
+        currentHash: "b".repeat(64),
         openQuestions: [],
         invalidationConditions: [],
         pointer: "research/claims/claim_supply.md"

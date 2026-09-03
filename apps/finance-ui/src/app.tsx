@@ -165,12 +165,14 @@ function MainRegion({
   route,
   state,
   retry,
+  refreshProject,
   onEvidenceChange,
   onDirtyChange
 }: {
   route: RouteId;
   state: LoadState;
   retry: () => void;
+  refreshProject: () => Promise<ProjectOverview>;
   onEvidenceChange: (candidate: CandidateDetail | undefined, loading?: boolean) => void;
   onDirtyChange: (dirty: boolean) => void;
 }) {
@@ -188,7 +190,7 @@ function MainRegion({
       project={state.project}
       sessionAvailable={readResearchSession() !== undefined}
       onEvidenceChange={onEvidenceChange}
-      onProjectRefresh={retry}
+      onProjectRefresh={refreshProject}
       onDirtyChange={onDirtyChange}
     />
   );
@@ -196,7 +198,7 @@ function MainRegion({
     <BaselineConfirmation
       project={state.project}
       sessionAvailable={readResearchSession() !== undefined}
-      onProjectRefresh={retry}
+      onProjectRefresh={refreshProject}
       onDirtyChange={onDirtyChange}
     />
   );
@@ -221,21 +223,35 @@ export function App() {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [evidenceCandidate, setEvidenceCandidate] = useState<CandidateDetail>();
   const [evidenceLoading, setEvidenceLoading] = useState(false);
+  const appMounted = useRef(true);
+  const projectGeneration = useRef(0);
   const retry = useCallback(() => setReloadVersion((version) => version + 1), []);
+  const refreshProject = useCallback(async () => {
+    const generation = ++projectGeneration.current;
+    const project = await getProject();
+    if (appMounted.current && projectGeneration.current === generation) setState({ kind: "ready", project });
+    return project;
+  }, []);
   const onEvidenceChange = useCallback((candidate: CandidateDetail | undefined, loading = false) => {
     setEvidenceCandidate(candidate);
     setEvidenceLoading(loading);
   }, []);
 
   useEffect(() => {
+    appMounted.current = true;
+    return () => { appMounted.current = false; };
+  }, []);
+
+  useEffect(() => {
+    const generation = ++projectGeneration.current;
     const controller = new AbortController();
     setState((current) => current.kind === "ready" ? current : { kind: "loading" });
     void getProject(controller.signal).then(
       (project) => {
-        if (!controller.signal.aborted) setState({ kind: "ready", project });
+        if (!controller.signal.aborted && projectGeneration.current === generation) setState({ kind: "ready", project });
       },
       (error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || projectGeneration.current !== generation) return;
         setState({
           kind: "error",
           error: error instanceof ResearchApiError
@@ -272,7 +288,7 @@ export function App() {
       <div className="workspace-grid">
         <Navigation route={route} setRoute={navigate} />
         <main id="main-content" tabIndex={-1}>
-          <MainRegion route={route} state={state} retry={retry} onEvidenceChange={onEvidenceChange} onDirtyChange={onDirtyChange} />
+          <MainRegion route={route} state={state} retry={retry} refreshProject={refreshProject} onEvidenceChange={onEvidenceChange} onDirtyChange={onDirtyChange} />
         </main>
         <EvidenceRail candidate={evidenceCandidate} loading={evidenceLoading} />
       </div>

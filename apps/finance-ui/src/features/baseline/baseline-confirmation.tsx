@@ -12,7 +12,7 @@ import { useBeforeUnloadGuard } from "../../lib/use-unsaved-changes";
 interface BaselineConfirmationProps {
   project: ProjectOverview;
   sessionAvailable: boolean;
-  onProjectRefresh: () => void;
+  onProjectRefresh: () => Promise<ProjectOverview>;
   onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -47,6 +47,20 @@ function mutationMessage(error: unknown): { text: string; refresh?: boolean; rec
 }
 
 function checkedAssociation(project: ProjectOverview, view: Exclude<BaselineCandidateView, { state: "none" }>) {
+  if (view.state === "candidate") {
+    if (project.project.acceptedBaselineId !== undefined || project.acceptedBaseline !== undefined) return undefined;
+  } else {
+    const overviewBaseline = project.acceptedBaseline;
+    if (project.project.acceptedBaselineId !== view.accepted.id
+      || !overviewBaseline
+      || overviewBaseline.id !== view.accepted.id
+      || overviewBaseline.acceptedAt !== view.accepted.acceptedAt
+      || overviewBaseline.pointer !== view.accepted.pointer
+      || overviewBaseline.counts.claims !== view.accepted.counts.claims
+      || overviewBaseline.counts.facts !== view.accepted.counts.facts
+      || overviewBaseline.counts.relationships !== view.accepted.counts.relationships
+      || overviewBaseline.counts.watchpoints !== view.accepted.counts.watchpoints) return undefined;
+  }
   const claims = new Map<string, ProjectOverview["claims"][number]>();
   for (const claim of project.claims) {
     if (claims.has(claim.id)) return undefined;
@@ -59,6 +73,7 @@ function checkedAssociation(project: ProjectOverview, view: Exclude<BaselineCand
       || claim.version !== binding.currentVersion
       || claim.status !== binding.currentStatus
       || claim.evidenceStrength !== binding.evidenceStrength
+      || claim.currentHash !== binding.currentHash
       || claim.pointer !== binding.pointer) return undefined;
     if (view.state === "candidate" && binding.acceptedVersion !== undefined) return undefined;
     if (view.state === "accepted") {
@@ -93,7 +108,8 @@ function ClaimRecord({
   checked,
   onChecked,
   error,
-  inputRef
+  inputRef,
+  inputDescribedBy
 }: {
   item: NonNullable<ReturnType<typeof checkedAssociation>>[number];
   selectable: boolean;
@@ -101,6 +117,7 @@ function ClaimRecord({
   onChecked?: (checked: boolean) => void;
   error?: string;
   inputRef?: Ref<HTMLInputElement>;
+  inputDescribedBy?: string;
 }) {
   const { claim, binding } = item;
   return (
@@ -115,6 +132,7 @@ function ClaimRecord({
               checked={checked}
               onChange={(event) => onChecked?.(event.currentTarget.checked)}
               aria-invalid={error ? true : undefined}
+              aria-describedby={inputDescribedBy}
             />
             <span>确认纳入 Confirm Claim</span>
           </label>
@@ -163,7 +181,7 @@ function ReadFailure({ error, retry }: { error: ResearchApiError; retry: () => v
 }
 
 export function BaselineConfirmation({ project, sessionAvailable, onProjectRefresh, onDirtyChange }: BaselineConfirmationProps) {
-  const [loadVersion, setLoadVersion] = useState(0);
+  const [projectSnapshot, setProjectSnapshot] = useState(project);
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [selectedClaims, setSelectedClaims] = useState<ReadonlySet<string>>(() => new Set());
   const [acknowledged, setAcknowledged] = useState(false);
@@ -180,6 +198,8 @@ export function BaselineConfirmation({ project, sessionAvailable, onProjectRefre
   const acknowledgementRef = useRef<HTMLInputElement>(null);
   const reviewerRef = useRef<HTMLInputElement>(null);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
+  const refreshGeneration = useRef(0);
+  const refreshController = useRef<AbortController | undefined>(undefined);
   useBeforeUnloadGuard(dirtyRef);
 
   const updateDirty = useCallback((dirty: boolean) => {
@@ -187,14 +207,17 @@ export function BaselineConfirmation({ project, sessionAvailable, onProjectRefre
     onDirtyChange?.(dirty);
   }, [onDirtyChange]);
 
-  const refresh = useCallback(() => {
-    setLoadVersion((version) => version + 1);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      refreshController.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
+    setProjectSnapshot(project);
+  }, [project]);
 
   useEffect(() => {
     const discard = () => {
@@ -210,27 +233,61 @@ export function BaselineConfirmation({ project, sessionAvailable, onProjectRefre
   }, [updateDirty]);
 
   useEffect(() => {
+    const generation = ++refreshGeneration.current;
     const controller = new AbortController();
+    refreshController.current = controller;
     setState({ kind: "loading" });
     void getBaselineCandidate(controller.signal).then(
       (view) => {
-        if (!controller.signal.aborted && mounted.current) setState({ kind: "ready", view });
+        if (!controller.signal.aborted && mounted.current && refreshGeneration.current === generation) setState({ kind: "ready", view });
       },
       (error: unknown) => {
-        if (controller.signal.aborted || isAbort(error) || !mounted.current) return;
+        if (controller.signal.aborted || isAbort(error) || !mounted.current || refreshGeneration.current !== generation) return;
         const apiError = asApiError(error);
         if (apiError.kind === "recovery") setRecoveryLocked(true);
         setState({ kind: "error", error: apiError });
       }
     );
     return () => controller.abort();
-  }, [loadVersion]);
+  }, []);
+
+  const refreshBoth = useCallback(async (preserveNotice = false) => {
+    const generation = ++refreshGeneration.current;
+    refreshController.current?.abort();
+    const controller = new AbortController();
+    refreshController.current = controller;
+    if (mounted.current) {
+      setState({ kind: "loading" });
+      if (!preserveNotice) setNotice(undefined);
+    }
+    const [baselineResult, projectResult] = await Promise.allSettled([
+      getBaselineCandidate(controller.signal),
+      onProjectRefresh()
+    ]);
+    if (!mounted.current || controller.signal.aborted || refreshGeneration.current !== generation) return;
+    const failure = projectResult.status === "rejected"
+      ? projectResult.reason
+      : baselineResult.status === "rejected"
+        ? baselineResult.reason
+        : undefined;
+    if (failure !== undefined) {
+      const apiError = asApiError(failure);
+      if (apiError.kind === "recovery") setRecoveryLocked(true);
+      setState({ kind: "error", error: apiError });
+      return;
+    }
+    if (baselineResult.status !== "fulfilled" || projectResult.status !== "fulfilled") return;
+    setProjectSnapshot(projectResult.value);
+    setState({ kind: "ready", view: baselineResult.value });
+    setRecoveryLocked(false);
+  }, [onProjectRefresh]);
 
   const view = state.kind === "ready" ? state.view : undefined;
   const association = useMemo(() => {
     if (!view || view.state === "none") return undefined;
-    return checkedAssociation(project, view);
-  }, [project, view]);
+    return checkedAssociation(projectSnapshot, view);
+  }, [projectSnapshot, view]);
+  const noneMismatch = view?.state === "none" && (projectSnapshot.project.acceptedBaselineId !== undefined || projectSnapshot.acceptedBaseline !== undefined);
 
   const formChanged = () => updateDirty(true);
   const toggleClaim = (claimId: string, checked: boolean) => {
@@ -274,11 +331,12 @@ export function BaselineConfirmation({ project, sessionAvailable, onProjectRefre
         reason: cleanReason
       });
       updateDirty(false);
-      onProjectRefresh();
-      if (mounted.current) {
-        setNotice({ kind: "success", text: "Baseline 已接纳 Approval committed", result });
-        setLoadVersion((version) => version + 1);
+      if (!mounted.current) {
+        await onProjectRefresh();
+        return;
       }
+      setNotice({ kind: "success", text: "Baseline 已接纳 Approval committed", result });
+      await refreshBoth(true);
     } catch (error) {
       const message = mutationMessage(error);
       if (message.recovery) setRecoveryLocked(true);
@@ -296,10 +354,11 @@ export function BaselineConfirmation({ project, sessionAvailable, onProjectRefre
         <p>Baseline 是经明确确认的研究快照。激活工作假设不会自动提高证据强度。</p>
       </div>
       {state.kind === "loading" ? <div className="baseline-loading" role="status" aria-live="polite">正在核对 Baseline… Verifying snapshot…</div> : null}
-      {state.kind === "error" ? <ReadFailure error={state.error} retry={refresh} /> : null}
-      {view?.state === "none" ? (
+      {state.kind === "error" ? <ReadFailure error={state.error} retry={() => { void refreshBoth(); }} /> : null}
+      {view?.state === "none" && !noneMismatch ? (
         <div className="baseline-none"><span className="register-seal seal-empty">NONE</span><strong>尚无 Baseline candidate</strong><p>当前没有可供确认的研究快照。此状态不代表已建立或已接纳 Baseline。</p></div>
       ) : null}
+      {noneMismatch ? <div className="baseline-failure" role="alert"><strong>Baseline 数据不一致，已停止解释</strong><p>项目总览与 Baseline 状态未能精确关联。</p></div> : null}
       {view && view.state !== "none" && !association ? (
         <div className="baseline-failure" role="alert"><strong>Baseline 数据不一致，已停止解释</strong><p>Claim ID、版本、状态、证据强度或 pointer 未能与项目总览精确关联。</p></div>
       ) : null}
@@ -317,24 +376,36 @@ export function BaselineConfirmation({ project, sessionAvailable, onProjectRefre
               {view.state === "accepted" ? <><Trace label="Accepted at" value={view.accepted.acceptedAt} /><Trace label="Accepted pointer" value={view.accepted.pointer} /></> : null}
             </dl>
           </article>
-          <div className="baseline-claims">
-            {association.map((item, index) => <ClaimRecord key={item.binding.claimId} item={item} selectable={view.state === "candidate"} checked={selectedClaims.has(item.binding.claimId)} onChecked={(checked) => toggleClaim(item.binding.claimId, checked)} error={errors.claims} inputRef={index === 0 ? firstClaimRef : undefined} />)}
-          </div>
+          {view.state === "candidate" ? (
+            <fieldset className="baseline-claim-group" aria-describedby={`baseline-claims-description${errors.claims ? " baseline-claims-error" : ""}`}>
+              <legend>逐条确认 Claims</legend>
+              <p id="baseline-claims-description">每条 Claim 必须单独确认后才能激活。</p>
+              {errors.claims ? <p className="field-error" id="baseline-claims-error">{errors.claims}</p> : null}
+              <div className="baseline-claims">
+                {association.map((item, index) => <ClaimRecord key={item.binding.claimId} item={item} selectable checked={selectedClaims.has(item.binding.claimId)} onChecked={(checked) => toggleClaim(item.binding.claimId, checked)} error={errors.claims} inputRef={index === 0 ? firstClaimRef : undefined} inputDescribedBy={`baseline-claims-description${errors.claims ? " baseline-claims-error" : ""}`} />)}
+              </div>
+            </fieldset>
+          ) : (
+            <div className="baseline-claims">
+              {association.map((item) => <ClaimRecord key={item.binding.claimId} item={item} selectable={false} />)}
+            </div>
+          )}
           {view.state === "candidate" ? (
             <form className="baseline-approval-form" aria-label="初始 Baseline 确认 Initial baseline approval" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
               <fieldset disabled={busy || recoveryLocked}>
                 <legend>完整确认 Complete confirmation</legend>
-                {errors.claims ? <p className="field-error" id="claims-error">{errors.claims}</p> : null}
                 <label className="evidence-acknowledgement">
-                  <input ref={acknowledgementRef} type="checkbox" checked={acknowledged} onChange={(event) => { setAcknowledged(event.currentTarget.checked); setErrors((current) => ({ ...current, acknowledgement: undefined })); formChanged(); }} aria-invalid={errors.acknowledgement ? true : undefined} />
-                  <span>我理解激活工作假设不等于提高证据强度；<strong>insufficient 仍表示证据不足</strong>。</span>
+                  <input id="baseline-acknowledgement" ref={acknowledgementRef} type="checkbox" checked={acknowledged} onChange={(event) => { setAcknowledged(event.currentTarget.checked); setErrors((current) => ({ ...current, acknowledgement: undefined })); formChanged(); }} aria-invalid={errors.acknowledgement ? true : undefined} aria-describedby={`baseline-acknowledgement-description${errors.acknowledgement ? " baseline-acknowledgement-error" : ""}`} />
+                  <span id="baseline-acknowledgement-description">我理解激活工作假设不等于提高证据强度；<strong>insufficient 仍表示证据不足</strong>。</span>
                 </label>
-                {errors.acknowledgement ? <small className="field-error">{errors.acknowledgement}</small> : null}
+                {errors.acknowledgement ? <small id="baseline-acknowledgement-error" className="field-error">{errors.acknowledgement}</small> : null}
                 <div className="baseline-reviewer-grid">
-                  <label>审核人 Reviewer<input ref={reviewerRef} value={reviewer} maxLength={128} autoComplete="off" onChange={(event) => { setReviewer(event.currentTarget.value); setErrors((current) => ({ ...current, reviewer: undefined })); formChanged(); }} aria-invalid={errors.reviewer ? true : undefined} /></label>
-                  {errors.reviewer ? <small className="field-error">{errors.reviewer}</small> : null}
-                  <label>审核理由 Reason<textarea ref={reasonRef} value={reason} maxLength={2_000} rows={4} onChange={(event) => { setReason(event.currentTarget.value); setErrors((current) => ({ ...current, reason: undefined })); formChanged(); }} aria-invalid={errors.reason ? true : undefined} /></label>
-                  {errors.reason ? <small className="field-error">{errors.reason}</small> : null}
+                  <label htmlFor="baseline-reviewer">审核人 Reviewer<input id="baseline-reviewer" ref={reviewerRef} value={reviewer} maxLength={128} autoComplete="off" onChange={(event) => { setReviewer(event.currentTarget.value); setErrors((current) => ({ ...current, reviewer: undefined })); formChanged(); }} aria-invalid={errors.reviewer ? true : undefined} aria-describedby={`baseline-reviewer-description${errors.reviewer ? " baseline-reviewer-error" : ""}`} /></label>
+                  <small id="baseline-reviewer-description" className="screen-reader-only">记录执行本次 Baseline 审批的审核人。</small>
+                  {errors.reviewer ? <small id="baseline-reviewer-error" className="field-error">{errors.reviewer}</small> : null}
+                  <label htmlFor="baseline-reason">审核理由 Reason<textarea id="baseline-reason" ref={reasonRef} value={reason} maxLength={2_000} rows={4} onChange={(event) => { setReason(event.currentTarget.value); setErrors((current) => ({ ...current, reason: undefined })); formChanged(); }} aria-invalid={errors.reason ? true : undefined} aria-describedby={`baseline-reason-description${errors.reason ? " baseline-reason-error" : ""}`} /></label>
+                  <small id="baseline-reason-description" className="screen-reader-only">说明为何可以激活全部工作假设。</small>
+                  {errors.reason ? <small id="baseline-reason-error" className="field-error">{errors.reason}</small> : null}
                 </div>
                 {!sessionAvailable ? <p className="session-warning">缺少本地会话，Baseline 审批已停用 Session required</p> : null}
                 {recoveryLocked ? <p className="recovery-banner">研究状态需要恢复，Baseline 审批已锁定 Recovery required</p> : null}
@@ -362,7 +433,7 @@ export function BaselineConfirmation({ project, sessionAvailable, onProjectRefre
         <div className={`mutation-notice notice-${notice.kind}`} role={notice.kind === "error" ? "alert" : "status"} aria-live="polite">
           <span>{notice.text}</span>
           {notice.result ? <code>{notice.result.auditId}</code> : null}
-          {notice.refresh ? <button type="button" onClick={refresh}>刷新 Baseline Refresh</button> : null}
+          {notice.refresh ? <button type="button" onClick={() => { void refreshBoth(); }}>刷新 Baseline Refresh</button> : null}
         </div>
       ) : null}
     </section>
