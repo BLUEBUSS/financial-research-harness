@@ -28,13 +28,13 @@ async function projectFixture(): Promise<string> {
   return root;
 }
 
-async function uiFixture(index = '<!doctype html><html><head><meta name="research-session" content=""></head><body><div id="root"></div><script type="module" src="./assets/app.js"></script></body></html>\n'): Promise<string> {
+async function uiFixture(index = '<!doctype html><html><head><meta name="research-session" content="" /><script type="module" src="./assets/app.js"></script><link rel="stylesheet" href="./assets/app.css"></head><body><div id="root"></div></body></html>\n'): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "research-static-ui-"));
   roots.push(root);
   await mkdir(join(root, "assets"), { recursive: true });
   await writeFile(join(root, "index.html"), index, "utf8");
   await writeFile(join(root, "assets", "app.js"), 'document.querySelector("#root").textContent = "READY";\n', "utf8");
-  await writeFile(join(root, "assets", "app.css"), "body { color: #eee; }\n", "utf8");
+  await writeFile(join(root, "assets", "app.css"), "@font-face { src: url(./font.woff2); } body { color: #eee; }\n", "utf8");
   await writeFile(join(root, "assets", "font.woff2"), Buffer.from([0, 1, 2, 3]));
   return root;
 }
@@ -105,6 +105,14 @@ describe("Review Console same-origin static build", () => {
     }
   });
 
+  it("accepts root-absolute flat asset references emitted by an equivalent production build", async () => {
+    const projectRoot = await projectFixture();
+    const index = '<!doctype html><html><head><meta name="research-session" content="" /><script type="module" src="/assets/app.js"></script><link rel="stylesheet" href="/assets/app.css"></head><body><div id="root"></div></body></html>';
+    const handle = await start(projectRoot, await uiFixture(index));
+    expect((await request(handle, "/")).status).toBe(200);
+    expect((await request(handle, "/assets/app.js")).status).toBe(200);
+  });
+
   it.each([
     "/assets/missing.js",
     "/assets/app.js?cache=1",
@@ -120,9 +128,11 @@ describe("Review Console same-origin static build", () => {
 
   it.each([
     ["missing", '<html><head></head><body></body></html>'],
-    ["duplicate", '<html><head><meta name="research-session" content=""><meta name="research-session" content=""></head></html>'],
-    ["nonempty", '<html><head><meta name="research-session" content="already-set"></head></html>'],
-    ["whitespace-filled", '<html><head><meta name="research-session" content=" "></head></html>']
+    ["duplicate", '<html><head><meta name="research-session" content="" /><meta name="research-session" content="" /></head></html>'],
+    ["nonempty", '<html><head><meta name="research-session" content="already-set" /></head></html>'],
+    ["whitespace-filled", '<html><head><meta name="research-session" content=" " /></head></html>'],
+    ["reversed-attribute", '<html><head><meta content="" name="research-session" /></head></html>'],
+    ["duplicate-content-attribute", '<html><head><meta name="research-session" content="" content="" /></head></html>']
   ])("rejects an index with a %s session placeholder", async (_name, index) => {
     const projectRoot = await projectFixture();
     const uiDirectory = await uiFixture(index);
@@ -158,7 +168,7 @@ describe("Review Console same-origin static build", () => {
 
     const linkedAssets = await mkdtemp(join(tmpdir(), "research-static-assets-link-"));
     roots.push(linkedAssets);
-    await writeFile(join(linkedAssets, "index.html"), '<meta name="research-session" content="">', "utf8");
+    await writeFile(join(linkedAssets, "index.html"), '<meta name="research-session" content="" /><script type="module" src="./assets/app.js"></script><link rel="stylesheet" href="./assets/app.css">', "utf8");
     await symlink(join(outside, "assets"), join(linkedAssets, "assets"), "junction");
     await expect(startLocalResearchApi({ projectRoot, uiDirectory: linkedAssets, port: 0 })).rejects.toThrow("LOCAL_API_UI_BUILD_INVALID");
 
@@ -177,5 +187,48 @@ describe("Review Console same-origin static build", () => {
     const largeDirectory = await uiFixture();
     await writeFile(join(largeDirectory, "assets", "large.js"), Buffer.alloc(8 * 1024 * 1024 + 1));
     await expect(startLocalResearchApi({ projectRoot, uiDirectory: largeDirectory, port: 0 })).rejects.toThrow("LOCAL_API_UI_BUILD_INVALID");
+  });
+
+  it("rejects a build when an HTML entry chunk or referenced font is missing", async () => {
+    const projectRoot = await projectFixture();
+    const missingEntry = await uiFixture();
+    await rm(join(missingEntry, "assets", "app.js"));
+    await expect(startLocalResearchApi({ projectRoot, uiDirectory: missingEntry, port: 0 })).rejects.toThrow("LOCAL_API_UI_BUILD_INVALID");
+
+    const missingFont = await uiFixture();
+    await rm(join(missingFont, "assets", "font.woff2"));
+    await expect(startLocalResearchApi({ projectRoot, uiDirectory: missingFont, port: 0 })).rejects.toThrow("LOCAL_API_UI_BUILD_INVALID");
+  });
+
+  it.each([
+    ["remote script", '<script type="module" src="https://evil.invalid/app.js"></script><link rel="stylesheet" href="./assets/app.css">'],
+    ["data script", '<script type="module" src="data:text/javascript,alert(1)"></script><link rel="stylesheet" href="./assets/app.css">'],
+    ["non-assets absolute script", '<script type="module" src="/app.js"></script><link rel="stylesheet" href="./assets/app.css">'],
+    ["nested script", '<script type="module" src="./assets/nested/app.js"></script><link rel="stylesheet" href="./assets/app.css">'],
+    ["queried script", '<script type="module" src="./assets/app.js?v=1"></script><link rel="stylesheet" href="./assets/app.css">'],
+    ["wrong script MIME", '<script type="module" src="./assets/app.css"></script><link rel="stylesheet" href="./assets/app.css">'],
+    ["remote stylesheet", '<script type="module" src="./assets/app.js"></script><link rel="stylesheet" href="https://evil.invalid/app.css">'],
+    ["queried stylesheet", '<script type="module" src="./assets/app.js"></script><link rel="stylesheet" href="./assets/app.css?v=1">'],
+    ["wrong stylesheet MIME", '<script type="module" src="./assets/app.js"></script><link rel="stylesheet" href="./assets/app.js">'],
+    ["missing stylesheet", '<script type="module" src="./assets/app.js"></script>'],
+    ["non-module script", '<script src="./assets/app.js"></script><link rel="stylesheet" href="./assets/app.css">']
+  ])("rejects an index containing %s", async (_name, body) => {
+    const projectRoot = await projectFixture();
+    const index = `<!doctype html><html><head><meta name="research-session" content="" />${body}</head></html>`;
+    await expect(startLocalResearchApi({ projectRoot, uiDirectory: await uiFixture(index), port: 0 })).rejects.toThrow("LOCAL_API_UI_BUILD_INVALID");
+  });
+
+  it.each([
+    ["remote", "https://evil.invalid/font.woff2"],
+    ["data", "data:font/woff2;base64,AAAA"],
+    ["absolute", "/assets/font.woff2"],
+    ["nested", "./fonts/font.woff2"],
+    ["queried", "./font.woff2?v=1"],
+    ["missing", "./missing.woff2"]
+  ])("rejects a referenced stylesheet with a %s url", async (_name, cssReference) => {
+    const projectRoot = await projectFixture();
+    const uiDirectory = await uiFixture();
+    await writeFile(join(uiDirectory, "assets", "app.css"), `@font-face { src: url(${cssReference}); }`, "utf8");
+    await expect(startLocalResearchApi({ projectRoot, uiDirectory, port: 0 })).rejects.toThrow("LOCAL_API_UI_BUILD_INVALID");
   });
 });

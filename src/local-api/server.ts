@@ -35,6 +35,9 @@ const MAX_UI_INDEX_BYTES = 512 * 1024;
 const MAX_UI_ASSET_BYTES = 8 * 1024 * 1024;
 const MAX_UI_ASSET_COUNT = 256;
 const UI_ASSET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
+const HTML_ASSET_REFERENCE = /^(?:\.\/|\/)assets\/([A-Za-z0-9][A-Za-z0-9._-]{0,254})$/;
+const CSS_ASSET_REFERENCE = /^\.\/([A-Za-z0-9][A-Za-z0-9._-]{0,254})$/;
+const CANONICAL_SESSION_PLACEHOLDER = '<meta name="research-session" content="" />';
 const UI_ASSET_MIME = new Map<string, string>([
   [".css", "text/css; charset=utf-8"],
   [".js", "text/javascript; charset=utf-8"],
@@ -139,6 +142,78 @@ interface StaticUiBuild {
   assets: ReadonlyMap<string, { body: Buffer; contentType: string }>;
 }
 
+function replaceCanonicalSessionPlaceholder(indexTemplate: string, sessionToken: string): string {
+  const sessionMarkers = indexTemplate.match(/research-session/gi) ?? [];
+  if (sessionMarkers.length !== 1 || !indexTemplate.includes(CANONICAL_SESSION_PLACEHOLDER)) throw new Error("invalid session placeholder");
+  return indexTemplate.replace(
+    CANONICAL_SESSION_PLACEHOLDER,
+    `<meta name="research-session" content="${sessionToken}" />`
+  );
+}
+
+function exactQuotedAttribute(tag: string, name: string): string {
+  const assignmentCount = [...tag.matchAll(new RegExp(`\\b${name}\\s*=`, "gi"))].length;
+  const match = new RegExp(`\\b${name}\\s*=\\s*(["'])([^"']*)\\1`, "i").exec(tag);
+  if (assignmentCount !== 1 || !match) throw new Error("invalid build reference attribute");
+  return match[2]!;
+}
+
+function referencedAsset(assets: ReadonlyMap<string, { body: Buffer; contentType: string }>, reference: string) {
+  const match = HTML_ASSET_REFERENCE.exec(reference);
+  if (!match) throw new Error("invalid build reference");
+  const name = match[1]!;
+  const asset = assets.get(name);
+  if (!asset) throw new Error("missing build reference");
+  return { name, asset };
+}
+
+function validateStylesheetResources(
+  stylesheet: Buffer,
+  assets: ReadonlyMap<string, { body: Buffer; contentType: string }>
+): void {
+  const css = new TextDecoder("utf-8", { fatal: true }).decode(stylesheet);
+  const starts = [...css.matchAll(/url\s*\(/gi)].length;
+  const references: string[] = [];
+  const pattern = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s'"()][^)]*?))\s*\)/gi;
+  for (const match of css.matchAll(pattern)) references.push((match[1] ?? match[2] ?? match[3] ?? "").trim());
+  if (starts !== references.length) throw new Error("invalid stylesheet reference");
+  for (const reference of references) {
+    const match = CSS_ASSET_REFERENCE.exec(reference);
+    if (!match) throw new Error("invalid stylesheet reference");
+    const asset = assets.get(match[1]!);
+    if (!asset || (!asset.contentType.startsWith("font/") && !asset.contentType.startsWith("image/"))) {
+      throw new Error("missing stylesheet resource");
+    }
+  }
+}
+
+function validateBuildReferences(indexTemplate: string, assets: ReadonlyMap<string, { body: Buffer; contentType: string }>): void {
+  const scriptTags = indexTemplate.match(/<script\b[^>]*>/gi) ?? [];
+  if (scriptTags.length === 0) throw new Error("missing module entry");
+  for (const tag of scriptTags) {
+    if (exactQuotedAttribute(tag, "type").toLowerCase() !== "module") throw new Error("invalid script type");
+    const { name, asset } = referencedAsset(assets, exactQuotedAttribute(tag, "src"));
+    if (extname(name).toLowerCase() !== ".js" || asset.contentType !== UI_ASSET_MIME.get(".js")) throw new Error("invalid script asset");
+  }
+
+  const linkTags = indexTemplate.match(/<link\b[^>]*>/gi) ?? [];
+  let stylesheetCount = 0;
+  for (const tag of linkTags) {
+    const relation = exactQuotedAttribute(tag, "rel").toLowerCase();
+    const { name, asset } = referencedAsset(assets, exactQuotedAttribute(tag, "href"));
+    if (relation === "stylesheet") {
+      if (extname(name).toLowerCase() !== ".css" || asset.contentType !== UI_ASSET_MIME.get(".css")) throw new Error("invalid stylesheet asset");
+      stylesheetCount += 1;
+      validateStylesheetResources(asset.body, assets);
+    } else if (relation === "modulepreload") {
+      if (extname(name).toLowerCase() !== ".js" || asset.contentType !== UI_ASSET_MIME.get(".js")) throw new Error("invalid module preload");
+    } else {
+      throw new Error("unsupported link relation");
+    }
+  }
+  if (stylesheetCount === 0) throw new Error("missing stylesheet entry");
+}
+
 async function assertUnlinkedPath(path: string, kind: "file" | "directory"): Promise<void> {
   const metadata = await lstat(path);
   if (metadata.isSymbolicLink()) throw new Error("linked path");
@@ -176,10 +251,7 @@ async function loadStaticUiBuild(directoryInput: string | undefined): Promise<St
     const indexMetadata = await lstat(indexPath);
     if (indexMetadata.size > MAX_UI_INDEX_BYTES) throw new Error("index too large");
     const indexTemplate = await readFile(indexPath, "utf8");
-    const sessionTags = indexTemplate.match(/<meta\b[^>]*\bname\s*=\s*["']research-session["'][^>]*>/gi) ?? [];
-    if (sessionTags.length !== 1 || !/\bcontent\s*=\s*(["'])\1/i.test(sessionTags[0]!)) {
-      throw new Error("invalid session placeholder");
-    }
+    replaceCanonicalSessionPlaceholder(indexTemplate, "0".repeat(64));
 
     const entries = await readdir(assetsDirectory, { withFileTypes: true });
     if (entries.length === 0 || entries.length > MAX_UI_ASSET_COUNT) throw new Error("invalid asset count");
@@ -194,6 +266,7 @@ async function loadStaticUiBuild(directoryInput: string | undefined): Promise<St
       if (metadata.size > MAX_UI_ASSET_BYTES) throw new Error("asset too large");
       assets.set(entry.name, { body: await readFile(assetPath), contentType });
     }
+    validateBuildReferences(indexTemplate, assets);
     return { indexTemplate, assets };
   } catch (error) {
     if (error instanceof Error && error.message === "LOCAL_API_UI_BUILD_INVALID") throw error;
@@ -202,10 +275,7 @@ async function loadStaticUiBuild(directoryInput: string | undefined): Promise<St
 }
 
 function injectSessionToken(indexTemplate: string, sessionToken: string): string {
-  return indexTemplate.replace(
-    /(<meta\b[^>]*\bname\s*=\s*["']research-session["'][^>]*\bcontent\s*=\s*)(["'])\2([^>]*>)/i,
-    `$1$2${sessionToken}$2$3`
-  );
+  return replaceCanonicalSessionPlaceholder(indexTemplate, sessionToken);
 }
 
 function headerValues(request: IncomingMessage, name: string): string[] {

@@ -22,7 +22,7 @@ corepack pnpm install --frozen-lockfile
 corepack pnpm ui:build
 ```
 
-The production bundle is generated under `apps/finance-ui/dist`. The local API refuses to start when `index.html`, the `assets` directory, or any allowed asset is missing, linked, unsupported, or above its size boundary. `index.html` must contain exactly one empty `research-session` meta placeholder.
+The production bundle is generated under `apps/finance-ui/dist`. The local API refuses to start when `index.html`, the `assets` directory, or any allowed asset is missing, linked, unsupported, or above its size boundary. It also verifies the complete HTML entry graph and every local `url(...)` referenced by its stylesheet, so a missing entry chunk or font fails before the listener opens. `index.html` must contain exactly the canonical empty `<meta name="research-session" content="" />` placeholder once.
 
 ## Start
 
@@ -68,7 +68,7 @@ For a reproducible report, record only:
 - before/after candidate version and hash prefix;
 - screenshot with no source body or secret visible.
 
-Playwright keeps screenshots only for project E2E failures under ignored `test-results/`. Network traces remain disabled because they could persist the process-local mutation header. The real-project read-only evaluator writes user-facing screenshots under that project's `reports/ui-evals/` directory.
+Playwright keeps screenshots only for project E2E failures under ignored `test-results/`. Network traces remain disabled because they could persist the process-local mutation header. The real-project read-only evaluator starts and validates the project and UI before creating output, creates `reports/ui-evals/` through the root-bound project-path primitive, and post-validates every screenshot as a bounded regular file. Browser, context, page, and server resources close in reverse order after success or failure.
 
 ## Common errors
 

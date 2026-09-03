@@ -30,6 +30,8 @@ Browser coverage:
 - the root injects exactly one process-memory session token into an empty meta placeholder and remains `no-store`;
 - flat assets have strict MIME types and immutable cache headers;
 - missing, linked, oversized, unknown, queried, nested, and encoded-traversal static targets fail closed;
+- every HTML script/stylesheet entry and every referenced stylesheet font/image resolves to the validated flat asset map with the expected role and MIME type;
+- remote/data references, non-asset absolute references, non-module entry scripts, missing CSS, reversed meta attributes, and duplicate meta content attributes fail before listening;
 - 1440px covers Overview -> Candidate list/detail -> Evidence locator -> review mutation -> hash refresh -> stale 409 -> Initial Baseline approval;
 - 1366px, 1024px, and 720px have no page-level horizontal overflow and preserve the main-before-Evidence reading order;
 - key 720px controls are at least 44px high;
@@ -40,12 +42,14 @@ Project E2E uses `@playwright/test` 1.62.1 with Chromium 151.0.7922.34. The fixt
 
 Recorded results on the final Task 9 worktree state:
 
-- static/local API focused: 2 files / 41 tests passed;
-- root suite: 58 files / 418 tests passed;
+- static/local API focused: 3 files / 68 tests passed;
+- root suite: 59 files / 445 tests passed;
 - UI component suite: 9 files / 120 tests passed;
 - Chromium project E2E: 4/4 passed twice consecutively;
 - root and UI typecheck/build, frozen install, and `git diff --check`: passed;
 - compiled `dist/src/local-api/server.js` resolved and served the repository UI build with no token in its URL.
+
+The read-only evaluator has injected failure coverage for browser launch, context creation, page creation, and the verification operation. Every acquired resource is closed in reverse order. A pre-existing `reports/ui-evals` junction is rejected before any external write, and each successful screenshot receives a bounded root/path/regular-file post-check.
 
 ## Real NVDA read-only acceptance
 
@@ -70,9 +74,9 @@ Verified on 2026-09-04:
 
 Screenshots:
 
-- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T20-18-58-239Z-overview.png`
-- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T20-18-58-239Z-candidate-evidence.png`
-- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T20-18-58-239Z-baseline-audit.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T20-41-06-069Z-overview.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T20-41-06-069Z-candidate-evidence.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T20-41-06-069Z-baseline-audit.png`
 
 These screenshots demonstrate the accepted historical Baseline only. They do not establish that a real update replay has completed.
 
