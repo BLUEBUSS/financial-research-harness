@@ -318,11 +318,11 @@ export function BaselineConfirmation({ project, sessionAvailable, onProjectRefre
     }
     if (baselineResult.status !== "fulfilled" || projectResult.status !== "fulfilled") return;
     const nextFingerprint = candidateConfirmationFingerprint(baselineResult.value);
-    if (confirmationFingerprint.current !== undefined && nextFingerprint !== undefined && confirmationFingerprint.current !== nextFingerprint) {
+    if (confirmationFingerprint.current !== undefined && confirmationFingerprint.current !== nextFingerprint) {
       setSelectedClaims(new Set());
       setAcknowledged(false);
       setErrors((current) => ({ ...current, claims: undefined, acknowledgement: undefined }));
-      setSnapshotChanged(true);
+      setSnapshotChanged(nextFingerprint !== undefined);
     }
     confirmationFingerprint.current = nextFingerprint;
     setProjectSnapshot(projectResult.value);
@@ -407,7 +407,7 @@ export function BaselineConfirmation({ project, sessionAvailable, onProjectRefre
       {state.kind === "loading" ? <div className="baseline-loading" role="status" aria-live="polite">正在核对 Baseline… Verifying snapshot…</div> : null}
       {state.kind === "error" ? <ReadFailure error={state.error} retry={() => { void refreshBoth(); }} /> : null}
       {view?.state === "none" && !noneMismatch ? (
-        <div className="baseline-none"><span className="register-seal seal-empty">NONE</span><strong>尚无 Baseline candidate</strong><p>当前没有可供确认的研究快照。此状态不代表已建立或已接纳 Baseline。</p></div>
+        <div className="baseline-none"><span className="register-seal seal-empty">NONE</span><strong>尚无 Baseline candidate</strong><p>当前没有可供确认的研究快照。此状态不代表已建立或已接纳 Baseline。</p><button className="baseline-refresh" type="button" onClick={() => { void refreshBoth(); }}>刷新 Baseline Refresh</button></div>
       ) : null}
       {noneMismatch ? <div className="baseline-failure" role="alert"><strong>Baseline 数据不一致，已停止解释</strong><p>项目总览与 Baseline 状态未能精确关联。</p></div> : null}
       {view && view.state !== "none" && !association ? (

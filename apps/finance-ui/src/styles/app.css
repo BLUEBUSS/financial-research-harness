@@ -1373,6 +1373,7 @@ main {
 }
 
 .baseline-failure button,
+.baseline-refresh,
 .baseline-approve {
   width: fit-content;
   min-height: 2.6rem;
@@ -1387,6 +1388,7 @@ main {
 }
 
 .baseline-failure button:hover,
+.baseline-refresh:hover,
 .baseline-approve:hover:not(:disabled) {
   color: var(--ink-950);
   border-color: var(--amber-300);

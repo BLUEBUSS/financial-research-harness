@@ -484,6 +484,41 @@ describe("Baseline confirmation", () => {
     expect(baselineReads).toBe(2);
   });
 
+  it("does not carry Candidate A confirmations through none into Candidate B", async () => {
+    addSession();
+    const candidateB = candidateView();
+    candidateB.candidate.id = "candidate_project_atlas_b";
+    candidateB.candidate.candidateHash = "f".repeat(64);
+    let baselineReads = 0;
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith("/approve-initial")) return jsonResponse({ error: { code: "STALE_STATE", message: "safe", action: "refresh" } }, 409);
+      baselineReads += 1;
+      if (baselineReads === 1) return jsonResponse(candidateView());
+      if (baselineReads === 2) return jsonResponse({ state: "none", claimBindings: [] });
+      return jsonResponse(candidateB);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const refreshProject = vi.fn(async () => project());
+    render(<BaselineConfirmation project={project()} sessionAvailable onProjectRefresh={refreshProject} onDirtyChange={() => undefined} />);
+    await screen.findByText("candidate_project_atlas");
+    for (const checkbox of screen.getAllByRole("checkbox")) fireEvent.click(checkbox);
+    fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Preserve identity, not authorization." } });
+    fireEvent.click(screen.getByRole("button", { name: "确认并激活 Approve baseline" }));
+    fireEvent.click(await screen.findByRole("button", { name: "刷新 Baseline Refresh" }));
+    expect(await screen.findByText("尚无 Baseline candidate")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "刷新 Baseline Refresh" }));
+    expect(await screen.findByText("candidate_project_atlas_b")).toBeInTheDocument();
+    expect(screen.getByLabelText("确认 Claim claim_demand")).not.toBeChecked();
+    expect(screen.getByLabelText(/我理解激活工作假设不等于提高证据强度/)).not.toBeChecked();
+    expect(screen.getByLabelText("审核人 Reviewer")).toHaveValue("owner");
+    expect(screen.getByLabelText("审核理由 Reason")).toHaveValue("Preserve identity, not authorization.");
+    fireEvent.click(screen.getByRole("button", { name: "确认并激活 Approve baseline" }));
+    expect(fetcher.mock.calls.filter(([input]) => String(input).endsWith("/approve-initial"))).toHaveLength(1);
+    expect(refreshProject).toHaveBeenCalledTimes(2);
+  });
+
   it("shows the failing side when either half of a paired refresh fails", async () => {
     addSession();
     let reads = 0;
