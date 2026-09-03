@@ -103,8 +103,8 @@ describe("CandidateReviewForm", () => {
     fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Verified." } });
     fireEvent.click(screen.getByRole("button", { name: "接受 Accept" }));
     expect(screen.getByRole("form")).toHaveAttribute("aria-busy", "true");
-    expect(screen.getByRole("status")).toHaveTextContent("正在提交审核 Submitting review");
-    expect(screen.getByRole("button", { name: "正在提交审核 Submitting review" })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("正在提交审核… Submitting review…");
+    expect(screen.getByRole("button", { name: "正在提交审核… Submitting review…" })).toBeDisabled();
     await act(async () => pending.resolve());
   });
 
@@ -112,8 +112,8 @@ describe("CandidateReviewForm", () => {
     const pending = deferred<void>();
     render(<CandidateReviewForm candidate={candidateDetailFixture({ status: "accepted" })} sessionAvailable onReview={vi.fn()} onPromote={() => pending.promise} onRefresh={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "晋升事实 Promote Fact" }));
-    expect(screen.getByRole("status")).toHaveTextContent("正在晋升事实 Promoting Fact");
-    expect(screen.getByRole("button", { name: "正在晋升事实 Promoting Fact" })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("正在晋升事实… Promoting Fact…");
+    expect(screen.getByRole("button", { name: "正在晋升事实… Promoting Fact…" })).toBeDisabled();
     await act(async () => pending.resolve());
   });
 

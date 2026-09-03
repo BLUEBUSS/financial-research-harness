@@ -78,6 +78,12 @@ describe("review console static shell contract", () => {
     expect(appCss).toMatch(/\.bounded-copy\s*\{[^}]*min-width:\s*0[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word/);
   });
 
+  it("lets the browser skip off-screen candidate row paint without virtualizing semantics", () => {
+    const row = cssBlockAfter(".candidate-row");
+    expect(row).toContain("content-visibility: auto");
+    expect(row).toMatch(/contain-intrinsic-size:\s*auto\s+[0-9.]+rem/);
+  });
+
   it("bundles a real italic Newsreader face and disables synthetic styles", () => {
     expect(mainSource).toContain('@fontsource/newsreader/latin-400-italic.css');
     expect(appCss).toContain("font-synthesis: none");

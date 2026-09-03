@@ -126,7 +126,7 @@ export function CandidateReviewForm({
   const mutationsDisabled = !sessionAvailable || recoveryLocked || mutationLocked || busy;
   const reviewable = candidate.status === "pending_review" || candidate.status === "deferred";
   const promotable = (candidate.status === "accepted" || candidate.status === "modified") && !candidate.promotedFactId;
-  const progressText = busyAction === "promote" ? "正在晋升事实 Promoting Fact" : "正在提交审核 Submitting review";
+  const progressText = busyAction === "promote" ? "正在晋升事实… Promoting Fact…" : "正在提交审核… Submitting review…";
 
   const begin = (action: ReviewAction | "modify" | "promote") => {
     if (busyRef.current || mutationsDisabled) return false;

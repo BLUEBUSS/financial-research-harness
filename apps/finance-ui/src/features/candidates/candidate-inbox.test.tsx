@@ -342,6 +342,50 @@ describe("CandidateInbox", () => {
     expect(afterSubmit.defaultPrevented).toBe(false);
   });
 
+  it("keeps dirty selection and focus stable for same-row, boundary and cancelled keyboard moves", async () => {
+    window.location.hash = "#review?candidate=candidate_revenue";
+    const other = candidateFixture({ id: "candidate_other", predicate: "Gross profit" });
+    getCandidates.mockResolvedValueOnce({ items: [candidateFixture(), other] });
+    getCandidate.mockImplementation(async (id) => id === "candidate_other"
+      ? candidateDetailFixture({ id, predicate: "Gross profit" })
+      : candidateDetailFixture());
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    await screen.findByRole("heading", { name: "Revenue" });
+    const first = screen.getByRole("option", { name: /Revenue/ });
+    const second = screen.getByRole("option", { name: /Gross profit/ });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Unsaved" } });
+
+    fireEvent.click(first);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(first).toHaveFocus();
+    expect(first).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(first, { key: "ArrowUp" });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(first).toHaveFocus();
+
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    await waitFor(() => expect(first).toHaveFocus());
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(first).toHaveAttribute("aria-selected", "true");
+    expect(second).toHaveAttribute("aria-selected", "false");
+    const unload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(unload);
+    expect(unload.defaultPrevented).toBe(true);
+
+    vi.mocked(confirm).mockReturnValue(true);
+    fireEvent.keyDown(first, { key: "End" });
+    await screen.findByRole("heading", { name: "Gross profit" });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Second unsaved" } });
+    vi.mocked(confirm).mockReturnValue(false);
+    const callsBeforeBoundary = confirm.mock.calls.length;
+    fireEvent.keyDown(second, { key: "ArrowDown" });
+    expect(confirm).toHaveBeenCalledTimes(callsBeforeBoundary);
+    expect(second).toHaveFocus();
+    expect(second).toHaveAttribute("aria-selected", "true");
+  });
+
   it("loads a selected detail, marks aria-selected and publishes it to the persistent rail", async () => {
     const onEvidenceChange = vi.fn();
     render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={onEvidenceChange} onProjectRefresh={vi.fn()} />);

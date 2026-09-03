@@ -397,21 +397,35 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   const items = visiblePage?.items ?? [];
   const selectedIsVisible = selectedId !== undefined && items.some((candidate) => candidate.id === selectedId);
   const itemIndex = useMemo(() => new Map(items.map((candidate, index) => [candidate.id, index])), [items]);
-  const selectCandidate = (candidateId: string) => {
-    if (!confirmDiscard()) return;
+  const focusCandidate = (candidateId: string | undefined) => {
+    if (candidateId) document.querySelector<HTMLElement>(`[data-candidate-id="${candidateId}"]`)?.focus();
+  };
+  const selectCandidate = (candidateId: string): boolean => {
+    const currentId = selectedIdRef.current;
+    if (candidateId === currentId) {
+      focusCandidate(currentId);
+      return true;
+    }
+    if (!confirmDiscard()) {
+      focusCandidate(currentId);
+      return false;
+    }
     invalidateLoadMore();
     detailGeneration.current += 1;
     selectedIdRef.current = candidateId;
     writeReviewLocation(filterId, candidateId);
     currentReviewHash.current = window.location.hash;
     setSelectedId(candidateId);
+    focusCandidate(candidateId);
+    return true;
   };
-  const selectByIndex = (index: number) => {
-    const boundedIndex = Math.max(0, Math.min(index, items.length - 1));
-    const candidate = items[boundedIndex];
-    if (!candidate) return;
-    selectCandidate(candidate.id);
-    queueMicrotask(() => document.querySelector<HTMLElement>(`[data-candidate-id="${candidate.id}"]`)?.focus());
+  const selectByIndex = (index: number): boolean => {
+    if (index < 0 || index >= items.length) {
+      focusCandidate(selectedIdRef.current);
+      return false;
+    }
+    const candidate = items[index];
+    return candidate ? selectCandidate(candidate.id) : false;
   };
 
   const loadMore = async () => {
