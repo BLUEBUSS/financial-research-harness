@@ -17,7 +17,7 @@ const NAVIGATION: ReadonlyArray<{ id: RouteId; mark: string; label: string; engl
 ];
 
 function routeFromHash(): RouteId {
-  const value = window.location.hash.slice(1);
+  const value = window.location.hash.slice(1).split("?", 1)[0];
   return value === "review" || value === "baseline" ? value : "overview";
 }
 

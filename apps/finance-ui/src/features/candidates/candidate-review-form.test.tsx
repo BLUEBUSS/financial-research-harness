@@ -43,7 +43,7 @@ describe("CandidateReviewForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "提交修改 Submit modification" }));
     await waitFor(() => expect(onReview).toHaveBeenLastCalledWith(expect.objectContaining({
       action: "modify",
-      replacement: expect.objectContaining({ predicate: "Quarterly revenue", value: "26044000000" })
+      replacement: { predicate: "Quarterly revenue" }
     })));
 
     fireEvent.click(screen.getByText("高级 JSON Advanced JSON"));
@@ -51,6 +51,48 @@ describe("CandidateReviewForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "提交修改 Submit modification" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Replacement JSON 仅允许结构化事实字段");
     expect(onReview).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects structured and advanced no-op modifications without calling the API", async () => {
+    const onReview = vi.fn(async (_request: CandidateReviewRequest) => undefined);
+    render(<CandidateReviewForm candidate={candidateDetailFixture()} sessionAvailable onReview={onReview} onPromote={vi.fn()} onRefresh={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "No semantic change." } });
+    fireEvent.click(screen.getByRole("button", { name: "修改 Modify" }));
+    fireEvent.click(screen.getByRole("button", { name: "提交修改 Submit modification" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("修改内容必须产生语义变化");
+    expect(screen.getByLabelText("谓词 Predicate")).toHaveAttribute("aria-invalid", "true");
+    expect(onReview).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText("高级 JSON Advanced JSON"));
+    fireEvent.change(screen.getByLabelText("Replacement JSON"), { target: { value: '{"predicate":"Revenue"}' } });
+    fireEvent.click(screen.getByRole("button", { name: "提交修改 Submit modification" }));
+    expect(screen.getByLabelText("Replacement JSON")).toHaveAttribute("aria-invalid", "true");
+    expect(onReview).not.toHaveBeenCalled();
+  });
+
+  it("marks reviewer and reason errors independently and focuses the first invalid field", () => {
+    render(<CandidateReviewForm candidate={candidateDetailFixture()} sessionAvailable onReview={vi.fn()} onPromote={vi.fn()} onRefresh={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "接受 Accept" }));
+    const reviewer = screen.getByLabelText("审核人 Reviewer");
+    const reason = screen.getByLabelText("审核理由 Reason");
+    expect(reviewer).toHaveAttribute("aria-invalid", "true");
+    expect(reason).toHaveAttribute("aria-invalid", "true");
+    expect(reviewer).toHaveAttribute("aria-describedby", "reviewer-error");
+    expect(reason).toHaveAttribute("aria-describedby", "reason-error");
+    expect(document.activeElement).toBe(reviewer);
+  });
+
+  it("announces mutation progress and exposes busy state without leaking input", async () => {
+    const pending = deferred<void>();
+    render(<CandidateReviewForm candidate={candidateDetailFixture()} sessionAvailable onReview={() => pending.promise} onPromote={vi.fn()} onRefresh={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Verified." } });
+    fireEvent.click(screen.getByRole("button", { name: "接受 Accept" }));
+    expect(screen.getByRole("form")).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("status")).toHaveTextContent("正在提交审核 Submitting review");
+    expect(screen.getByRole("button", { name: "正在提交 Submitting" })).toBeDisabled();
+    await act(async () => pending.resolve());
   });
 
   it.each([

@@ -178,7 +178,11 @@ export const CandidateSummarySchema = z.object({
 export const CandidatePageSchema = z.object({
   items: z.array(CandidateSummarySchema).max(100),
   nextCursor: candidateCursor.optional()
-}).strict();
+}).strict().superRefine((page, context) => {
+  if (new Set(page.items.map((item) => item.id)).size !== page.items.length) {
+    context.addIssue({ code: "custom", path: ["items"], message: "candidate IDs must be unique within a page" });
+  }
+});
 
 const TextLocatorSchema = z.object({
   sourceHash: sha256,
@@ -288,7 +292,7 @@ const FactSummarySchema = z.object({
   id: safeId,
   subjectEntityId: safeId,
   predicate: boundedText,
-  value: z.unknown(),
+  value: z.string().max(2_000),
   unit: boundedText.optional(),
   period: boundedText.optional(),
   sourceDocumentId: safeId,
@@ -376,7 +380,11 @@ export async function getCandidates(filterInput: unknown = {}, signal?: AbortSig
   if (filter.promoted !== undefined) query.set("promoted", String(filter.promoted));
   query.set("limit", String(filter.limit));
   if (filter.cursor !== undefined) query.set("cursor", filter.cursor);
-  return requestJson(`/api/candidates?${query.toString()}`, CandidatePageSchema, getInit(signal));
+  const page = await requestJson(`/api/candidates?${query.toString()}`, CandidatePageSchema, getInit(signal));
+  if (filter.cursor !== undefined && page.nextCursor === filter.cursor) {
+    throw new ResearchApiError("invalid-response", "INVALID_RESPONSE");
+  }
+  return page;
 }
 
 export async function getCandidate(idInput: string, signal?: AbortSignal): Promise<CandidateDetail> {

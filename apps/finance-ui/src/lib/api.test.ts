@@ -248,6 +248,14 @@ describe("review console API client", () => {
     await expect(getCandidate("candidate_revenue")).rejects.toMatchObject({ kind: "invalid-response", code: "INVALID_RESPONSE" });
   });
 
+  it("rejects duplicate page IDs and a non-advancing opaque cursor", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ items: [candidateFixture(), candidateFixture()] })));
+    await expect(getCandidates({ limit: 50 })).rejects.toMatchObject({ kind: "invalid-response", code: "INVALID_RESPONSE" });
+
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ items: [candidateFixture()], nextCursor: "cursor_1" })));
+    await expect(getCandidates({ limit: 50, cursor: "cursor_1" })).rejects.toMatchObject({ kind: "invalid-response", code: "INVALID_RESPONSE" });
+  });
+
   it.each([
     ["accept", undefined],
     ["reject", undefined],
@@ -314,6 +322,26 @@ describe("review console API client", () => {
     await expect(promoteCandidate("candidate_revenue", { expectedVersion: 1, expectedHash: HASH_A })).resolves.toEqual(response);
     const [, init] = fetcher.mock.calls[0]!;
     expect(new Headers(init?.headers).get("X-Research-Session")).toBe(token);
+  });
+
+  it("rejects non-string or unbounded promoted Fact values", async () => {
+    const meta = document.createElement("meta");
+    meta.name = "research-session";
+    meta.content = "d".repeat(64);
+    document.head.append(meta);
+    const base = {
+      id: "fact_revenue",
+      subjectEntityId: "entity_atlas",
+      predicate: "Revenue",
+      sourceDocumentId: "source_atlas_q1",
+      pointer: "extracted/documents/source_atlas_q1/facts.jsonl"
+    };
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ ...base, value: { raw: "26044000000" } }))
+      .mockResolvedValueOnce(jsonResponse({ ...base, value: "x".repeat(2_001) }));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(promoteCandidate("candidate_revenue", { expectedVersion: 1, expectedHash: HASH_A })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(promoteCandidate("candidate_revenue", { expectedVersion: 1, expectedHash: HASH_A })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
   });
 
   it("fails before mutation when the session is absent and rejects unsafe replacement keys", async () => {

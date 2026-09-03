@@ -67,6 +67,13 @@ describe("review console static shell contract", () => {
     expect(Number(actionTarget?.[1])).toBeGreaterThanOrEqual(2.75);
   });
 
+  it("folds the outer Evidence Rail below the workbench before 1366px while preserving 1440px", () => {
+    const compactDesktop = cssBlockAfter("@media (max-width: 1366px)");
+    expect(compactDesktop).toMatch(/\.workspace-grid\s*\{[^}]*grid-template-columns:\s*var\(--nav-width\) minmax\(0, 1fr\)/);
+    expect(compactDesktop).toMatch(/\.evidence-rail\s*\{[^}]*grid-column:\s*2/);
+    expect(appCss.indexOf("@media (max-width: 1366px)")).toBeGreaterThan(appCss.indexOf(".workspace-grid"));
+  });
+
   it("protects bounded dynamic copy from continuous-string overflow", () => {
     expect(appCss).toMatch(/\.bounded-copy\s*\{[^}]*min-width:\s*0[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word/);
   });

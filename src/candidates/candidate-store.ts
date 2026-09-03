@@ -363,8 +363,13 @@ export class CandidateStore {
       if (action === "modify") {
         const replacement = input.replacement;
         if (!replacement || Object.keys(replacement).length === 0) throw new Error("modify requires explicit replacement fields");
-        const allowed = new Set(["subjectEntityId", "predicate", "value", "unit", "period", "excerpt"]);
+        const allowedFields = ["subjectEntityId", "predicate", "value", "unit", "period", "excerpt"] as const;
+        const allowed = new Set<string>(allowedFields);
         if (Object.keys(replacement).some((key) => !allowed.has(key))) throw new Error("candidate provenance and locator are immutable");
+        const currentFields = current as unknown as Record<string, unknown>;
+        if (!allowedFields.some((key) => Object.prototype.hasOwnProperty.call(replacement, key) && replacement[key] !== currentFields[key])) {
+          throw new Error("modify replacement must change candidate semantics; no-op rejected");
+        }
         next = FactCandidateSchema.parse({ ...current, ...replacement, status: "modified", version: current.version + 1 });
       } else {
         next = FactCandidateSchema.parse({ ...current, status: nextStatus });

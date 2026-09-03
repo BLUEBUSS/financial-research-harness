@@ -3,6 +3,7 @@ import { createEvent, fireEvent, render, screen, waitFor, within } from "@testin
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./app";
+import { candidateDetailFixture, candidateFixture } from "./test/fixtures";
 
 function projectPayload() {
   return {
@@ -209,6 +210,47 @@ describe("analyst ledger shell", () => {
     fireEvent.click(screen.getByRole("link", { name: /候选审核/ }));
     fireEvent.click(await screen.findByRole("option", { name: /Revenue/ }));
     expect(await within(screen.getByRole("complementary", { name: "证据轨 Evidence Rail" })).findByText("Atlas Form 10-Q")).toBeInTheDocument();
+  });
+
+  it("refreshes the App overview after a successful POST even when Review unmounts", async () => {
+    const meta = document.createElement("meta");
+    meta.name = "research-session";
+    meta.content = "c".repeat(64);
+    document.head.append(meta);
+    const pendingReview = deferred<Response>();
+    let projectReads = 0;
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/project") {
+        projectReads += 1;
+        return jsonResponse(projectPayload());
+      }
+      if (url.startsWith("/api/candidates?")) return jsonResponse({ items: [candidateFixture()] });
+      if (url === "/api/candidates/candidate_revenue") return jsonResponse(candidateDetailFixture());
+      if (url.endsWith("/review") && init?.method === "POST") return pendingReview.promise;
+      return jsonResponse({ error: { code: "NOT_FOUND", message: "Not found." } }, 404);
+    }));
+    render(<App />);
+    await screen.findByText("Atlas Systems Research");
+    fireEvent.click(screen.getByRole("link", { name: /候选审核/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /Revenue/ }));
+    await screen.findByRole("heading", { name: "Revenue" });
+    fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Verified." } });
+    fireEvent.click(screen.getByRole("button", { name: "接受 Accept" }));
+    fireEvent.click(screen.getByRole("link", { name: /项目总览/ }));
+    await screen.findByRole("heading", { name: "研究概览 Overview" });
+    expect(window.location.hash).toBe("#overview");
+    await act(async () => pendingReview.resolve(jsonResponse({
+      id: "candidate_revenue",
+      status: "accepted",
+      version: 1,
+      currentHash: "a".repeat(64),
+      auditId: "review_1"
+    })));
+    await waitFor(() => expect(projectReads).toBeGreaterThanOrEqual(2));
+    expect(consoleError.mock.calls.flat().join(" ")).not.toMatch(/unmounted|state update/i);
   });
 
   it("leaves modified, non-primary and non-self navigation clicks to the browser", async () => {

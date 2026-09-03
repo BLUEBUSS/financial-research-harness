@@ -491,6 +491,28 @@ describe("loopback local Research API", { timeout: 30_000 }, () => {
     expect((await fixture.store.reviews(fixture.candidate.id))).toHaveLength(1);
   });
 
+  it("returns bounded 422 for a no-op modify without changing candidate state", async () => {
+    const fixture = await createFixture();
+    const handle = await start(fixture);
+    const result = await call(handle, {
+      method: "POST",
+      path: `/api/candidates/${fixture.candidate.id}/review`,
+      headers: mutationHeaders(handle),
+      body: JSON.stringify({
+        action: "modify",
+        reviewer: "owner",
+        reason: "No semantic change.",
+        expectedVersion: fixture.candidate.version,
+        expectedHash: fixture.store.hash(fixture.candidate),
+        replacement: { value: fixture.candidate.value }
+      })
+    });
+    expect(result.status).toBe(422);
+    expect(result.json).toMatchObject({ error: { code: "DOMAIN_REJECTED" } });
+    expect(await fixture.store.read(fixture.candidate.id)).toEqual(fixture.candidate);
+    expect(await fixture.store.reviews(fixture.candidate.id)).toHaveLength(0);
+  });
+
   it("promotes only the reviewed expected candidate through strict source metadata and returns a bounded Fact pointer", async () => {
     const fixture = await createFixture();
     const reviewed = await fixture.store.review(fixture.candidate.id, {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getCandidate,
   getCandidates,
+  CandidatePageSchema,
   promoteCandidate,
   ResearchApiError,
   reviewCandidate,
@@ -38,6 +39,31 @@ const FILTERS: readonly FilterDefinition[] = [
   { id: "deferred", label: "已暂缓", english: "Deferred", query: { status: "deferred", promoted: false } },
   { id: "promoted", label: "已晋升", english: "Promoted", query: { promoted: true } }
 ];
+const SAFE_CANDIDATE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function reviewLocationFromHash(): { filterId: string; candidateId?: string; canonical: string } {
+  const [route, rawQuery = ""] = window.location.hash.slice(1).split("?", 2);
+  if (route !== "review") return { filterId: "all", canonical: "#review" };
+  const params = new URLSearchParams(rawQuery);
+  const requestedFilter = params.get("filter") ?? "all";
+  const filterId = FILTERS.some((item) => item.id === requestedFilter) ? requestedFilter : "all";
+  const requestedCandidate = params.get("candidate") ?? "";
+  const candidateId = SAFE_CANDIDATE_ID.test(requestedCandidate) ? requestedCandidate : undefined;
+  const canonicalParams = new URLSearchParams();
+  if (filterId !== "all") canonicalParams.set("filter", filterId);
+  if (candidateId) canonicalParams.set("candidate", candidateId);
+  const query = canonicalParams.toString();
+  return { filterId, ...(candidateId ? { candidateId } : {}), canonical: query ? `#review?${query}` : "#review" };
+}
+
+function writeReviewLocation(filterId: string, candidateId?: string): void {
+  const params = new URLSearchParams();
+  if (filterId !== "all") params.set("filter", filterId);
+  if (candidateId) params.set("candidate", candidateId);
+  const query = params.toString();
+  const next = query ? `#review?${query}` : "#review";
+  if (window.location.hash !== next) window.location.hash = next;
+}
 
 type ListState =
   | { kind: "loading" }
@@ -61,27 +87,30 @@ function isAbort(error: unknown): boolean {
 function CandidateRow({
   candidate,
   selected,
+  tabbable,
   onSelect,
   onNavigate
 }: {
   candidate: CandidateSummary;
   selected: boolean;
+  tabbable: boolean;
   onSelect: () => void;
-  onNavigate: (direction: -1 | 1) => void;
+  onNavigate: (target: -1 | 1 | "first" | "last") => void;
 }) {
   return (
     <button
       type="button"
       role="option"
       aria-selected={selected}
+      tabIndex={tabbable ? 0 : -1}
       aria-label={`${candidate.predicate}, ${candidate.value}, ${candidate.riskTier} risk, ${candidate.status}`}
       className={`candidate-row ${selected ? "is-selected" : ""}`}
       data-candidate-id={candidate.id}
       onClick={onSelect}
       onKeyDown={(event) => {
-        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
         event.preventDefault();
-        onNavigate(event.key === "ArrowDown" ? 1 : -1);
+        onNavigate(event.key === "Home" ? "first" : event.key === "End" ? "last" : event.key === "ArrowDown" ? 1 : -1);
       }}
     >
       <span className="candidate-row-lead">
@@ -117,10 +146,10 @@ function ListFailure({ error, retry }: { error: ResearchApiError; retry: () => v
 }
 
 export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, onProjectRefresh }: CandidateInboxProps) {
-  const [filterId, setFilterId] = useState("all");
+  const [filterId, setFilterId] = useState(() => reviewLocationFromHash().filterId);
   const filter = FILTERS.find((item) => item.id === filterId) ?? FILTERS[0]!;
   const [listState, setListState] = useState<ListState>({ kind: "loading" });
-  const [selectedId, setSelectedId] = useState<string>();
+  const [selectedId, setSelectedId] = useState<string | undefined>(() => reviewLocationFromHash().candidateId);
   const [detailState, setDetailState] = useState<DetailState>({ kind: "empty" });
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -143,6 +172,10 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
 
   useEffect(() => {
     mounted.current = true;
+    const initialLocation = reviewLocationFromHash();
+    if (window.location.hash.startsWith("#review") && window.location.hash !== initialLocation.canonical) {
+      window.history.replaceState(null, "", initialLocation.canonical);
+    }
     return () => {
       mounted.current = false;
       loadMoreGeneration.current += 1;
@@ -151,13 +184,31 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   }, []);
 
   useEffect(() => {
+    const restoreLocation = () => {
+      if (window.location.hash.slice(1).split("?", 1)[0] !== "review") return;
+      const location = reviewLocationFromHash();
+      if (window.location.hash !== location.canonical) window.history.replaceState(null, "", location.canonical);
+      if (location.filterId === activeFilter.current && location.candidateId === selectedIdRef.current) return;
+      listGeneration.current += 1;
+      invalidateLoadMore();
+      setFilterId(location.filterId);
+      setSelectedId(location.candidateId);
+      if (!location.candidateId) {
+        setDetailState({ kind: "empty" });
+        onEvidenceChange(undefined);
+      }
+    };
+    window.addEventListener("hashchange", restoreLocation);
+    return () => window.removeEventListener("hashchange", restoreLocation);
+  }, [invalidateLoadMore, onEvidenceChange]);
+
+  useEffect(() => {
     selectedIdRef.current = selectedId;
   }, [selectedId]);
 
   useEffect(() => {
     activeFilter.current = filterId;
     invalidateLoadMore();
-    setSelectedId(undefined);
     setDetailState({ kind: "empty" });
     setListState({ kind: "loading" });
     onEvidenceChange(undefined);
@@ -212,7 +263,6 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
         }
         setDetailState({ kind: "ready", candidate });
         onEvidenceChange(candidate);
-        queueMicrotask(() => document.getElementById("candidate-detail-title")?.focus({ preventScroll: true }));
       },
       (error: unknown) => {
         if (controller.signal.aborted || isAbort(error) || !mounted.current || selectedIdRef.current !== requestedId) return;
@@ -231,10 +281,10 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
     setRefreshVersion((value) => value + 1);
   }, [invalidateLoadMore]);
   const mutationCommitted = useCallback(() => {
+    onProjectRefresh();
     if (!mounted.current) return;
     listGeneration.current += 1;
     invalidateLoadMore();
-    onProjectRefresh();
     setRefreshVersion((value) => value + 1);
   }, [invalidateLoadMore, onProjectRefresh]);
   const runCandidateMutation = useCallback(async <T,>(candidateId: string, operation: () => Promise<T>): Promise<T> => {
@@ -261,9 +311,11 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
 
   const visiblePage = listState.kind === "ready" ? listState.page : listState.kind === "error" ? listState.page : undefined;
   const items = visiblePage?.items ?? [];
+  const selectedIsVisible = selectedId !== undefined && items.some((candidate) => candidate.id === selectedId);
   const itemIndex = useMemo(() => new Map(items.map((candidate, index) => [candidate.id, index])), [items]);
   const selectCandidate = (candidateId: string) => {
     invalidateLoadMore();
+    writeReviewLocation(filterId, candidateId);
     setSelectedId(candidateId);
   };
   const selectByIndex = (index: number) => {
@@ -286,6 +338,11 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
     setLoadingMore(true);
     try {
       const page = await getCandidates({ ...filter.query, limit: 50, cursor: requestedCursor }, controller.signal);
+      const verifiedPage = CandidatePageSchema.safeParse(page);
+      const existingIds = new Set(listState.page.items.map((candidate) => candidate.id));
+      if (!verifiedPage.success || page.nextCursor === requestedCursor || page.items.some((candidate) => existingIds.has(candidate.id))) {
+        throw new ResearchApiError("invalid-response", "INVALID_RESPONSE");
+      }
       if (!controller.signal.aborted && mounted.current && activeFilter.current === requestedFilter
         && listGeneration.current === requestedListGeneration && loadMoreGeneration.current === requestedLoadMoreGeneration) {
         setListState((current) => {
@@ -322,6 +379,8 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
             onClick={() => {
               listGeneration.current += 1;
               invalidateLoadMore();
+              writeReviewLocation(item.id);
+              setSelectedId(undefined);
               setFilterId(item.id);
             }}
           >{item.label} <small>{item.english}</small></button>
@@ -335,13 +394,14 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
           {listState.kind === "ready" && items.length === 0 ? <div className="inbox-empty">当前筛选没有候选 No candidates</div> : null}
           {visiblePage && items.length > 0 ? (
             <div className="candidate-list" role="listbox" aria-label="事实候选 Fact candidates">
-              {items.map((candidate) => (
+              {items.map((candidate, index) => (
                 <CandidateRow
                   key={candidate.id}
                   candidate={candidate}
                   selected={candidate.id === selectedId}
+                  tabbable={candidate.id === selectedId || (!selectedIsVisible && index === 0)}
                   onSelect={() => selectCandidate(candidate.id)}
-                  onNavigate={(direction) => selectByIndex((itemIndex.get(candidate.id) ?? 0) + direction)}
+                  onNavigate={(target) => selectByIndex(target === "first" ? 0 : target === "last" ? items.length - 1 : (itemIndex.get(candidate.id) ?? 0) + target)}
                 />
               ))}
             </div>

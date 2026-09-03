@@ -1096,6 +1096,18 @@ main {
   line-height: 1.4;
 }
 
+.candidate-review-form [aria-invalid="true"] {
+  border-color: var(--red-500);
+  box-shadow: inset 2px 0 rgba(197, 102, 86, 0.7);
+}
+
+.field-error {
+  color: #eea89b;
+  font-family: var(--font-body);
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+
 .excerpt-field {
   grid-column: 1 / -1;
 }
@@ -1162,6 +1174,13 @@ main {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+}
+
+.mutation-progress {
+  margin: 0.7rem 0 0;
+  color: var(--amber-300);
   font-family: var(--font-mono);
   font-size: 0.6875rem;
 }
@@ -1292,6 +1311,23 @@ main {
 @keyframes loading-scan {
   from { background-position: 100% 0; }
   to { background-position: -100% 0; }
+}
+
+@media (max-width: 1366px) {
+  .status-band {
+    grid-template-columns: var(--nav-width) minmax(0, 1fr) 14rem;
+  }
+
+  .workspace-grid {
+    grid-template-columns: var(--nav-width) minmax(0, 1fr);
+  }
+
+  .evidence-rail {
+    min-height: 15rem;
+    grid-column: 2;
+    border-top: 1px solid var(--ledger-line-strong);
+    border-left: 0;
+  }
 }
 
 @media (max-width: 1180px) {

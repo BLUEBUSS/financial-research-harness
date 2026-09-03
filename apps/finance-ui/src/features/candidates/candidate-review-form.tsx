@@ -8,6 +8,11 @@ import {
 } from "../../lib/api";
 
 type ReviewAction = Exclude<CandidateReviewRequest["action"], "modify">;
+type EditableField = "subjectEntityId" | "predicate" | "value" | "unit" | "period" | "excerpt";
+type ValidationField = "reviewer" | "reason" | "replacement" | "advancedReplacement";
+type FieldErrors = Partial<Record<ValidationField, string>>;
+
+const EDITABLE_FIELDS: readonly EditableField[] = ["subjectEntityId", "predicate", "value", "unit", "period", "excerpt"];
 
 interface CandidateReviewFormProps {
   candidate: CandidateDetail;
@@ -33,19 +38,36 @@ function mutationMessage(error: unknown): { text: string; refresh: boolean; reco
   return { text: "本地接口未完成操作 Mutation failed", refresh: false, recovery: false };
 }
 
-function structuredReplacement(form: HTMLFormElement): CandidateReplacement | undefined {
+function semanticDiff(candidate: CandidateDetail, replacement: CandidateReplacement): CandidateReplacement | undefined {
+  const candidateFields = candidate as CandidateDetail & Record<EditableField, string | undefined>;
+  const changed = Object.fromEntries(
+    Object.entries(replacement).filter(([key, value]) => candidateFields[key as EditableField] !== value)
+  );
+  const parsed = CandidateReplacementSchema.safeParse(changed);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function structuredReplacement(form: HTMLFormElement, candidate: CandidateDetail): {
+  replacement?: CandidateReplacement;
+  field?: "replacement" | "advancedReplacement";
+  message?: string;
+} {
   const data = new FormData(form);
   const advanced = String(data.get("advancedReplacement") ?? "").trim();
   if (advanced) {
     try {
       const parsed = CandidateReplacementSchema.safeParse(JSON.parse(advanced));
-      return parsed.success ? parsed.data : undefined;
+      if (!parsed.success) return { field: "advancedReplacement", message: "Replacement JSON 仅允许结构化事实字段" };
+      const replacement = semanticDiff(candidate, parsed.data);
+      return replacement
+        ? { replacement }
+        : { field: "advancedReplacement", message: "修改内容必须产生语义变化" };
     } catch {
-      return undefined;
+      return { field: "advancedReplacement", message: "Replacement JSON 仅允许结构化事实字段" };
     }
   }
   const optional = (name: string) => String(data.get(name) ?? "").trim() || undefined;
-  const value = {
+  const value: Record<EditableField, string | undefined> = {
     subjectEntityId: optional("subjectEntityId"),
     predicate: optional("predicate"),
     value: optional("value"),
@@ -53,8 +75,13 @@ function structuredReplacement(form: HTMLFormElement): CandidateReplacement | un
     period: optional("period"),
     excerpt: optional("excerpt")
   };
+  if (EDITABLE_FIELDS.some((field) => candidate[field] !== undefined && value[field] === undefined)) {
+    return { field: "replacement", message: "当前协议不支持清空已有字段" };
+  }
   const parsed = CandidateReplacementSchema.safeParse(Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)));
-  return parsed.success ? parsed.data : undefined;
+  if (!parsed.success) return { field: "replacement", message: "结构化修改字段无效" };
+  const replacement = semanticDiff(candidate, parsed.data);
+  return replacement ? { replacement } : { field: "replacement", message: "修改内容必须产生语义变化" };
 }
 
 export function CandidateReviewForm({
@@ -69,10 +96,16 @@ export function CandidateReviewForm({
 }: CandidateReviewFormProps) {
   const [modifyOpen, setModifyOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<ReviewAction | "modify" | "promote">();
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [notice, setNotice] = useState<{ text: string; kind: "error" | "success"; refresh?: boolean }>();
   const mounted = useRef(true);
   const busyRef = useRef(false);
   const formRef = useRef<HTMLFormElement>(null);
+  const reviewerRef = useRef<HTMLInputElement>(null);
+  const reasonRef = useRef<HTMLTextAreaElement>(null);
+  const predicateRef = useRef<HTMLInputElement>(null);
+  const advancedRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -82,16 +115,20 @@ export function CandidateReviewForm({
   const reviewable = candidate.status === "pending_review" || candidate.status === "deferred";
   const promotable = (candidate.status === "accepted" || candidate.status === "modified") && !candidate.promotedFactId;
 
-  const begin = () => {
+  const begin = (action: ReviewAction | "modify" | "promote") => {
     if (busyRef.current || mutationsDisabled) return false;
     busyRef.current = true;
     setBusy(true);
+    setBusyAction(action);
     setNotice(undefined);
     return true;
   };
   const finish = () => {
     busyRef.current = false;
-    if (mounted.current) setBusy(false);
+    if (mounted.current) {
+      setBusy(false);
+      setBusyAction(undefined);
+    }
   };
   const common = () => {
     const form = formRef.current;
@@ -99,28 +136,38 @@ export function CandidateReviewForm({
     const data = new FormData(form);
     const reviewer = String(data.get("reviewer") ?? "").trim();
     const reason = String(data.get("reason") ?? "").trim();
-    if (!reviewer || reviewer.length > 128 || !reason || reason.length > 2_000) {
+    const errors: FieldErrors = {};
+    if (!reviewer || reviewer.length > 128) errors.reviewer = "审核人必填且不得超过 128 字符";
+    if (!reason || reason.length > 2_000) errors.reason = "审核理由必填且不得超过 2000 字符";
+    if (errors.reviewer || errors.reason) {
+      setFieldErrors(errors);
       setNotice({ kind: "error", text: "请填写审核人和理由，且不得超过字段上限" });
+      (errors.reviewer ? reviewerRef.current : reasonRef.current)?.focus();
       return undefined;
     }
+    setFieldErrors({});
     return { reviewer, reason, expectedVersion: candidate.version, expectedHash: candidate.currentHash };
   };
 
   const submitReview = async (action: ReviewAction | "modify") => {
     const base = common();
-    if (!base || !begin()) return;
+    if (!base) return;
     let request: CandidateReviewRequest;
     if (action === "modify") {
-      const replacement = formRef.current ? structuredReplacement(formRef.current) : undefined;
-      if (!replacement) {
-        finish();
-        if (mounted.current) setNotice({ kind: "error", text: "Replacement JSON 仅允许结构化事实字段，且必须包含至少一个有效字段" });
+      const result = formRef.current ? structuredReplacement(formRef.current, candidate) : { field: "replacement" as const, message: "结构化修改字段无效" };
+      if (!result.replacement) {
+        const field = result.field ?? "replacement";
+        setFieldErrors({ [field]: result.message ?? "结构化修改字段无效" });
+        setNotice({ kind: "error", text: result.message ?? "结构化修改字段无效" });
+        (field === "advancedReplacement" ? advancedRef.current : predicateRef.current)?.focus();
         return;
       }
-      request = { action, ...base, replacement };
+      setFieldErrors({});
+      request = { action, ...base, replacement: result.replacement };
     } else {
       request = { action, ...base };
     }
+    if (!begin(action)) return;
     try {
       await onReview(request);
       if (mounted.current) setNotice({ kind: "success", text: "审核已提交 Review recorded" });
@@ -134,7 +181,7 @@ export function CandidateReviewForm({
   };
 
   const submitPromotion = async () => {
-    if (!begin()) return;
+    if (!begin("promote")) return;
     try {
       await onPromote({ expectedVersion: candidate.version, expectedHash: candidate.currentHash });
       if (mounted.current) setNotice({ kind: "success", text: "事实已晋升 Fact promoted" });
@@ -148,7 +195,7 @@ export function CandidateReviewForm({
   };
 
   return (
-    <form ref={formRef} className="candidate-review-form" onSubmit={(event) => event.preventDefault()}>
+    <form ref={formRef} className="candidate-review-form" aria-label="候选审核 Candidate review" aria-busy={busy || mutationLocked} onSubmit={(event) => event.preventDefault()}>
       <fieldset disabled={busy || recoveryLocked}>
         <legend>人工审核 Human review</legend>
         {!sessionAvailable ? <p className="session-warning">缺少本地会话，审核操作已停用 Session required</p> : null}
@@ -157,43 +204,52 @@ export function CandidateReviewForm({
         {reviewable ? (
           <>
             <div className="reviewer-grid">
-              <label>审核人 Reviewer<input name="reviewer" maxLength={128} autoComplete="off" /></label>
-              <label>审核理由 Reason<textarea name="reason" required maxLength={2_000} rows={3} /></label>
+              <label>审核人 Reviewer
+                <input ref={reviewerRef} aria-label="审核人 Reviewer" name="reviewer" maxLength={128} autoComplete="off" aria-invalid={fieldErrors.reviewer ? true : undefined} aria-describedby={fieldErrors.reviewer ? "reviewer-error" : undefined} />
+                {fieldErrors.reviewer ? <small id="reviewer-error" className="field-error">{fieldErrors.reviewer}</small> : null}
+              </label>
+              <label>审核理由 Reason
+                <textarea ref={reasonRef} aria-label="审核理由 Reason" name="reason" required maxLength={2_000} rows={3} aria-invalid={fieldErrors.reason ? true : undefined} aria-describedby={fieldErrors.reason ? "reason-error" : undefined} />
+                {fieldErrors.reason ? <small id="reason-error" className="field-error">{fieldErrors.reason}</small> : null}
+              </label>
             </div>
             {modifyOpen ? (
               <div className="modify-panel">
                 <div className="modify-grid">
-                  <label>主体 Entity<input name="subjectEntityId" maxLength={128} defaultValue={candidate.subjectEntityId} /></label>
-                  <label>谓词 Predicate<input name="predicate" maxLength={2_000} defaultValue={candidate.predicate} /></label>
-                  <label>数值 Value<input name="value" maxLength={2_000} defaultValue={candidate.value} /></label>
-                  <label>单位 Unit<input name="unit" maxLength={2_000} defaultValue={candidate.unit} /></label>
-                  <label>期间 Period<input name="period" maxLength={2_000} defaultValue={candidate.period} /></label>
-                  <label className="excerpt-field">摘录 Excerpt<textarea name="excerpt" maxLength={600} rows={3} defaultValue={candidate.excerpt} /></label>
+                  <label>主体 Entity<input aria-label="主体 Entity" name="subjectEntityId" maxLength={128} defaultValue={candidate.subjectEntityId} aria-invalid={fieldErrors.replacement ? true : undefined} aria-describedby={fieldErrors.replacement ? "replacement-error" : undefined} /></label>
+                  <label>谓词 Predicate<input ref={predicateRef} aria-label="谓词 Predicate" name="predicate" maxLength={2_000} defaultValue={candidate.predicate} aria-invalid={fieldErrors.replacement ? true : undefined} aria-describedby={fieldErrors.replacement ? "replacement-error" : undefined} /></label>
+                  <label>数值 Value<input aria-label="数值 Value" name="value" maxLength={2_000} defaultValue={candidate.value} aria-invalid={fieldErrors.replacement ? true : undefined} aria-describedby={fieldErrors.replacement ? "replacement-error" : undefined} /></label>
+                  <label>单位 Unit<input aria-label="单位 Unit" name="unit" maxLength={2_000} defaultValue={candidate.unit} aria-invalid={fieldErrors.replacement ? true : undefined} aria-describedby={fieldErrors.replacement ? "replacement-error" : undefined} /></label>
+                  <label>期间 Period<input aria-label="期间 Period" name="period" maxLength={2_000} defaultValue={candidate.period} aria-invalid={fieldErrors.replacement ? true : undefined} aria-describedby={fieldErrors.replacement ? "replacement-error" : undefined} /></label>
+                  <label className="excerpt-field">摘录 Excerpt<textarea aria-label="摘录 Excerpt" name="excerpt" maxLength={600} rows={3} defaultValue={candidate.excerpt} aria-invalid={fieldErrors.replacement ? true : undefined} aria-describedby={fieldErrors.replacement ? "replacement-error" : undefined} /></label>
                 </div>
+                {fieldErrors.replacement ? <small id="replacement-error" className="field-error">{fieldErrors.replacement}</small> : null}
                 <details className="advanced-json">
                   <summary>高级 JSON Advanced JSON</summary>
                   <p>仅生成 replacement；provenance、locator 与 hash 不可编辑。</p>
-                  <label>Replacement JSON<textarea name="advancedReplacement" rows={5} maxLength={12_000} spellCheck={false} /></label>
+                  <label>Replacement JSON<textarea ref={advancedRef} aria-label="Replacement JSON" name="advancedReplacement" rows={5} maxLength={12_000} spellCheck={false} aria-invalid={fieldErrors.advancedReplacement ? true : undefined} aria-describedby={fieldErrors.advancedReplacement ? "advanced-replacement-error" : undefined} /></label>
+                  {fieldErrors.advancedReplacement ? <small id="advanced-replacement-error" className="field-error">{fieldErrors.advancedReplacement}</small> : null}
                 </details>
               </div>
             ) : null}
             <div className="review-actions">
-              <button type="button" disabled={mutationsDisabled} onClick={() => void submitReview("accept")}>接受 Accept</button>
+              <button type="button" disabled={mutationsDisabled} onClick={() => void submitReview("accept")}>{busyAction === "accept" ? "正在提交 Submitting" : "接受 Accept"}</button>
               <button type="button" disabled={mutationsDisabled} onClick={() => setModifyOpen(true)}>修改 Modify</button>
-              <button type="button" disabled={mutationsDisabled} onClick={() => void submitReview("reject")}>拒绝 Reject</button>
-              {candidate.status === "pending_review" ? <button type="button" disabled={mutationsDisabled} onClick={() => void submitReview("defer")}>暂缓 Defer</button> : null}
-              {modifyOpen ? <button type="button" className="primary-action" disabled={mutationsDisabled} onClick={() => void submitReview("modify")}>提交修改 Submit modification</button> : null}
+              <button type="button" disabled={mutationsDisabled} onClick={() => void submitReview("reject")}>{busyAction === "reject" ? "正在提交 Submitting" : "拒绝 Reject"}</button>
+              {candidate.status === "pending_review" ? <button type="button" disabled={mutationsDisabled} onClick={() => void submitReview("defer")}>{busyAction === "defer" ? "正在提交 Submitting" : "暂缓 Defer"}</button> : null}
+              {modifyOpen ? <button type="button" className="primary-action" disabled={mutationsDisabled} onClick={() => void submitReview("modify")}>{busyAction === "modify" ? "正在提交 Submitting" : "提交修改 Submit modification"}</button> : null}
             </div>
           </>
         ) : null}
         {promotable ? (
           <div className="promotion-block">
             <p>审核状态允许将该候选写入 Verified Facts。</p>
-            <button type="button" className="primary-action" disabled={mutationsDisabled} onClick={() => void submitPromotion()}>晋升事实 Promote Fact</button>
+            <button type="button" className="primary-action" disabled={mutationsDisabled} onClick={() => void submitPromotion()}>{busyAction === "promote" ? "正在提交 Submitting" : "晋升事实 Promote Fact"}</button>
           </div>
         ) : null}
         {!reviewable && !promotable ? <p className="final-state">该候选没有可用的重复操作 No repeat action</p> : null}
       </fieldset>
+      {busy || mutationLocked ? <p className="mutation-progress" role="status" aria-live="polite">正在提交审核 Submitting review</p> : null}
       {notice ? (
         <div className={`mutation-notice notice-${notice.kind}`} role={notice.kind === "error" ? "alert" : "status"} tabIndex={-1}>
           <span>{notice.text}</span>

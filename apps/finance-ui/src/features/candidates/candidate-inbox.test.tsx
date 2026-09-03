@@ -117,6 +117,21 @@ describe("CandidateInbox", () => {
     expect(screen.getByText("Revenue")).toBeInTheDocument();
   });
 
+  it.each<[api.CandidatePage, string]>([
+    [{ items: [candidateFixture({ id: "candidate_existing" })], nextCursor: "cursor_2" }, "duplicate candidate ID"],
+    [{ items: [candidateFixture({ id: "candidate_margin" })], nextCursor: "cursor_1" }, "non-advancing cursor"]
+  ])("fails closed while retaining verified rows for an invalid appended page: %s", async (nextPage, _case) => {
+    getCandidates
+      .mockResolvedValueOnce({ items: [candidateFixture({ id: "candidate_existing" })], nextCursor: "cursor_1" })
+      .mockResolvedValueOnce(nextPage);
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    await screen.findByText("Revenue");
+    fireEvent.click(screen.getByRole("button", { name: "加载更多 Load more" }));
+    expect(await screen.findByText("候选响应未通过契约校验 Invalid response")).toBeInTheDocument();
+    expect(screen.getAllByText("Revenue")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "加载更多 Load more" })).not.toBeInTheDocument();
+  });
+
   it("keeps the same candidate mutation locked after navigating away and back", async () => {
     const pending = deferred<api.CandidateReviewResult>();
     getCandidates.mockResolvedValueOnce({ items: [candidateFixture(), candidateFixture({ id: "candidate_margin", predicate: "Gross profit" })] });
@@ -181,6 +196,36 @@ describe("CandidateInbox", () => {
     expect(row).toHaveTextContent("详情查看 locator");
   });
 
+  it("restores safe filter and selection state from the review hash and follows history changes", async () => {
+    window.location.hash = "#review?filter=modified&candidate=candidate_revenue";
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    await waitFor(() => expect(getCandidates).toHaveBeenCalledWith({ status: "modified", promoted: false, limit: 50 }, expect.any(AbortSignal)));
+    expect(await screen.findByRole("heading", { name: "Revenue" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已修改 Modified" })).toHaveAttribute("aria-pressed", "true");
+
+    window.location.hash = "#review?filter=accepted";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "已接受 Accepted" })).toHaveAttribute("aria-pressed", "true"));
+    expect(screen.queryByRole("heading", { name: "Revenue" })).not.toBeInTheDocument();
+  });
+
+  it("normalizes unknown review query state without retaining secrets or free-form input", async () => {
+    window.location.hash = "#review?filter=unknown&candidate=..%2Fescape&session=secret&reason=private";
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    await screen.findByRole("listbox", { name: "事实候选 Fact candidates" });
+    expect(window.location.hash).toBe("#review");
+    expect(getCandidates).toHaveBeenCalledWith({ limit: 50 }, expect.any(AbortSignal));
+  });
+
+  it("does not rewrite history when navigation leaves the review route", async () => {
+    window.location.hash = "#review?filter=accepted";
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    await screen.findByRole("listbox", { name: "事实候选 Fact candidates" });
+    window.location.hash = "#overview";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(window.location.hash).toBe("#overview");
+  });
+
   it("loads a selected detail, marks aria-selected and publishes it to the persistent rail", async () => {
     const onEvidenceChange = vi.fn();
     render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={onEvidenceChange} onProjectRefresh={vi.fn()} />);
@@ -195,9 +240,19 @@ describe("CandidateInbox", () => {
     getCandidates.mockResolvedValueOnce({ items: [candidateFixture(), candidateFixture({ id: "candidate_margin", predicate: "Gross profit" })] });
     const view = render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
     const first = await screen.findByRole("option", { name: /Revenue/ });
+    const second = screen.getByRole("option", { name: /Gross profit/ });
+    expect(first).toHaveAttribute("tabindex", "0");
+    expect(second).toHaveAttribute("tabindex", "-1");
     first.focus();
     fireEvent.keyDown(first, { key: "ArrowDown" });
-    expect(screen.getByRole("option", { name: /Gross profit/ })).toHaveAttribute("aria-selected", "true");
+    await waitFor(() => expect(second).toHaveAttribute("aria-selected", "true"));
+    expect(second).toHaveFocus();
+    fireEvent.keyDown(second, { key: "Home" });
+    await waitFor(() => expect(first).toHaveFocus());
+    fireEvent.keyDown(first, { key: "End" });
+    await waitFor(() => expect(second).toHaveFocus());
+    fireEvent.keyDown(second, { key: "ArrowUp" });
+    await waitFor(() => expect(first).toHaveFocus());
     view.unmount();
 
     getCandidates.mockResolvedValueOnce({ items: [] });

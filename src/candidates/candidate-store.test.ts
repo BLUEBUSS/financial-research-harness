@@ -330,6 +330,10 @@ describe("candidate state and promotion store", () => {
       expect(modified.object).toMatchObject({ status: "modified", version: 2, value: "9007199254740994" });
       const provenanceCandidate = await store.create(candidate({ id: "candidate_provenance" }));
       await expect(store.review("candidate_provenance", { action: "modify", reviewer: "user_1", reason: "Attempt provenance edit.", expectedVersion: 1, expectedHash: store.hash(provenanceCandidate), replacement: { provenance: [] } as never })).rejects.toThrow(/provenance|locator|immutable/i);
+      const noopCandidate = await store.create(candidate({ id: "candidate_noop" }));
+      await expect(store.review(noopCandidate.id, { action: "modify", reviewer: "user_1", reason: "No change.", expectedVersion: 1, expectedHash: store.hash(noopCandidate), replacement: { value: noopCandidate.value } })).rejects.toThrow(/change|no-op|replacement/i);
+      expect(await store.read(noopCandidate.id)).toEqual(noopCandidate);
+      expect(await store.reviews(noopCandidate.id)).toHaveLength(0);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -47,7 +47,7 @@ async function promotePending(root: string, reviewer: string): Promise<void> {
   const store = new CandidateStore({ root, projectId: "project_nvda" });
   for (const [index, candidate] of (await store.list("pending_review")).entries()) {
     const action = index === 8 ? "modify" : index === 9 ? "reject" : index === 10 ? "defer" : "accept";
-    const reviewed = await store.review(candidate.id, { action, reviewer, reason: `offline fixture decision ${action}`, expectedVersion: candidate.version, expectedHash: store.hash(candidate), ...(action === "modify" ? { replacement: { value: candidate.value, excerpt: candidate.excerpt } } : {}) });
+    const reviewed = await store.review(candidate.id, { action, reviewer, reason: `offline fixture decision ${action}`, expectedVersion: candidate.version, expectedHash: store.hash(candidate), ...(action === "modify" ? { replacement: { excerpt: `[reviewed] ${candidate.excerpt ?? candidate.value}`.slice(0, 600) } } : {}) });
     if (action !== "reject" && action !== "defer") await store.promote(candidate.id, { sourceDocument: SourceDocumentSchema.parse(JSON.parse(await readFile(join(root, "extracted", "documents", candidate.provenance[0]!.sourceDocumentId, "metadata.json"), "utf8"))), expectedSubjectEntityId: reviewed.object.subjectEntityId! });
   }
 }

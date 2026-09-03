@@ -57,4 +57,11 @@ describe("EvidenceRail", () => {
     expect(screen.queryByRole("link", { name: /查看一手来源/ })).not.toBeInTheDocument();
     expect(screen.getByText("来源地址不可安全打开 Unsafe source URL")).toBeInTheDocument();
   });
+
+  it.each(["http://example.com/filing", "https://user:password@example.com/filing"])("does not link unsafe source metadata: %s", (sourceUrl) => {
+    const base = candidateDetailFixture();
+    render(<EvidenceRail candidate={{ ...base, source: { ...base.source, sourceUrl } } as CandidateDetail} />);
+    expect(screen.queryByRole("link", { name: /查看一手来源/ })).not.toBeInTheDocument();
+    expect(screen.getByText("来源地址不可安全打开 Unsafe source URL")).toBeInTheDocument();
+  });
 });
