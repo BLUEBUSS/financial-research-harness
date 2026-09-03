@@ -96,6 +96,15 @@ function Navigation({ route, setRoute }: { route: RouteId; setRoute: (route: Rou
             aria-current={route === item.id ? "page" : undefined}
             aria-label={`${item.label} ${item.english}`}
             onClick={(event) => {
+              const target = event.currentTarget.getAttribute("target");
+              if (
+                event.button !== 0
+                || event.ctrlKey
+                || event.metaKey
+                || event.shiftKey
+                || event.altKey
+                || (target !== null && target !== "_self")
+              ) return;
               event.preventDefault();
               window.location.hash = item.id;
               setRoute(item.id);
@@ -185,7 +194,7 @@ function ReviewShell({ project }: { project: ProjectOverview }) {
       </div>
       <div className="ledger-placeholder">
         <span className="placeholder-index">QUEUE / {String(project.candidateLifecycle.total).padStart(3, "0")}</span>
-        <strong>候选清单接口已连接</strong>
+        <strong>候选清单将在下一阶段接入</strong>
         <p>本阶段仅呈现安全的应用壳，不伪造候选内容或审核结果。</p>
       </div>
     </section>

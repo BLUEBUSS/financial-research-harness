@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./app";
 
@@ -132,6 +132,33 @@ describe("analyst ledger shell", () => {
     expect(window.location.hash).toBe("#review");
     expect(reviewLink).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("heading", { name: "候选审核 Review" })).toBeInTheDocument();
+    expect(screen.getByText("候选清单将在下一阶段接入")).toBeInTheDocument();
+    expect(screen.queryByText("候选清单接口已连接")).not.toBeInTheDocument();
+  });
+
+  it("leaves modified, non-primary and non-self navigation clicks to the browser", async () => {
+    stubProject();
+    render(<App />);
+    await screen.findByText("Atlas Systems Research");
+    const reviewLink = screen.getByRole("link", { name: /候选审核/ });
+
+    const dispatchWithoutFollowingLink = (init: MouseEventInit) => {
+      const event = createEvent.click(reviewLink, { bubbles: true, cancelable: true, ...init });
+      let preventedByNavigationHandler: boolean | undefined;
+      document.addEventListener("click", (nativeEvent) => {
+        preventedByNavigationHandler = nativeEvent.defaultPrevented;
+        nativeEvent.preventDefault();
+      }, { once: true });
+      fireEvent(reviewLink, event);
+      return preventedByNavigationHandler;
+    };
+
+    for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+      expect(dispatchWithoutFollowingLink(init)).toBe(false);
+    }
+
+    reviewLink.setAttribute("target", "_blank");
+    expect(dispatchWithoutFollowingLink({ button: 0 })).toBe(false);
   });
 
   it("restores a valid section from the URL hash", async () => {

@@ -669,6 +669,24 @@ main {
   background: var(--amber-300);
   cursor: pointer;
   font-weight: 600;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+
+.failure-panel button:hover {
+  color: var(--ink-950);
+  border-color: var(--ivory-100);
+  background: var(--ivory-100);
+  transform: translateY(-1px);
+}
+
+.failure-panel button:active {
+  border-color: var(--amber-500);
+  background: var(--amber-500);
+  transform: translateY(0);
+}
+
+.failure-panel button:focus-visible {
+  box-shadow: var(--focus-ring);
 }
 
 @keyframes ledger-enter {
