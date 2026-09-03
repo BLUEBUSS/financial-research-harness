@@ -40,6 +40,7 @@ const UI_ASSET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
 const HTML_ASSET_REFERENCE = /^(?:\.\/|\/)assets\/([A-Za-z0-9][A-Za-z0-9._-]{0,254})$/;
 const CSS_ASSET_REFERENCE = /^\.\/([A-Za-z0-9][A-Za-z0-9._-]{0,254})$/;
 const CANONICAL_SESSION_PLACEHOLDER = '<meta name="research-session" content="" />';
+const SAFE_DATA_FAVICON = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%224%22%20fill%3D%22%23111210%22%2F%3E%3Cpath%20d%3D%22M8%2024V8h8c5%200%208%203%208%208s-3%208-8%208H8zm5-5h3c2%200%203-1%203-3s-1-3-3-3h-3v6z%22%20fill%3D%22%23d5a84c%22%2F%3E%3C%2Fsvg%3E";
 const UI_ASSET_MIME = new Map<string, string>([
   [".css", "text/css; charset=utf-8"],
   [".js", "text/javascript; charset=utf-8"],
@@ -211,6 +212,10 @@ function validateBuildReferences(indexTemplate: string, assets: ReadonlyMap<stri
     const relation = link.attr("rel")?.toLowerCase();
     const reference = link.attr("href");
     if (!relation || !reference) throw new Error("invalid link reference");
+    if (relation === "icon") {
+      if (link.attr("type") !== "image/svg+xml" || reference !== SAFE_DATA_FAVICON) throw new Error("invalid favicon reference");
+      continue;
+    }
     const { name, asset } = referencedAsset(assets, reference);
     if (relation === "stylesheet") {
       if (extname(name).toLowerCase() !== ".css" || asset.contentType !== UI_ASSET_MIME.get(".css")) throw new Error("invalid stylesheet asset");

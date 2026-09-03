@@ -30,7 +30,11 @@ async function openConsole(page: Page): Promise<void> {
 test.describe.serial("local Review Console workflow", () => {
   test("reviews evidence, rejects a stale write, and confirms the initial Baseline", async ({ page }) => {
     const failures = observeBrowserFailures(page);
+    const requestedPaths: string[] = [];
+    page.on("request", (request) => requestedPaths.push(new URL(request.url()).pathname));
     await openConsole(page);
+    await page.waitForTimeout(1_200);
+    expect(requestedPaths).not.toContain("/favicon.ico");
 
     await expect(page).toHaveTitle("Research Ledger");
     await expect(page.getByRole("heading", { name: /研究概览/ })).toBeVisible();
@@ -125,46 +129,58 @@ test.describe.serial("local Review Console workflow", () => {
   }
 });
 
-test("promotes an accepted Candidate through the real UI and persists exactly one strict Fact", async ({ page }) => {
-  const promotionFixture = await createReviewConsoleFixture();
-  const failures = observeBrowserFailures(page);
+test("promotes an accepted Candidate through the real UI and persists exactly one strict Fact", async ({ browser }) => {
+  // This isolated test builds a second real-shape SQLite/project fixture; retain Windows I/O headroom without widening the suite timeout.
+  test.setTimeout(60_000);
+  let promotionFixture: ReviewConsoleFixture | undefined;
+  let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
   try {
-    await page.goto(promotionFixture.handle.url, { waitUntil: "networkidle" });
+    const fixture = await createReviewConsoleFixture();
+    promotionFixture = fixture;
+    context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const failures = observeBrowserFailures(page);
+    await page.goto(fixture.handle.url, { waitUntil: "networkidle" });
     await page.getByRole("link", { name: "候选审核 Review" }).click();
-    await page.locator(`[data-candidate-id="${promotionFixture.pendingCandidate.id}"]`).click();
+    await page.locator(`[data-candidate-id="${fixture.pendingCandidate.id}"]`).click();
     await page.getByLabel("审核人 Reviewer").fill("promotion_reviewer");
     await page.getByLabel("审核理由 Reason").fill("Official source and exact consolidated locator verified.");
     await page.getByRole("button", { name: "接受 Accept", exact: true }).click();
     const promote = page.getByRole("button", { name: "晋升事实 Promote Fact" });
     await expect(promote).toBeVisible();
 
-    const factsPath = join(promotionFixture.root, "extracted", "documents", "source_atlas_10k", "facts.jsonl");
+    const factsPath = join(fixture.root, "extracted", "documents", "source_atlas_10k", "facts.jsonl");
     const before = (await readFile(factsPath, "utf8")).split(/\r?\n/).filter(Boolean).map((line) => FactSchema.strict().parse(JSON.parse(line)));
     expect(before).toHaveLength(1);
-    const response = page.waitForResponse((candidate) => candidate.request().method() === "POST" && candidate.url().endsWith(`/api/candidates/${promotionFixture.pendingCandidate.id}/promote`));
+    const response = page.waitForResponse((candidate) => candidate.request().method() === "POST" && candidate.url().endsWith(`/api/candidates/${fixture.pendingCandidate.id}/promote`));
     await promote.click();
     expect((await response).status()).toBe(200);
 
-    await expect(page.locator(`[data-candidate-id="${promotionFixture.pendingCandidate.id}"] .promoted-badge`)).toBeVisible();
+    await expect(page.locator(`[data-candidate-id="${fixture.pendingCandidate.id}"] .promoted-badge`)).toBeVisible();
     await expect(page.getByRole("button", { name: "晋升事实 Promote Fact" })).toHaveCount(0);
-    const detailResponse = await page.request.get(`${promotionFixture.handle.url}/api/candidates/${promotionFixture.pendingCandidate.id}`);
+    const detailResponse = await page.request.get(`${fixture.handle.url}/api/candidates/${fixture.pendingCandidate.id}`);
     expect(detailResponse.ok()).toBe(true);
     const detail = await detailResponse.json() as { promotedFactId?: string };
-    expect(detail.promotedFactId).toBe(`fact_${promotionFixture.pendingCandidate.id}`);
+    expect(detail.promotedFactId).toBe(`fact_${fixture.pendingCandidate.id}`);
     const after = (await readFile(factsPath, "utf8")).split(/\r?\n/).filter(Boolean).map((line) => FactSchema.strict().parse(JSON.parse(line)));
     expect(after).toHaveLength(2);
     expect(after.filter((fact) => fact.id === detail.promotedFactId)).toEqual([expect.objectContaining({
-      id: `fact_${promotionFixture.pendingCandidate.id}`,
-      subjectEntityId: promotionFixture.pendingCandidate.subjectEntityId,
-      predicate: promotionFixture.pendingCandidate.predicate,
-      value: promotionFixture.pendingCandidate.value,
-      unit: promotionFixture.pendingCandidate.unit,
-      period: promotionFixture.pendingCandidate.period,
+      id: `fact_${fixture.pendingCandidate.id}`,
+      subjectEntityId: fixture.pendingCandidate.subjectEntityId,
+      predicate: fixture.pendingCandidate.predicate,
+      value: fixture.pendingCandidate.value,
+      unit: fixture.pendingCandidate.unit,
+      period: fixture.pendingCandidate.period,
       sourceDocumentId: "source_atlas_10k",
       extractionStatus: "reviewed"
     })]);
     expect(failures).toEqual({ consoleErrors: [], pageErrors: [], requestFailures: [] });
   } finally {
-    await promotionFixture.close();
+    // Release the isolated context and its APIRequestContext before awaiting the independently owned server listener.
+    try {
+      await context?.close();
+    } finally {
+      await promotionFixture?.close();
+    }
   }
 });

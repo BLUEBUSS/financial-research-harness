@@ -328,4 +328,3 @@ Document start/stop/log commands and a score sheet for time to trust, informatio
 **Step 6: Commit**
 
 Commit: `test: verify local review console workflow`
-

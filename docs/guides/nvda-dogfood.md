@@ -46,7 +46,7 @@ corepack pnpm typecheck
 corepack pnpm build
 ```
 
-离线流程会停在 candidate review；至少 8 条 Facts 通过 review/promote 后，仍需用户显式执行 baseline candidate promotion。它不会自动写 accepted pointer。
+离线流程会停在 candidate review。至少 8 条 Facts 通过 review/promote 后，先生成绑定 Claims、Facts、Relationships 与 Watchpoints 内容 hash 的 Baseline candidate；首次激活 draft Claims 必须再使用完整的 Claim approvals 文件执行 `baseline approve-initial`。该步骤会保持证据强度不变，并原子写入 accepted pointer。
 
 ## 未来真实回放
 
@@ -58,12 +58,15 @@ corepack pnpm research dogfood run <project-root> --window baseline
 corepack pnpm research candidate list <project-root> --status pending_review
 corepack pnpm research candidate review <project-root> <candidate-id> --action accept --reviewer <id> --reason <reason> --expected-version <n> --expected-hash <hash>
 corepack pnpm research candidate promote <project-root> <candidate-id>
+corepack pnpm research baseline approve-initial <project-root> <baseline-candidate-id> --reviewer <id> --reason <reason> --expected-candidate-hash <sha256> --claims-file <claim-approvals.json>
 corepack pnpm research dogfood run <project-root> --window update
 corepack pnpm research dogfood status <project-root>
 corepack pnpm research dogfood reset <project-root> --window baseline --reason "recalibrate parser contract"
 ```
 
-人工门槛：baseline review 8–12 条；baseline pointer 必须显式 promote；update Facts/Changes/Proposals 必须逐步 review；fresh task 必须恢复同一 accepted baseline；每次回放保存 session log，目标是三次记录而非自动宣称完成。
+`claim-approvals.json` 必须覆盖 candidate 绑定的完整 Claim 集合，并为每条 Claim 提供 `claimId`、`expectedVersion`、`expectedClaimHash` 与 `expectedEvidenceStrength`。旧的 `baseline promote` 只适用于 Claim 已经不是 draft 的 fresh candidate；它不会激活 draft Claim，不能替代首次 `approve-initial`。
+
+人工门槛：baseline review 8–12 条；首次 Baseline 必须完整审批并显式接受；update Facts/Changes/Proposals 必须逐步 review；fresh task 必须恢复同一 accepted baseline；每次回放保存 session log，目标是三次记录而非自动宣称完成。
 
 ## Calibration reset 与版本迁移
 
@@ -83,11 +86,11 @@ Calibration 期间新的 XBRL parser 使用 `xbrl-v2`：context scope、dimensio
 2. 检查 `.research/candidates/archive/`、checkpoint archive、diagnostics full hash；
 3. 复用 locked originals，以 `xbrl-v2` 和新 profile hash 重跑；
 4. 预期得到约 10 条 NVIDIA consolidated Revenues/GrossProfit pending candidates；
-5. 由用户逐条 review 后再 promote Facts 和 baseline。
+5. 由用户逐条 review/promote Facts，构建 content-bound Baseline candidate，再提交完整 Claim approvals 执行 `baseline approve-initial`。
 
-该校准只解决候选去重与可审计性，不代表真实候选已被 review，也不改变 live pending 状态。
+正式 NVDA reference project 已按上述路径完成 10 条 Facts 审核、两条 Claim 激活和 Initial Baseline 接受。它只证明历史 Baseline；真实 update、Change、Proposal 与三次 session workflow 仍为 pending。
 
-## 启动与停止本地 Review API
+## 启动与停止本地 Review Console
 
 Review API 固定一个用户选择的公司项目，并只监听本机回环地址：
 
@@ -97,7 +100,7 @@ corepack pnpm research ui <project-root> --port 43123
 
 启动输出只有本地 URL；使用 `Ctrl+C` 停止。不要用反向代理将该端口暴露到 LAN 或公网，也不要把 HTML meta 中的临时 session token 复制到日志、URL 或项目文件。该 token 仅供同源 Review Console mutation 使用，server 重启后失效。
 
-Task 5 只提供 bounded reads 与 guarded mutations。前端尚未创建时，根页面只显示 API ready 占位状态；真实 NVDA 人工评测须等后续 Review Console 页面完成后进行。API 普通响应不会返回 source body、完整 parser artifact、环境变量或绝对项目路径。
+Review Console 已由 local API 同源托管 production build，提供 Overview、Candidate review/detail、Evidence Rail 与 Baseline confirmation。API 普通响应不会返回 source body、完整 parser artifact、环境变量或绝对项目路径。构建、启动、停止、错误处理和浏览器验收见 [`review-console.md`](review-console.md)。
 
 ## 评估重点
 

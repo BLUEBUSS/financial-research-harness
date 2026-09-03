@@ -7,6 +7,7 @@ import { initializeProject } from "../project/initialize.js";
 import { startLocalResearchApi, type LocalResearchApiHandle } from "./server.js";
 
 const TEST_TOKEN = "9".repeat(64);
+const SAFE_DATA_FAVICON = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%224%22%20fill%3D%22%23111210%22%2F%3E%3Cpath%20d%3D%22M8%2024V8h8c5%200%208%203%208%208s-3%208-8%208H8zm5-5h3c2%200%203-1%203-3s-1-3-3-3h-3v6z%22%20fill%3D%22%23d5a84c%22%2F%3E%3C%2Fsvg%3E";
 const roots: string[] = [];
 const handles: LocalResearchApiHandle[] = [];
 
@@ -111,6 +112,16 @@ describe("Review Console same-origin static build", () => {
     const handle = await start(projectRoot, await uiFixture(index));
     expect((await request(handle, "/")).status).toBe(200);
     expect((await request(handle, "/assets/app.js")).status).toBe(200);
+  });
+
+  it("allows only the explicit script-free data-SVG favicon without weakening asset references", async () => {
+    const projectRoot = await projectFixture();
+    const index = `<!doctype html><html><head><meta name="research-session" content="" /><link rel="icon" type="image/svg+xml" href="${SAFE_DATA_FAVICON}" /><script type="module" src="./assets/app.js"></script><link rel="stylesheet" href="./assets/app.css"></head><body><div id="root"></div></body></html>`;
+    const handle = await start(projectRoot, await uiFixture(index));
+    expect((await request(handle, "/")).status).toBe(200);
+
+    const unsafe = index.replace(SAFE_DATA_FAVICON, "data:image/svg+xml,%3Csvg%3E%3Cscript%3Ealert(1)%3C%2Fscript%3E%3C%2Fsvg%3E");
+    await expect(startLocalResearchApi({ projectRoot, uiDirectory: await uiFixture(unsafe), port: 0 })).rejects.toThrow("LOCAL_API_UI_BUILD_INVALID");
   });
 
   it.each([

@@ -40,6 +40,15 @@ function cssBlockAfter(selector: string): string {
 }
 
 describe("review console static shell contract", () => {
+  it("declares one script-free local data-SVG favicon so browsers never probe /favicon.ico", () => {
+    const matches = [...indexHtml.matchAll(/<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="([^"]+)"\s*\/>/g)];
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.[1]).toMatch(/^data:image\/svg\+xml,%3Csvg/);
+    const decoded = decodeURIComponent(matches[0]![1]!.slice("data:image/svg+xml,".length));
+    expect(decoded).toMatch(/^<svg\b[^>]*>[\s\S]*<\/svg>$/);
+    expect(decoded).not.toMatch(/<script|<foreignObject|src=|href=/i);
+  });
+
   it("publishes the charcoal browser theme color", () => {
     expect(indexHtml).toContain('<meta name="theme-color" content="#111210" />');
   });

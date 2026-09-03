@@ -22,7 +22,7 @@ corepack pnpm install --frozen-lockfile
 corepack pnpm ui:build
 ```
 
-The production bundle is generated under `apps/finance-ui/dist`. The local API refuses to start when `index.html`, the `assets` directory, or any allowed asset is missing, linked, unsupported, or above its size boundary. It also verifies the complete HTML entry graph and every local `url(...)` referenced by its stylesheet, so a missing entry chunk or font fails before the listener opens. `index.html` must contain exactly the canonical empty `<meta name="research-session" content="" />` placeholder once.
+The production bundle is generated under `apps/finance-ui/dist`. The local API refuses to start when `index.html`, the `assets` directory, or any allowed asset is missing, linked, unsupported, or above its size boundary. It also verifies the complete HTML entry graph and every local `url(...)` referenced by its stylesheet, so a missing entry chunk or font fails before the listener opens. `index.html` must contain exactly the canonical empty `<meta name="research-session" content="" />` placeholder once. Its only non-asset link exception is the exact script-free data-SVG favicon, which prevents an implicit `/favicon.ico` request without relaxing script or stylesheet validation.
 
 ## Start
 

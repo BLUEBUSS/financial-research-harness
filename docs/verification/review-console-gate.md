@@ -32,6 +32,7 @@ Browser coverage:
 - missing, linked, oversized, unknown, queried, nested, and encoded-traversal static targets fail closed;
 - every HTML script/stylesheet entry and every referenced stylesheet font/image resolves to the validated flat asset map with the expected role and MIME type;
 - remote/data references, non-asset absolute references, non-module entry scripts, missing CSS, reversed meta attributes, and duplicate meta content attributes fail before listening;
+- the one exact script-free data-SVG favicon produces no `/favicon.ico` request or console 404;
 - 1440px covers Overview -> Candidate list/detail -> Evidence locator -> review mutation -> hash refresh -> stale 409 -> Initial Baseline approval;
 - a separate fixture covers pending -> accept -> Promote Fact -> persisted strict Fact, with no optimistic duplicate action;
 - 1366px, 1024px, and 720px have no page-level horizontal overflow and preserve the main-before-Evidence reading order;
@@ -43,9 +44,9 @@ Project E2E uses `@playwright/test` 1.62.1 with Chromium 151.0.7922.34. The fixt
 
 Recorded results on the final Task 9 worktree state:
 
-- static/local API focused: 6 files / 88 tests passed;
-- root suite: 61 files / 459 tests passed;
-- UI component suite: 9 files / 120 tests passed;
+- static/local API focused: 6 files / 89 tests passed;
+- root suite: 61 files / 460 tests passed;
+- UI component suite: 9 files / 121 tests passed;
 - Chromium project E2E: 5/5 passed twice consecutively;
 - root and UI typecheck/build, frozen install, and `git diff --check`: passed;
 - compiled `dist/src/local-api/server.js` resolved and served the repository UI build with no token in its URL.
@@ -77,9 +78,9 @@ Verified on 2026-09-04:
 
 Screenshots:
 
-- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-13-41-320Z-overview.png`
-- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-13-41-320Z-candidate-evidence.png`
-- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-13-41-320Z-baseline-audit.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-47-03-177Z-overview.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-47-03-177Z-candidate-evidence.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-47-03-177Z-baseline-audit.png`
 
 These screenshots demonstrate the accepted historical Baseline only. They do not establish that a real update replay has completed.
 
