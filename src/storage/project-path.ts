@@ -21,6 +21,12 @@ interface ProjectPathInput {
   pointer: string;
 }
 
+interface ProjectDirectoryReadInput extends ProjectPathInput {
+  maxEntries?: number;
+  /** Fault-injection/coordination seam used to verify path identity after the directory handle is opened. */
+  onDirectoryOpened?: () => Promise<void>;
+}
+
 interface ParsedProjectPath {
   projectRoot: string;
   rootRealPath: string;
@@ -173,14 +179,17 @@ export async function readOptionalProjectText(input: ProjectPathInput & { maxByt
   }
 }
 
-async function readProjectDirectoryInternal(input: ProjectPathInput & { maxEntries?: number; optional: boolean }): Promise<Dirent<string>[] | undefined> {
+async function readProjectDirectoryInternal(input: ProjectDirectoryReadInput & { optional: boolean }): Promise<Dirent<string>[] | undefined> {
   const parsed = await parsePath(input);
   const maxEntries = input.maxEntries ?? 100_000;
   if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0) throw new ProjectPathIntegrityError(parsed.pointer);
   let directory;
+  let initialSnapshotPending = true;
   try {
     const before = await directorySnapshot(parsed);
+    initialSnapshotPending = false;
     directory = await opendir(parsed.targetPath, { encoding: "utf8" });
+    await input.onDirectoryOpened?.();
     const entries: Dirent<string>[] = [];
     while (true) {
       const entry = await directory.read();
@@ -194,18 +203,18 @@ async function readProjectDirectoryInternal(input: ProjectPathInput & { maxEntri
     if (!samePath(before.realPath, after.realPath) || !sameDirectoryIdentity(before.metadata, after.metadata)) throw new ProjectPathIntegrityError(parsed.pointer);
     return entries;
   } catch (error) {
-    if (input.optional && (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (input.optional && initialSnapshotPending && (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error instanceof ProjectPathIntegrityError ? error : new ProjectPathIntegrityError(parsed.pointer);
   } finally {
     await directory?.close().catch(() => undefined);
   }
 }
 
-export async function readProjectDirectory(input: ProjectPathInput & { maxEntries?: number }): Promise<Dirent<string>[]> {
+export async function readProjectDirectory(input: ProjectDirectoryReadInput): Promise<Dirent<string>[]> {
   return await readProjectDirectoryInternal({ ...input, optional: false }) as Dirent<string>[];
 }
 
-export async function readOptionalProjectDirectory(input: ProjectPathInput & { maxEntries?: number }): Promise<Dirent<string>[] | undefined> {
+export async function readOptionalProjectDirectory(input: ProjectDirectoryReadInput): Promise<Dirent<string>[] | undefined> {
   return readProjectDirectoryInternal({ ...input, optional: true });
 }
 

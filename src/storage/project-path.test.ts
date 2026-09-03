@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -66,6 +66,37 @@ describe("root-bound project path primitives", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
       await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when an opened optional directory is renamed during enumeration and releases its handle", async () => {
+    const root = await mkdtemp(join(tmpdir(), "project-path-read-rename-root-"));
+    const directory = join(root, "research");
+    const moved = join(root, "research-moved");
+    try {
+      await mkdir(directory);
+      await Promise.all(Array.from({ length: 2_000 }, (_, index) => writeFile(join(directory, `entry-${index}.txt`), "x", "utf8")));
+      const exerciseRenameBarrier = async (reader: (onDirectoryOpened: () => Promise<void>) => Promise<unknown>) => {
+        let opened!: () => void;
+        const directoryOpened = new Promise<void>((resolve) => { opened = resolve; });
+        let release!: () => void;
+        const renamed = new Promise<void>((resolve) => { release = resolve; });
+        const reading = reader(async () => {
+          opened();
+          await renamed;
+        });
+        await directoryOpened;
+        await rename(directory, moved);
+        release();
+        await expect(reading).rejects.toBeInstanceOf(ProjectPathIntegrityError);
+        await rename(moved, directory);
+      };
+
+      await exerciseRenameBarrier((onDirectoryOpened) => readOptionalProjectDirectory({ projectRoot: root, pointer: "research", maxEntries: 2_001, onDirectoryOpened }));
+      await exerciseRenameBarrier((onDirectoryOpened) => readProjectDirectory({ projectRoot: root, pointer: "research", maxEntries: 2_001, onDirectoryOpened }));
+      await expect(readProjectDirectory({ projectRoot: root, pointer: "research", maxEntries: 2_001 })).resolves.toHaveLength(2_000);
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 
