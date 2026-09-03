@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { ResearchApiError, type CandidateReviewRequest } from "../../lib/api";
 import { candidateDetailFixture } from "../../test/fixtures";
@@ -103,5 +104,19 @@ describe("CandidateReviewForm", () => {
     render(<CandidateReviewForm candidate={candidate} sessionAvailable onReview={vi.fn()} onPromote={onPromote} onRefresh={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "晋升事实 Promote Fact" }));
     await waitFor(() => expect(onPromote).toHaveBeenCalledWith({ expectedVersion: 2, expectedHash: "b".repeat(64) }));
+  });
+
+  it("releases busy state and reports completion after StrictMode replays lifecycle effects", async () => {
+    const pending = deferred<void>();
+    const onReview = vi.fn(() => pending.promise);
+    render(<StrictMode><CandidateReviewForm candidate={candidateDetailFixture()} sessionAvailable onReview={onReview} onPromote={vi.fn()} onRefresh={vi.fn()} /></StrictMode>);
+    fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Verified." } });
+    const accept = screen.getByRole("button", { name: "接受 Accept" });
+    fireEvent.click(accept);
+    expect(accept).toBeDisabled();
+    await act(async () => pending.resolve());
+    expect(await screen.findByText("审核已提交 Review recorded")).toBeInTheDocument();
+    expect(accept).not.toBeDisabled();
   });
 });

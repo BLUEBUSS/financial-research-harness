@@ -11,7 +11,7 @@ describe("CandidateDetailPanel", () => {
     expect(screen.getByRole("heading", { name: "Revenue" })).toBeInTheDocument();
     expect(screen.getByText("26044000000")).toHaveClass("tabular-value");
     expect(screen.getByText("iso4217:USD")).toBeInTheDocument();
-    expect(screen.getByText("2025-Q1")).toBeInTheDocument();
+    expect(screen.getByText("2025-Q1")).toHaveClass("bounded-copy");
     expect(screen.getByText("Official filing excerpt.")).toBeInTheDocument();
     expect(screen.getByText("primary")).toBeInTheDocument();
   });

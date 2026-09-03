@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { act } from "react";
+import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../../lib/api";
 import { candidateDetailFixture, candidateFixture, projectFixture } from "../../test/fixtures";
@@ -27,6 +28,10 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  getCandidates.mockReset();
+  getCandidate.mockReset();
+  reviewCandidate.mockReset();
+  vi.mocked(api.promoteCandidate).mockReset();
   getCandidates.mockResolvedValue({ items: [candidateFixture()] });
   getCandidate.mockResolvedValue(candidateDetailFixture());
   reviewCandidate.mockResolvedValue({ id: "candidate_revenue", status: "accepted", version: 1, currentHash: "a".repeat(64), auditId: "review_1" });
@@ -36,13 +41,15 @@ describe("CandidateInbox", () => {
   it("loads the server-sorted ledger and sends strict status/promoted filter combinations", async () => {
     render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
     const listbox = await screen.findByRole("listbox", { name: "事实候选 Fact candidates" });
+    expect(screen.getByRole("group", { name: "候选筛选 Candidate filters" })).toBeInTheDocument();
     expect(within(listbox).getByText("26044000000")).toHaveClass("tabular-value");
     expect(within(listbox).getByText("high")).toBeInTheDocument();
     expect(getCandidates).toHaveBeenNthCalledWith(1, { limit: 50 }, expect.any(AbortSignal));
 
-    fireEvent.click(screen.getByRole("tab", { name: "已接受 Accepted" }));
+    fireEvent.click(screen.getByRole("button", { name: "已接受 Accepted" }));
+    expect(screen.getByRole("button", { name: "已接受 Accepted" })).toHaveAttribute("aria-pressed", "true");
     await waitFor(() => expect(getCandidates).toHaveBeenLastCalledWith({ status: "accepted", promoted: false, limit: 50 }, expect.any(AbortSignal)));
-    fireEvent.click(screen.getByRole("tab", { name: "已晋升 Promoted" }));
+    fireEvent.click(screen.getByRole("button", { name: "已晋升 Promoted" }));
     await waitFor(() => expect(getCandidates).toHaveBeenLastCalledWith({ promoted: true, limit: 50 }, expect.any(AbortSignal)));
   });
 
@@ -54,7 +61,7 @@ describe("CandidateInbox", () => {
   ] as const)("binds %s to a non-promoted lifecycle query", async (tabName, query) => {
     render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
     await screen.findByRole("listbox", { name: "事实候选 Fact candidates" });
-    fireEvent.click(screen.getByRole("tab", { name: tabName }));
+    fireEvent.click(screen.getByRole("button", { name: tabName }));
     await waitFor(() => expect(getCandidates).toHaveBeenLastCalledWith(query, expect.any(AbortSignal)));
   });
 
@@ -73,13 +80,10 @@ describe("CandidateInbox", () => {
     const stalePage = deferred<api.CandidatePage>();
     getCandidates.mockReset();
     getCandidates
-      .mockImplementationOnce((_filter, signal) => new Promise((resolve, reject) => {
-        stalePage.promise.then(resolve, reject);
-        signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
-      }))
+      .mockImplementationOnce(() => stalePage.promise)
       .mockResolvedValueOnce({ items: [candidateFixture({ id: "candidate_accepted", status: "accepted", predicate: "Accepted fact" })] });
     render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
-    fireEvent.click(screen.getByRole("tab", { name: "已接受 Accepted" }));
+    fireEvent.click(screen.getByRole("button", { name: "已接受 Accepted" }));
     expect(await screen.findByText("Accepted fact")).toBeInTheDocument();
     await act(async () => stalePage.resolve({ items: [candidateFixture({ predicate: "Stale fact" })] }));
     expect(screen.queryByText("Stale fact")).not.toBeInTheDocument();
@@ -90,10 +94,7 @@ describe("CandidateInbox", () => {
     getCandidates.mockResolvedValueOnce({ items: [candidateFixture(), candidateFixture({ id: "candidate_margin", predicate: "Gross profit" })] });
     getCandidate.mockReset();
     getCandidate
-      .mockImplementationOnce((_id, signal) => new Promise((resolve, reject) => {
-        staleDetail.promise.then(resolve, reject);
-        signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
-      }))
+      .mockImplementationOnce(() => staleDetail.promise)
       .mockResolvedValueOnce(candidateDetailFixture({ id: "candidate_margin", predicate: "Gross profit" }));
     const onEvidenceChange = vi.fn();
     render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={onEvidenceChange} onProjectRefresh={vi.fn()} />);
@@ -135,6 +136,49 @@ describe("CandidateInbox", () => {
     await screen.findByRole("heading", { name: "Revenue" });
     expect(screen.getByRole("button", { name: "接受 Accept" })).toBeDisabled();
     await act(async () => pending.resolve({ id: "candidate_revenue", status: "accepted", version: 1, currentHash: "a".repeat(64), auditId: "review_1" }));
+  });
+
+  it("loads list and detail after StrictMode replays lifecycle effects", async () => {
+    render(<StrictMode><CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} /></StrictMode>);
+    const row = await screen.findByRole("option", { name: /Revenue/ });
+    expect(screen.queryByText("正在载入候选 Loading candidates")).not.toBeInTheDocument();
+    fireEvent.click(row);
+    expect(await screen.findByRole("heading", { name: "Revenue" })).toBeInTheDocument();
+    expect(screen.queryByText("正在核对候选与来源 Resolving candidate")).not.toBeInTheDocument();
+  });
+
+  it("discards an old cursor response after a promotion refreshes the list", async () => {
+    const oldCursor = deferred<api.CandidatePage>();
+    const accepted = candidateFixture({ status: "accepted" });
+    getCandidates.mockImplementation(async (filterInput) => {
+      const filter = filterInput as { cursor?: string };
+      return filter.cursor ? oldCursor.promise : { items: [accepted], nextCursor: "cursor_1" };
+    });
+    getCandidate.mockResolvedValue(candidateDetailFixture({ status: "accepted" }));
+    vi.mocked(api.promoteCandidate).mockResolvedValue({
+      id: "fact_revenue",
+      subjectEntityId: "entity_atlas",
+      predicate: "Revenue",
+      value: "26044000000",
+      sourceDocumentId: "source_atlas_q1",
+      pointer: "extracted/documents/source_atlas_q1/facts.jsonl"
+    });
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("option", { name: /Revenue/ }));
+    await screen.findByRole("button", { name: "晋升事实 Promote Fact" });
+    fireEvent.click(screen.getByRole("button", { name: "加载更多 Load more" }));
+    fireEvent.click(screen.getByRole("button", { name: "晋升事实 Promote Fact" }));
+    await waitFor(() => expect(getCandidates.mock.calls.filter(([filter]) => !(filter as { cursor?: string }).cursor).length).toBeGreaterThanOrEqual(2));
+    await act(async () => oldCursor.resolve({ items: [candidateFixture({ id: "candidate_stale", predicate: "Stale cursor fact" })] }));
+    expect(screen.queryByText("Stale cursor fact")).not.toBeInTheDocument();
+  });
+
+  it("shows parser and safe pointer at a glance without inventing a locator", async () => {
+    render(<CandidateInbox project={projectFixture()} sessionAvailable onEvidenceChange={vi.fn()} onProjectRefresh={vi.fn()} />);
+    const row = await screen.findByRole("option", { name: /Revenue/ });
+    expect(row).toHaveTextContent("xbrl-v2");
+    expect(row).toHaveTextContent("candidates/state.json");
+    expect(row).toHaveTextContent("详情查看 locator");
   });
 
   it("loads a selected detail, marks aria-selected and publishes it to the persistent rail", async () => {

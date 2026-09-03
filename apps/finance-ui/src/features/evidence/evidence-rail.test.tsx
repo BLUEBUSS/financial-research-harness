@@ -32,6 +32,10 @@ describe("EvidenceRail", () => {
     expect(screen.getByText("dimensional")).toBeInTheDocument();
     expect(screen.getByText("us-gaap:ProductAxis").parentElement).toHaveTextContent("atlas:ComputeMember");
     expect(screen.getByText(HASH_B)).toBeInTheDocument();
+    expect(screen.getAllByText("source_atlas_q1").length).toBeGreaterThan(0);
+    expect(screen.getByText("artifact_revenue")).toBeInTheDocument();
+    expect(screen.getByText("extracted/documents/source_atlas_q1/metadata.json")).toHaveClass("bounded-copy");
+    expect(screen.getByText("Atlas Systems")).toHaveClass("bounded-copy");
     expect(screen.queryByText(/artifact body/i)).not.toBeInTheDocument();
   });
 

@@ -91,9 +91,10 @@ function CandidateRow({
       </span>
       <strong className="bounded-copy">{candidate.predicate}</strong>
       <span className="candidate-row-value tabular-value bounded-copy">{candidate.value}<small>{candidate.unit ?? "—"}</small></span>
-      <span className="candidate-row-period tabular-value">{candidate.period ?? "—"}</span>
-      <span className="candidate-row-meta bounded-copy">{candidate.subjectEntityId ?? "—"}</span>
-      <span className="candidate-row-meta bounded-copy">{candidate.sourceClass} · {candidate.sourceDocumentId}</span>
+      <span className="candidate-row-period tabular-value bounded-copy">{candidate.period ?? "—"}</span>
+      <span className="candidate-row-meta candidate-row-entity bounded-copy">{candidate.subjectEntityId ?? "—"}</span>
+      <span className="candidate-row-meta candidate-row-source bounded-copy">{candidate.sourceClass} · {candidate.sourceDocumentId}</span>
+      <span className="candidate-row-meta candidate-row-trace bounded-copy">{candidate.parserVersion} · {candidate.pointer} · 详情查看 locator</span>
     </button>
   );
 }
@@ -130,10 +131,23 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   const selectedIdRef = useRef<string | undefined>(undefined);
   const loadMoreController = useRef<AbortController | undefined>(undefined);
   const mutatingCandidateIdsRef = useRef(new Set<string>());
+  const listGeneration = useRef(0);
+  const loadMoreGeneration = useRef(0);
 
-  useEffect(() => () => {
-    mounted.current = false;
+  const invalidateLoadMore = useCallback(() => {
+    loadMoreGeneration.current += 1;
     loadMoreController.current?.abort();
+    loadMoreController.current = undefined;
+    if (mounted.current) setLoadingMore(false);
+  }, []);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      loadMoreGeneration.current += 1;
+      loadMoreController.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -142,21 +156,23 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
 
   useEffect(() => {
     activeFilter.current = filterId;
-    loadMoreController.current?.abort();
+    invalidateLoadMore();
     setSelectedId(undefined);
     setDetailState({ kind: "empty" });
     setListState({ kind: "loading" });
     onEvidenceChange(undefined);
-  }, [filterId, onEvidenceChange]);
+  }, [filterId, invalidateLoadMore, onEvidenceChange]);
 
   useEffect(() => {
+    const generation = ++listGeneration.current;
+    invalidateLoadMore();
     const controller = new AbortController();
     setListState((current) => current.kind === "ready" || (current.kind === "error" && current.page) ? current : { kind: "loading" });
     setLoadingMore(false);
     const requestedFilter = filterId;
     void getCandidates({ ...filter.query, limit: 50 }, controller.signal).then(
       (page) => {
-        if (!controller.signal.aborted && mounted.current && activeFilter.current === requestedFilter) {
+        if (!controller.signal.aborted && mounted.current && listGeneration.current === generation && activeFilter.current === requestedFilter) {
           setListState({ kind: "ready", page });
           const selected = selectedIdRef.current;
           if (selected && !page.items.some((candidate) => candidate.id === selected)) {
@@ -167,7 +183,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
         }
       },
       (error: unknown) => {
-        if (controller.signal.aborted || isAbort(error) || !mounted.current || activeFilter.current !== requestedFilter) return;
+        if (controller.signal.aborted || isAbort(error) || !mounted.current || listGeneration.current !== generation || activeFilter.current !== requestedFilter) return;
         const apiError = toApiError(error);
         if (apiError.kind === "recovery") setRecoveryLocked(true);
         setListState((current) => {
@@ -177,7 +193,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
       }
     );
     return () => controller.abort();
-  }, [filterId, filter.query, onEvidenceChange, refreshVersion]);
+  }, [filterId, filter.query, invalidateLoadMore, onEvidenceChange, refreshVersion]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -187,7 +203,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
     onEvidenceChange(undefined, true);
     void getCandidate(requestedId, controller.signal).then(
       (candidate) => {
-        if (controller.signal.aborted || !mounted.current || requestedId !== selectedId) return;
+        if (controller.signal.aborted || !mounted.current || selectedIdRef.current !== requestedId) return;
         if (candidate.id !== requestedId) {
           const error = new ResearchApiError("invalid-response", "INVALID_RESPONSE");
           setDetailState({ kind: "error", candidateId: requestedId, error });
@@ -199,7 +215,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
         queueMicrotask(() => document.getElementById("candidate-detail-title")?.focus({ preventScroll: true }));
       },
       (error: unknown) => {
-        if (controller.signal.aborted || isAbort(error) || !mounted.current || requestedId !== selectedId) return;
+        if (controller.signal.aborted || isAbort(error) || !mounted.current || selectedIdRef.current !== requestedId) return;
         const apiError = toApiError(error);
         if (apiError.kind === "recovery") setRecoveryLocked(true);
         setDetailState({ kind: "error", candidateId: requestedId, error: apiError });
@@ -209,12 +225,18 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
     return () => controller.abort();
   }, [onEvidenceChange, refreshVersion, selectedId]);
 
-  const retry = useCallback(() => setRefreshVersion((value) => value + 1), []);
+  const retry = useCallback(() => {
+    listGeneration.current += 1;
+    invalidateLoadMore();
+    setRefreshVersion((value) => value + 1);
+  }, [invalidateLoadMore]);
   const mutationCommitted = useCallback(() => {
     if (!mounted.current) return;
+    listGeneration.current += 1;
+    invalidateLoadMore();
     onProjectRefresh();
     setRefreshVersion((value) => value + 1);
-  }, [onProjectRefresh]);
+  }, [invalidateLoadMore, onProjectRefresh]);
   const runCandidateMutation = useCallback(async <T,>(candidateId: string, operation: () => Promise<T>): Promise<T> => {
     if (mutatingCandidateIdsRef.current.has(candidateId)) throw new ResearchApiError("server", "REQUEST_IN_FLIGHT");
     mutatingCandidateIdsRef.current.add(candidateId);
@@ -240,34 +262,47 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
   const visiblePage = listState.kind === "ready" ? listState.page : listState.kind === "error" ? listState.page : undefined;
   const items = visiblePage?.items ?? [];
   const itemIndex = useMemo(() => new Map(items.map((candidate, index) => [candidate.id, index])), [items]);
+  const selectCandidate = (candidateId: string) => {
+    invalidateLoadMore();
+    setSelectedId(candidateId);
+  };
   const selectByIndex = (index: number) => {
     const boundedIndex = Math.max(0, Math.min(index, items.length - 1));
     const candidate = items[boundedIndex];
     if (!candidate) return;
-    setSelectedId(candidate.id);
+    selectCandidate(candidate.id);
     queueMicrotask(() => document.querySelector<HTMLElement>(`[data-candidate-id="${candidate.id}"]`)?.focus());
   };
 
   const loadMore = async () => {
     if (listState.kind !== "ready" || !listState.page.nextCursor || loadingMore) return;
     const controller = new AbortController();
-    loadMoreController.current?.abort();
+    invalidateLoadMore();
     loadMoreController.current = controller;
     const requestedFilter = filterId;
+    const requestedCursor = listState.page.nextCursor;
+    const requestedListGeneration = listGeneration.current;
+    const requestedLoadMoreGeneration = ++loadMoreGeneration.current;
     setLoadingMore(true);
     try {
-      const page = await getCandidates({ ...filter.query, limit: 50, cursor: listState.page.nextCursor }, controller.signal);
-      if (!controller.signal.aborted && mounted.current && activeFilter.current === requestedFilter) {
-        setListState({ kind: "ready", page: { items: [...listState.page.items, ...page.items], ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) } });
+      const page = await getCandidates({ ...filter.query, limit: 50, cursor: requestedCursor }, controller.signal);
+      if (!controller.signal.aborted && mounted.current && activeFilter.current === requestedFilter
+        && listGeneration.current === requestedListGeneration && loadMoreGeneration.current === requestedLoadMoreGeneration) {
+        setListState((current) => {
+          if (current.kind !== "ready" || current.page.nextCursor !== requestedCursor) return current;
+          return { kind: "ready", page: { items: [...current.page.items, ...page.items], ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) } };
+        });
       }
     } catch (error) {
-      if (!controller.signal.aborted && !isAbort(error) && mounted.current && activeFilter.current === requestedFilter) {
+      if (!controller.signal.aborted && !isAbort(error) && mounted.current && activeFilter.current === requestedFilter
+        && listGeneration.current === requestedListGeneration && loadMoreGeneration.current === requestedLoadMoreGeneration) {
         const apiError = toApiError(error);
         if (apiError.kind === "recovery") setRecoveryLocked(true);
         setListState({ kind: "error", error: apiError, page: listState.page });
       }
     } finally {
-      if (!controller.signal.aborted && mounted.current && activeFilter.current === requestedFilter) setLoadingMore(false);
+      if (!controller.signal.aborted && mounted.current && activeFilter.current === requestedFilter
+        && listGeneration.current === requestedListGeneration && loadMoreGeneration.current === requestedLoadMoreGeneration) setLoadingMore(false);
     }
   };
 
@@ -278,14 +313,17 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
         <p>{project.candidateLifecycle.pending} 条候选等待判断。所有写入均在服务器确认后呈现。</p>
       </div>
       {recoveryLocked ? <div className="recovery-banner" role="alert">研究状态需要恢复，审核已锁定 Recovery required</div> : null}
-      <div className="filter-tabs" role="tablist" aria-label="候选筛选 Candidate filters">
+      <div className="filter-tabs" role="group" aria-label="候选筛选 Candidate filters">
         {FILTERS.map((item) => (
           <button
             key={item.id}
             type="button"
-            role="tab"
-            aria-selected={filterId === item.id}
-            onClick={() => setFilterId(item.id)}
+            aria-pressed={filterId === item.id}
+            onClick={() => {
+              listGeneration.current += 1;
+              invalidateLoadMore();
+              setFilterId(item.id);
+            }}
           >{item.label} <small>{item.english}</small></button>
         ))}
       </div>
@@ -302,7 +340,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
                   key={candidate.id}
                   candidate={candidate}
                   selected={candidate.id === selectedId}
-                  onSelect={() => setSelectedId(candidate.id)}
+                  onSelect={() => selectCandidate(candidate.id)}
                   onNavigate={(direction) => selectByIndex((itemIndex.get(candidate.id) ?? 0) + direction)}
                 />
               ))}

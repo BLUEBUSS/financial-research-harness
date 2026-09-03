@@ -14,8 +14,8 @@ export function CandidateDetailPanel({ candidate }: { candidate: CandidateDetail
       </header>
       <dl className="candidate-values">
         <div><dt>Exact value</dt><dd className="tabular-value bounded-copy">{candidate.value}</dd></div>
-        <div><dt>Unit</dt><dd>{candidate.unit ?? "—"}</dd></div>
-        <div><dt>Period</dt><dd className="tabular-value">{candidate.period ?? "—"}</dd></div>
+        <div><dt>Unit</dt><dd className="bounded-copy">{candidate.unit ?? "—"}</dd></div>
+        <div><dt>Period</dt><dd className="tabular-value bounded-copy">{candidate.period ?? "—"}</dd></div>
         <div><dt>Entity</dt><dd className="bounded-copy">{candidate.subjectEntityId ?? "—"}</dd></div>
         <div><dt>Source class</dt><dd>{candidate.sourceClass}</dd></div>
         <div><dt>Version</dt><dd className="tabular-value">v{candidate.version}</dd></div>

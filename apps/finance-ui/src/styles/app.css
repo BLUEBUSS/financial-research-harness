@@ -780,7 +780,7 @@ main {
   background: rgba(213, 168, 76, 0.08);
 }
 
-.filter-tabs button[aria-selected="true"] {
+.filter-tabs button[aria-pressed="true"] {
   color: var(--ink-950);
   border-color: var(--amber-300);
   background: var(--amber-300);
@@ -921,12 +921,17 @@ main {
   font-size: 0.72rem;
 }
 
-.candidate-row-meta:first-of-type {
+.candidate-row-entity {
   grid-column: 2;
 }
 
-.candidate-row-meta:last-child {
+.candidate-row-source {
   grid-column: 3 / 5;
+}
+
+.candidate-row-trace {
+  grid-column: 2 / 5;
+  user-select: text;
 }
 
 .tabular-value {
@@ -1521,8 +1526,9 @@ main {
 
   .candidate-row-value,
   .candidate-row-period,
-  .candidate-row-meta:first-of-type,
-  .candidate-row-meta:last-child {
+  .candidate-row-entity,
+  .candidate-row-source,
+  .candidate-row-trace {
     grid-column: auto;
   }
 

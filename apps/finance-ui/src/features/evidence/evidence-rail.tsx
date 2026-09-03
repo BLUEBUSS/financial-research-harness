@@ -82,7 +82,7 @@ export function EvidenceRail({ candidate, loading = false }: { candidate?: Candi
           <div className="evidence-source">
             <span className={`source-class source-${candidate.sourceClass}`}>{candidate.sourceClass}</span>
             <h2 className="bounded-copy">{candidate.source.title}</h2>
-            <p>{candidate.source.publisher}</p>
+            <p className="bounded-copy">{candidate.source.publisher}</p>
             {externalUrl ? (
               <a href={externalUrl} target="_blank" rel="noopener noreferrer">查看一手来源 Open source ↗</a>
             ) : candidate.source.sourceUrl ? <span className="unsafe-url">来源地址不可安全打开 Unsafe source URL</span> : null}
@@ -95,6 +95,10 @@ export function EvidenceRail({ candidate, loading = false }: { candidate?: Candi
             <Field label="Artifact" value={candidate.artifactKind} />
             <Field label="Parser" value={`${candidate.provenance.parserName} / ${candidate.provenance.parserVersion}`} mono />
             <Field label="Source class" value={candidate.provenance.sourceClass} />
+            <Field label="来源 ID / Source ID" value={candidate.source.id} mono />
+            <Field label="来源文档 / Source document" value={candidate.provenance.sourceDocumentId} mono />
+            <Field label="工件 ID / Artifact ID" value={candidate.provenance.artifactId} mono />
+            <Field label="来源指针 / Source pointer" value={candidate.provenance.sourcePointer} mono />
           </dl>
           <div className="locator-register">
             <span className="eyebrow">精确定位 LOCATOR</span>

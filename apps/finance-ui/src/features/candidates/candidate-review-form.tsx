@@ -73,7 +73,10 @@ export function CandidateReviewForm({
   const mounted = useRef(true);
   const busyRef = useRef(false);
   const formRef = useRef<HTMLFormElement>(null);
-  useEffect(() => () => { mounted.current = false; }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const mutationsDisabled = !sessionAvailable || recoveryLocked || mutationLocked || busy;
   const reviewable = candidate.status === "pending_review" || candidate.status === "deferred";
