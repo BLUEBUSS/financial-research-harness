@@ -33,6 +33,7 @@ function candidate(input: {
   artifactId: string;
   concept: string;
   riskTier: "medium" | "high";
+  period?: string;
 }): FactCandidate {
   const locator = {
     sourceHash: SOURCE_HASH,
@@ -53,7 +54,7 @@ function candidate(input: {
     predicate: input.predicate,
     value: input.value,
     unit: "iso4217:USD",
-    period: "FY2026",
+    period: input.period ?? "2026-01-01/2026-12-31",
     excerpt: `${input.predicate} was ${input.value} in the official filing.`,
     sourceClass: "primary" as const,
     sourceArtifactIds: [input.artifactId],
@@ -110,7 +111,7 @@ export async function createReviewConsoleFixture(options: ReviewConsoleFixtureOp
   for (const claim of [
     {
       id: "claim_demand",
-      title: "Demand remains durable",
+      title: "Data center demand remains durable",
       statement: "Infrastructure investment may continue to support demand.",
       invalidationConditions: ["Customer infrastructure investment contracts."],
       openQuestions: ["How durable is customer spending?"]
@@ -168,7 +169,8 @@ export async function createReviewConsoleFixture(options: ReviewConsoleFixtureOp
     value: "60000000000",
     artifactId: "artifact_revenue",
     concept: "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
-    riskTier: "high"
+    riskTier: "high",
+    period: "2024-01-29/2024-04-28"
   });
   const store = new CandidateStore({ root, projectId: "project_atlas" });
   await store.create(promotedCandidate);
@@ -178,6 +180,8 @@ export async function createReviewConsoleFixture(options: ReviewConsoleFixtureOp
     const provenance = item.provenance[0]!;
     if (!("concept" in provenance.locator)) throw new Error("E2E_FIXTURE_LOCATOR_INVALID");
     const locator = provenance.locator as Extract<ParsedArtifact, { kind: "xbrl_fact" }>["locator"];
+    const [start, end] = item.period!.split("/", 2);
+    if (!start || !end) throw new Error("E2E_FIXTURE_PERIOD_INVALID");
     return {
       kind: "xbrl_fact",
       id: provenance.artifactId,
@@ -190,7 +194,7 @@ export async function createReviewConsoleFixture(options: ReviewConsoleFixtureOp
       contextScope: locator.contextScope,
       dimensions: [],
       unit: item.unit!,
-      period: { kind: "start_end", start: "2026-01-01", end: "2026-12-31" },
+      period: { kind: "start_end", start, end },
       locator,
       parserName: "inline-xbrl",
       parserVersion: "xbrl-v2",

@@ -36,6 +36,7 @@ Browser coverage:
 - 1440px covers Overview -> Candidate list/detail -> Evidence locator -> review mutation -> hash refresh -> stale 409 -> Initial Baseline approval;
 - a separate fixture covers pending -> accept -> Promote Fact -> persisted strict Fact, with no optimistic duplicate action;
 - 1366px, 1024px, and 720px have no page-level horizontal overflow and preserve the main-before-Evidence reading order;
+- at 1440px, long exact values and periods remain inside the Candidate panel, while both Claim titles remain geometrically separate from status/evidence badges;
 - key 720px controls are at least 44px high;
 - console errors, page errors, and request failures remain zero;
 - Playwright screenshots are retained only on failure; network traces stay disabled so the process-local mutation header is never persisted.
@@ -78,9 +79,9 @@ Verified on 2026-09-04:
 
 Screenshots:
 
-- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-47-03-177Z-overview.png`
-- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-47-03-177Z-candidate-evidence.png`
-- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-47-03-177Z-baseline-audit.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-58-59-251Z-overview.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-58-59-251Z-candidate-evidence.png`
+- `C:\Users\Administrator\Research\NVDA\reports\ui-evals\2026-09-03T21-58-59-251Z-baseline-audit.png`
 
 These screenshots demonstrate the accepted historical Baseline only. They do not establish that a real update replay has completed.
 

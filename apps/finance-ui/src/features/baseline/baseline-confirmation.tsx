@@ -175,7 +175,7 @@ function ClaimRecord({
         ) : <span className={acceptedSnapshot ? "accepted-mark" : "stale-mark"}>{acceptedSnapshot ? "已纳入 Accepted Claim" : "已过期 Stale Claim"}</span>}
       </legend>
       <div className="claim-record-heading">
-        <div><span className="folio">{claim.id}</span><h2 className="bounded-copy">{displayed.title}</h2></div>
+        <div className="claim-record-copy"><span className="folio">{claim.id}</span><h2 className="bounded-copy">{displayed.title}</h2></div>
         <div className="claim-state-stack">
           <span className={`status-badge status-${displayed.status}`}>{displayed.status}</span>
           <span className={`evidence-badge evidence-${displayed.evidenceStrength}`}>{displayed.evidenceStrength}</span>
@@ -461,7 +461,7 @@ export function BaselineConfirmation({ project, sessionAvailable, onProjectRefre
                 {divergences.map(({ binding, claim }) => (
                   <article key={binding.claimId} className="current-divergence-card">
                     <div className="claim-record-heading">
-                      <div><span className="folio">{binding.claimId}</span><h3 className="bounded-copy">{claim.title}</h3></div>
+                      <div className="claim-record-copy"><span className="folio">{binding.claimId}</span><h3 className="bounded-copy">{claim.title}</h3></div>
                       <div className="claim-state-stack"><span className={`status-badge status-${claim.status}`}>{claim.status}</span><span className={`evidence-badge evidence-${claim.evidenceStrength}`}>{claim.evidenceStrength}</span></div>
                     </div>
                     <p className="bounded-copy current-statement">{claim.statement}</p>

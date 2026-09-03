@@ -811,7 +811,7 @@ main {
 .candidate-columns {
   display: grid;
   padding: 0.5rem 0.7rem;
-  grid-template-columns: 7.6rem minmax(7rem, 1fr) minmax(6rem, 0.78fr) 5.2rem;
+  grid-template-columns: minmax(0, 1fr) minmax(8.5rem, 0.78fr);
   gap: 0.5rem;
   color: var(--ivory-600);
   border-bottom: 1px solid var(--ledger-line-strong);
@@ -832,9 +832,15 @@ main {
   contain-intrinsic-size: auto 8rem;
   width: 100%;
   min-width: 0;
-  min-height: 6.5rem;
+  min-height: 8.5rem;
   padding: 0.7rem;
-  grid-template-columns: 7.6rem minmax(7rem, 1fr) minmax(6rem, 0.78fr) 5.2rem;
+  grid-template-columns: minmax(0, 1fr) minmax(8.5rem, 0.78fr);
+  grid-template-areas:
+    "lead value"
+    "predicate value"
+    "period entity"
+    "source source"
+    "trace trace";
   align-items: start;
   gap: 0.42rem 0.5rem;
   color: var(--ivory-200);
@@ -866,6 +872,15 @@ main {
   display: flex;
   flex-wrap: wrap;
   gap: 0.28rem;
+}
+
+.candidate-row-lead {
+  grid-area: lead;
+}
+
+.candidate-row-predicate {
+  grid-area: predicate;
+  min-width: 0;
 }
 
 .risk-badge,
@@ -907,8 +922,13 @@ main {
 
 .candidate-row-value {
   display: flex;
+  min-width: 0;
+  grid-area: value;
   flex-direction: column;
   color: var(--ivory-100);
+  overflow-wrap: normal;
+  word-break: normal;
+  white-space: nowrap;
 }
 
 .candidate-row-value small,
@@ -919,20 +939,25 @@ main {
 }
 
 .candidate-row-period {
+  min-width: 0;
+  grid-area: period;
   color: var(--ivory-400);
   font-size: 0.72rem;
+  overflow-wrap: normal;
+  word-break: normal;
+  white-space: nowrap;
 }
 
 .candidate-row-entity {
-  grid-column: 2;
+  grid-area: entity;
 }
 
 .candidate-row-source {
-  grid-column: 3 / 5;
+  grid-area: source;
 }
 
 .candidate-row-trace {
-  grid-column: 2 / 5;
+  grid-area: trace;
   user-select: text;
 }
 
@@ -1592,17 +1617,24 @@ main {
   min-width: 0;
 }
 
+.claim-record-heading .claim-record-copy {
+  flex: 1 1 0;
+}
+
 .claim-record-heading h2 {
   margin: 0.35rem 0 0;
   font-family: var(--font-display);
   font-size: 1.45rem;
   font-weight: 500;
   line-height: 1.08;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .claim-state-stack {
   display: flex;
   align-items: flex-end;
+  flex: 0 0 auto;
   flex-direction: column;
   gap: 0.3rem;
 }
@@ -2124,14 +2156,6 @@ main {
   .candidate-row {
     min-height: 7.25rem;
     grid-template-columns: minmax(6.8rem, 0.75fr) minmax(8rem, 1.25fr);
-  }
-
-  .candidate-row-value,
-  .candidate-row-period,
-  .candidate-row-entity,
-  .candidate-row-source,
-  .candidate-row-trace {
-    grid-column: auto;
   }
 
   .candidate-values,

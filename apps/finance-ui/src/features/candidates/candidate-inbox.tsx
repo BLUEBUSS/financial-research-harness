@@ -143,7 +143,7 @@ function CandidateRow({
         <span className={`status-badge status-${candidate.status}`}>{candidate.status}</span>
         {candidate.promotedFactId ? <span className="promoted-badge">promoted</span> : null}
       </span>
-      <strong className="bounded-copy">{candidate.predicate}</strong>
+      <strong className="candidate-row-predicate bounded-copy">{candidate.predicate}</strong>
       <span className="candidate-row-value tabular-value bounded-copy">{candidate.value}<small>{candidate.unit ?? "—"}</small></span>
       <span className="candidate-row-period tabular-value bounded-copy">{candidate.period ?? "—"}</span>
       <span className="candidate-row-meta candidate-row-entity bounded-copy">{candidate.subjectEntityId ?? "—"}</span>
@@ -488,7 +488,7 @@ export function CandidateInbox({ project, sessionAvailable, onEvidenceChange, on
       </div>
       <div className="candidate-workbench">
         <div className="candidate-list-panel">
-          <div className="candidate-columns" aria-hidden="true"><span>STATE</span><span>PREDICATE</span><span>VALUE</span><span>PERIOD</span></div>
+          <div className="candidate-columns" aria-hidden="true"><span>STATE / PREDICATE</span><span>VALUE</span></div>
           {listState.kind === "loading" ? <div className="inbox-loading" role="status">正在载入候选 Loading candidates</div> : null}
           {listState.kind === "error" ? <ListFailure error={listState.error} retry={retry} /> : null}
           {listState.kind === "ready" && items.length === 0 ? <div className="inbox-empty">当前筛选没有候选 No candidates</div> : null}

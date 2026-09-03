@@ -48,6 +48,31 @@ test.describe.serial("local Review Console workflow", () => {
     const evidence = page.getByRole("complementary", { name: "证据轨 Evidence Rail" });
     await expect(evidence.getByText("Atlas Systems Form 10-K", { exact: true })).toBeVisible();
     await expect(evidence.getByText("us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax", { exact: true })).toBeVisible();
+    const selectedRow = page.locator(`[data-candidate-id="${fixture.pendingCandidate.id}"]`);
+    const rowGeometry = await selectedRow.evaluate((row) => {
+      const value = row.querySelector<HTMLElement>(".candidate-row-value")!;
+      const period = row.querySelector<HTMLElement>(".candidate-row-period")!;
+      const panel = row.closest<HTMLElement>(".candidate-list-panel")!;
+      const periodBox = period.getBoundingClientRect();
+      const panelBox = panel.getBoundingClientRect();
+      return {
+        value: value.textContent,
+        valueClientWidth: value.clientWidth,
+        valueScrollWidth: value.scrollWidth,
+        valueWhiteSpace: getComputedStyle(value).whiteSpace,
+        period: period.textContent,
+        periodLeft: periodBox.left,
+        periodRight: periodBox.right,
+        panelLeft: panelBox.left,
+        panelRight: panelBox.right
+      };
+    });
+    expect(rowGeometry.value).toContain(fixture.pendingCandidate.value);
+    expect(rowGeometry.valueWhiteSpace).toBe("nowrap");
+    expect(rowGeometry.valueScrollWidth).toBeLessThanOrEqual(rowGeometry.valueClientWidth);
+    expect(rowGeometry.period).toBe(fixture.pendingCandidate.period);
+    expect(rowGeometry.periodLeft).toBeGreaterThanOrEqual(rowGeometry.panelLeft);
+    expect(rowGeometry.periodRight).toBeLessThanOrEqual(rowGeometry.panelRight);
 
     await page.getByLabel("审核人 Reviewer").fill("e2e_reviewer");
     await page.getByLabel("审核理由 Reason").fill("Official filing and consolidated locator verified.");
@@ -90,6 +115,12 @@ test.describe.serial("local Review Console workflow", () => {
     await expect(page.getByText("Baseline 已接纳 Approval committed")).toBeVisible();
     await expect(page.getByText("已接纳 Accepted", { exact: true })).toBeVisible();
     await expect(page.getByText("insufficient 仍表示证据不足；Accepted 不代表 strong。", { exact: true })).toBeVisible();
+    const claimHeadingOverlaps = await page.locator(".baseline-claim-record").evaluateAll((cards) => cards.map((card) => {
+      const title = card.querySelector<HTMLElement>(".claim-record-heading h2")!.getBoundingClientRect();
+      const badges = card.querySelector<HTMLElement>(".claim-state-stack")!.getBoundingClientRect();
+      return title.left < badges.right && title.right > badges.left && title.top < badges.bottom && title.bottom > badges.top;
+    }));
+    expect(claimHeadingOverlaps).toEqual([false, false]);
 
     expect(failures).toEqual({ consoleErrors: [], pageErrors: [], requestFailures: [] });
   });
