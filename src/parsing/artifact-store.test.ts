@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { readFile, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdir, readFile, mkdtemp, readdir, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ParsedArtifactSchema, type ParsedArtifact } from "../domain/schemas.js";
-import { readParsedArtifactById, readParsedArtifacts, writeParsedArtifacts } from "./artifact-store.js";
+import { ParsedArtifactStoreReadError, readParsedArtifactById, readParsedArtifacts, writeParsedArtifacts } from "./artifact-store.js";
 
 const sourceHash = "a".repeat(64);
 
@@ -100,6 +100,32 @@ describe("ParsedArtifact contract", () => {
 });
 
 describe("parsed artifact store", () => {
+  it("rejects a parser directory junction before creating its mutex database outside the project", async () => {
+    const root = await mkdtemp(join(tmpdir(), "artifact-store-junction-root-"));
+    const outside = await mkdtemp(join(tmpdir(), "artifact-store-junction-outside-"));
+    const sourceDirectory = `id_${createHash("sha256").update("doc_example", "utf8").digest("hex")}`;
+    const parserDirectory = `id_${createHash("sha256").update("html-v1", "utf8").digest("hex")}`;
+    const parserPointer = `extracted/${sourceDirectory}/${parserDirectory}`;
+    try {
+      await mkdir(join(root, "extracted", sourceDirectory), { recursive: true });
+      await symlink(outside, join(root, "extracted", sourceDirectory, parserDirectory), process.platform === "win32" ? "junction" : "dir");
+
+      const failure = await readParsedArtifactById({
+        projectRoot: root,
+        sourceDocumentId: "doc_example",
+        parserVersion: "html-v1",
+        artifactId: "artifact_text"
+      }).catch((error) => error);
+
+      expect(failure).toBeInstanceOf(ParsedArtifactStoreReadError);
+      expect(await readdir(outside)).toEqual([]);
+      expect(failure).toMatchObject({ pointer: parserPointer });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
   it("streams one exact bounded artifact without retaining or returning unrelated artifacts", async () => {
     const root = await mkdtemp(join(tmpdir(), "artifact-store-exact-"));
     try {

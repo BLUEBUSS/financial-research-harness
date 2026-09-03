@@ -41,6 +41,10 @@ const JOURNAL_BODY_SENTINEL = CLAIM_BODY_SENTINEL;
 const USER_AGENT_SENTINEL = "USER_AGENT_SECRET_SENTINEL contact@example.invalid";
 const sourceHash = "a".repeat(64);
 
+async function directoryLink(target: string, path: string): Promise<void> {
+  await symlink(target, path, process.platform === "win32" ? "junction" : "dir");
+}
+
 afterEach(async () => {
   delete process.env.FRH_SEC_USER_AGENT;
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -384,12 +388,14 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
       ruleId: "rule_pool", inputHash: sourceHash, profileId: "profile_pool", profileHash: "b".repeat(64), ruleHash: "c".repeat(64)
     }));
     let inFlight = 0;
+    let calls = 0;
     const failure = await readCandidateDetailsForConsole({
       projectRoot: "unused",
       projectId: "project_pool",
       concurrency: 4,
       readState: async () => ({ kind: "candidate-state" as const, version: 1 as const, candidates, reviewEvents: [] }),
       resolveDetail: async (_root, candidate) => {
+        calls += 1;
         inFlight += 1;
         try {
           if (candidate.id.endsWith("_0")) { await delay(1); throw new Error("resolver failure"); }
@@ -402,7 +408,23 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
     }).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(Error);
     expect((failure as Error).message).toBe("resolver failure");
+    expect(calls).toBeLessThanOrEqual(4);
     expect(inFlight).toBe(0);
+  });
+
+  it("fails closed on an empty Claim junction instead of treating it as an empty directory", async () => {
+    const { root } = await createAcceptedProject();
+    const pointer = "research/claims";
+    const outside = await mkdtemp(join(tmpdir(), "review-console-empty-junction-"));
+    roots.push(outside);
+    await rm(join(root, ...pointer.split("/")), { recursive: true, force: true });
+    await directoryLink(outside, join(root, ...pointer.split("/")));
+
+    const failure = await readProjectOverview(root).catch((error) => error);
+
+    expect(failure).toBeInstanceOf(ReviewConsoleReadError);
+    expect(failure).toMatchObject({ code: "INTEGRITY_CHECK_FAILED", pointer });
+    expect(await readdir(outside)).toEqual([]);
   });
 
   it("projects an accepted initial Baseline as baseline_complete even when the last dogfood checkpoint awaited promotion", async () => {

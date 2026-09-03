@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { JsonSafeValueSchema, ParsedArtifactSchema, SafeIdentifierSchema, type ParsedArtifact } from "../domain/schemas.js";
-import { withFileMutex } from "../storage/file-mutex.js";
 import { BoundedFileReadError, readBoundedProjectText, withBoundedProjectFileHandle } from "../storage/bounded-file.js";
+import { ProjectPathIntegrityError, withProjectFileMutex } from "../storage/project-path.js";
 import { z } from "zod";
 
 const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/i);
@@ -68,7 +68,7 @@ function paths(input: Pick<WriteParsedArtifactsInput, "projectRoot" | "sourceDoc
     directory: join(input.projectRoot, ...relativeDirectory.split("/")),
     artifacts: join(input.projectRoot, ...relativeDirectory.split("/"), "artifacts.jsonl"),
     manifest: join(input.projectRoot, ...relativeDirectory.split("/"), "manifest.json"),
-    mutex: join(input.projectRoot, ...relativeDirectory.split("/"), ".artifacts.mutex"),
+    mutexPath: `${relativeDirectory}/.artifacts.mutex`,
     artifactsPath: `${relativeDirectory}/artifacts.jsonl`,
     manifestPath: `${relativeDirectory}/manifest.json`
   };
@@ -165,7 +165,7 @@ async function atomicWrite(path: string, content: string): Promise<void> {
 export async function writeParsedArtifacts(input: WriteParsedArtifactsInput): Promise<ParsedArtifactStoreResult> {
   validateBatch(input);
   const target = paths(input);
-  return withFileMutex(target.mutex, async () => {
+  return withProjectFileMutex(input.projectRoot, target.mutexPath, async () => {
     const existingManifest = await readManifest(target.manifest);
     const artifactFile = await readArtifactFile(target.artifacts);
     if (!existingManifest && artifactFile.exists) throw new Error("parsed artifact JSONL exists without a manifest; refusing orphan adoption");
@@ -197,7 +197,6 @@ export async function writeParsedArtifacts(input: WriteParsedArtifactsInput): Pr
       warnings: [...new Set([...(existingManifest?.warnings ?? []), ...input.warnings])],
       coverage: input.coverage
     });
-    await mkdir(target.directory, { recursive: true });
     await atomicWrite(target.artifacts, canonicalArtifactsJsonl(allArtifacts));
     await atomicWrite(target.manifest, `${JSON.stringify(manifest, null, 2)}\n`);
     return { artifactsPath: target.artifactsPath, manifestPath: target.manifestPath, artifactCount: manifest.artifactCount };
@@ -206,7 +205,7 @@ export async function writeParsedArtifacts(input: WriteParsedArtifactsInput): Pr
 
 export async function readParsedArtifacts(input: { projectRoot: string; sourceDocumentId: string; parserVersion: string; parserName?: string; inputHash?: string }): Promise<ParsedArtifact[]> {
   const target = paths(input);
-  return withFileMutex(target.mutex, async () => {
+  return withProjectFileMutex(input.projectRoot, target.mutexPath, async () => {
     const manifest = await readManifest(target.manifest);
     if (!manifest) throw new Error("parsed artifact manifest is missing; refusing to expose incomplete data");
     if (manifest.sourceDocumentId !== input.sourceDocumentId || manifest.parserVersion !== input.parserVersion || (input.parserName !== undefined && manifest.parserName !== input.parserName) || (input.inputHash !== undefined && manifest.inputHash !== input.inputHash)) {
@@ -259,7 +258,8 @@ export async function readParsedArtifactById(input: {
   if (!Number.isSafeInteger(maxLineBytes) || maxLineBytes <= 0 || maxLineBytes > MAX_EXACT_ARTIFACT_JSONL_BYTES) throw new Error("maxLineBytes must be within the exact artifact file budget");
   if (!Number.isSafeInteger(streamHighWaterMark) || streamHighWaterMark <= 0 || streamHighWaterMark > MAX_EXACT_ARTIFACT_JSONL_BYTES) throw new Error("streamHighWaterMark must be within the exact artifact file budget");
   const target = paths(input);
-  return withFileMutex(target.mutex, async () => {
+  try {
+    return await withProjectFileMutex(input.projectRoot, target.mutexPath, async () => {
     const manifest = await readBoundedExactManifest(input.projectRoot, target.manifestPath);
     if (manifest.sourceDocumentId !== input.sourceDocumentId
       || manifest.parserVersion !== input.parserVersion
@@ -326,5 +326,10 @@ export async function readParsedArtifactById(input: {
       if (error instanceof BoundedFileReadError) throw new ParsedArtifactStoreReadError(error.message, error.pointer);
       throw new ParsedArtifactStoreReadError(error instanceof Error ? error.message : "parsed artifact JSONL read failed", target.artifactsPath);
     }
-  });
+    });
+  } catch (error) {
+    if (error instanceof ParsedArtifactStoreReadError) throw error;
+    if (error instanceof ProjectPathIntegrityError) throw new ParsedArtifactStoreReadError(error.message, error.pointer);
+    throw new ParsedArtifactStoreReadError(error instanceof Error ? error.message : "parsed artifact mutex failed", target.mutexPath);
+  }
 }

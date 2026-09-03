@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Dirent } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rm } from "node:fs/promises";
+import type { BigIntStats, Dirent } from "node:fs";
+import { lstat, mkdir, open, opendir, realpath, rm } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { SafeRelativePathSchema } from "../domain/schemas.js";
 import { replaceWithRetry } from "./atomic-write.js";
@@ -85,6 +85,25 @@ async function verifyDirectory(path: string, expectedRealPath: string, rootRealP
   if (!inside(rootRealPath, actualRealPath) || !samePath(actualRealPath, expectedRealPath)) throw new ProjectPathIntegrityError(pointer);
 }
 
+interface DirectorySnapshot {
+  metadata: BigIntStats;
+  realPath: string;
+}
+
+function sameDirectoryIdentity(left: BigIntStats, right: BigIntStats): boolean {
+  if (left.dev !== right.dev || left.ino !== right.ino || left.size !== right.size || left.mtimeNs !== right.mtimeNs || left.ctimeNs !== right.ctimeNs) return false;
+  if (left.ino === 0n && right.ino === 0n) return left.birthtimeNs === right.birthtimeNs && left.ctimeNs === right.ctimeNs;
+  return true;
+}
+
+async function directorySnapshot(parsed: ParsedProjectPath): Promise<DirectorySnapshot> {
+  const metadata = await lstat(parsed.targetPath, { bigint: true });
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) throw new ProjectPathIntegrityError(parsed.pointer);
+  const realPath = await realpath(parsed.targetPath);
+  if (!inside(parsed.rootRealPath, realPath) || !samePath(realPath, parsed.expectedRealPath)) throw new ProjectPathIntegrityError(parsed.pointer);
+  return { metadata, realPath };
+}
+
 async function ensureDirectoryPath(parsed: ParsedProjectPath): Promise<void> {
   const segments = parsed.pointer.split("/");
   let currentPath = parsed.projectRoot;
@@ -154,17 +173,45 @@ export async function readOptionalProjectText(input: ProjectPathInput & { maxByt
   }
 }
 
-export async function listProjectDirectory(input: ProjectPathInput & { allowMissing?: boolean }): Promise<Dirent<string>[]> {
+async function readProjectDirectoryInternal(input: ProjectPathInput & { maxEntries?: number; optional: boolean }): Promise<Dirent<string>[] | undefined> {
   const parsed = await parsePath(input);
+  const maxEntries = input.maxEntries ?? 100_000;
+  if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0) throw new ProjectPathIntegrityError(parsed.pointer);
+  let directory;
   try {
-    await verifyDirectory(parsed.targetPath, parsed.expectedRealPath, parsed.rootRealPath, parsed.pointer);
-    const entries = await readdir(parsed.targetPath, { withFileTypes: true, encoding: "utf8" });
-    await verifyDirectory(parsed.targetPath, parsed.expectedRealPath, parsed.rootRealPath, parsed.pointer);
+    const before = await directorySnapshot(parsed);
+    directory = await opendir(parsed.targetPath, { encoding: "utf8" });
+    const entries: Dirent<string>[] = [];
+    while (true) {
+      const entry = await directory.read();
+      if (entry === null) break;
+      entries.push(entry);
+      if (entries.length > maxEntries) throw new ProjectPathIntegrityError(parsed.pointer);
+    }
+    await directory.close();
+    directory = undefined;
+    const after = await directorySnapshot(parsed);
+    if (!samePath(before.realPath, after.realPath) || !sameDirectoryIdentity(before.metadata, after.metadata)) throw new ProjectPathIntegrityError(parsed.pointer);
     return entries;
   } catch (error) {
-    if (input.allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if (input.optional && (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error instanceof ProjectPathIntegrityError ? error : new ProjectPathIntegrityError(parsed.pointer);
+  } finally {
+    await directory?.close().catch(() => undefined);
   }
+}
+
+export async function readProjectDirectory(input: ProjectPathInput & { maxEntries?: number }): Promise<Dirent<string>[]> {
+  return await readProjectDirectoryInternal({ ...input, optional: false }) as Dirent<string>[];
+}
+
+export async function readOptionalProjectDirectory(input: ProjectPathInput & { maxEntries?: number }): Promise<Dirent<string>[] | undefined> {
+  return readProjectDirectoryInternal({ ...input, optional: true });
+}
+
+export async function listProjectDirectory(input: ProjectPathInput & { allowMissing?: boolean; maxEntries?: number }): Promise<Dirent<string>[]> {
+  if (input.allowMissing) return await readOptionalProjectDirectory(input) ?? [];
+  return readProjectDirectory(input);
 }
 
 export async function removeProjectFile(input: ProjectPathInput & { allowMissing?: boolean }): Promise<void> {

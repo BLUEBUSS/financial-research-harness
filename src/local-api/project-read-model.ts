@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { readdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
@@ -36,6 +35,7 @@ import {
 } from "../project/initial-baseline-approval.js";
 import { parseMarkdownObject } from "../storage/markdown-object.js";
 import { BoundedFileReadError, readBoundedProjectText } from "../storage/bounded-file.js";
+import { readOptionalProjectDirectory } from "../storage/project-path.js";
 import { assertCandidateStateTransactionHistory } from "../storage/candidate-state-transaction.js";
 import {
   AuditEventSummarySchema,
@@ -253,17 +253,6 @@ async function readBoundedText(projectRoot: string, pointer: string): Promise<st
   return readBoundedProjectText({ projectRoot, pointer, maxBytes: MAX_PERSISTED_FILE_BYTES });
 }
 
-async function readOptionalDirectory(path: string, maxEntries = MAX_BASELINE_CANDIDATE_ENTRIES): Promise<Dirent<string>[] | undefined> {
-  try {
-    const entries = await readdir(path, { withFileTypes: true, encoding: "utf8" });
-    if (entries.length > maxEntries) throw new Error("persisted directory exceeds bounded entry limit");
-    return entries;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-}
-
 async function readManifest(projectRoot: string): Promise<Manifest> {
   return StrictManifestSchema.parse(parseYaml(await readBoundedText(projectRoot, "research-project.yaml")));
 }
@@ -284,8 +273,7 @@ async function readPrimaryEntity(projectRoot: string, manifest: Manifest) {
 }
 
 async function readClaims(projectRoot: string): Promise<Array<{ object: Claim; pointer: string; hash: string }>> {
-  const directory = join(projectRoot, "research", "claims");
-  const entries = await readOptionalDirectory(directory, 100);
+  const entries = await readOptionalProjectDirectory({ projectRoot, pointer: "research/claims", maxEntries: 100 });
   if (!entries) throw new ReviewConsoleReadError("REQUIRED_STATE_MISSING", "research/claims");
   const claims: Array<{ object: Claim; pointer: string; hash: string }> = [];
   const ids = new Set<string>();
@@ -534,11 +522,9 @@ function auditSummaries(state: CandidateState, approvals: ApprovalRecord[], limi
 }
 
 async function validateLegacyBaselineCandidateArchive(projectRoot: string, projectId: string, activeArchivePresent: boolean): Promise<void> {
-  const internalDirectory = join(projectRoot, ".research", "baseline-candidates", "archive");
-  const summaryDirectory = join(projectRoot, "research", "baseline-candidates", "archive");
   const [internalEntries, summaryEntries] = await Promise.all([
-    readOptionalDirectory(internalDirectory, MAX_LEGACY_ARCHIVE_ENTRIES),
-    readOptionalDirectory(summaryDirectory, MAX_LEGACY_ARCHIVE_ENTRIES)
+    readOptionalProjectDirectory({ projectRoot, pointer: ".research/baseline-candidates/archive", maxEntries: MAX_LEGACY_ARCHIVE_ENTRIES }),
+    readOptionalProjectDirectory({ projectRoot, pointer: "research/baseline-candidates/archive", maxEntries: MAX_LEGACY_ARCHIVE_ENTRIES })
   ]);
   if (!activeArchivePresent && internalEntries !== undefined) throw new Error("legacy archive directory is not declared by the active baseline candidate layout");
   if (internalEntries === undefined && summaryEntries === undefined) return;
@@ -598,8 +584,7 @@ async function validateLegacyBaselineCandidateArchive(projectRoot: string, proje
 }
 
 async function readBaselineViewInternal(projectRoot: string, manifest: Manifest, claims: Array<{ object: Claim; pointer: string; hash: string }>, approvals?: ApprovalRecord[]): Promise<BaselineCandidateView> {
-  const directory = join(projectRoot, ".research", "baseline-candidates");
-  const entries = await readOptionalDirectory(directory);
+  const entries = await readOptionalProjectDirectory({ projectRoot, pointer: ".research/baseline-candidates", maxEntries: MAX_BASELINE_CANDIDATE_ENTRIES });
   const candidates = [] as Array<z.infer<typeof StrictBaselineCandidateSchema>>;
   let archiveDirectorySeen = false;
   if (entries) {
@@ -871,17 +856,27 @@ export async function readCandidateDetailsForConsole<T = CandidateDetail>(input:
   const resolver = input.resolveDetail ?? (resolveCandidateDetailFromValidatedState as (projectRoot: string, candidate: FactCandidate) => Promise<T>);
   const details = new Array<T>(state.candidates.length);
   let nextIndex = 0;
+  let failed = false;
+  let firstFailure: unknown;
   const worker = async () => {
     while (true) {
+      if (failed) return;
       const index = nextIndex;
-      nextIndex += 1;
       if (index >= state.candidates.length) return;
-      details[index] = await resolver(input.projectRoot, state.candidates[index]!);
+      nextIndex += 1;
+      try {
+        details[index] = await resolver(input.projectRoot, state.candidates[index]!);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstFailure = error;
+        }
+        return;
+      }
     }
   };
-  const workers = await Promise.allSettled(Array.from({ length: Math.min(concurrency, state.candidates.length) }, () => worker()));
-  const failed = workers.find((result) => result.status === "rejected");
-  if (failed?.status === "rejected") throw failed.reason;
+  await Promise.all(Array.from({ length: Math.min(concurrency, state.candidates.length) }, () => worker()));
+  if (failed) throw firstFailure;
   return { state, details };
 }
 

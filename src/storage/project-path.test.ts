@@ -7,6 +7,8 @@ import {
   atomicWriteProjectText,
   ensureProjectDirectory,
   listProjectDirectory,
+  readOptionalProjectDirectory,
+  readProjectDirectory,
   readOptionalProjectText,
   readProjectText,
   withProjectFileMutex
@@ -43,6 +45,22 @@ describe("root-bound project path primitives", () => {
       await expect(atomicWriteProjectText({ projectRoot: root, pointer: "research/claims/claim.md", content: "must not escape", maxBytes: 1024 }))
         .rejects.toBeInstanceOf(ProjectPathIntegrityError);
       await expect(withProjectFileMutex(root, "research/mutexes/state.sqlite", async () => undefined))
+        .rejects.toBeInstanceOf(ProjectPathIntegrityError);
+      expect(await readdir(outside)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when required or optional directory reads encounter an empty junction", async () => {
+    const root = await mkdtemp(join(tmpdir(), "project-path-read-junction-root-"));
+    const outside = await mkdtemp(join(tmpdir(), "project-path-read-junction-outside-"));
+    try {
+      await directoryLink(outside, join(root, "research"));
+      await expect(readProjectDirectory({ projectRoot: root, pointer: "research" }))
+        .rejects.toBeInstanceOf(ProjectPathIntegrityError);
+      await expect(readOptionalProjectDirectory({ projectRoot: root, pointer: "research" }))
         .rejects.toBeInstanceOf(ProjectPathIntegrityError);
       expect(await readdir(outside)).toEqual([]);
     } finally {

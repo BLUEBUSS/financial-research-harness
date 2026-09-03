@@ -9,7 +9,7 @@ import { PersistedProjectStateError, ProjectStateRecoveryRequiredError, parsePer
 import { readBoundedProjectText } from "../storage/bounded-file.js";
 import type { InitialBaselineApprovalResult } from "./initial-baseline-approval.js";
 import { parseManifest } from "./manifest.js";
-import { listProjectDirectory } from "../storage/project-path.js";
+import { readOptionalProjectDirectory } from "../storage/project-path.js";
 
 export async function readInitialBaselineApprovalProjectId(projectRoot: string): Promise<string> {
   let content: string;
@@ -82,8 +82,7 @@ async function readBoundedApprovalFile(projectRoot: string, pointer: string): Pr
 }
 
 async function strictJsonEntries(projectRoot: string, pointer: string): Promise<Dirent<string>[]> {
-  const entries = await listProjectDirectory({ projectRoot, pointer, allowMissing: true });
-  if (entries.length > MAX_APPROVAL_RECORDS) throw new Error("initial baseline approval record directory exceeds its bounded entry limit");
+  const entries = await readOptionalProjectDirectory({ projectRoot, pointer, maxEntries: MAX_APPROVAL_RECORDS }) ?? [];
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) throw new Error("unexpected initial baseline approval record directory entry");
   }
