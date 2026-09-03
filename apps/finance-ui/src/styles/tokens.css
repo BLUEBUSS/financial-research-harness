@@ -1,0 +1,25 @@
+:root {
+  color-scheme: dark;
+  --ink-950: #111210;
+  --ink-900: #171916;
+  --ink-850: #1d201c;
+  --ink-800: #242721;
+  --ivory-100: #f0ebdc;
+  --ivory-200: #dcd6c7;
+  --ivory-400: #aaa697;
+  --ivory-600: #716f66;
+  --ledger-line: rgba(240, 235, 220, 0.13);
+  --ledger-line-strong: rgba(240, 235, 220, 0.25);
+  --amber-500: #d5a84c;
+  --amber-300: #edca7e;
+  --red-500: #c56656;
+  --green-500: #6f9d75;
+  --green-300: #a2c5a6;
+  --font-display: "Newsreader", Georgia, serif;
+  --font-body: "IBM Plex Sans Condensed", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "IBM Plex Mono", Consolas, monospace;
+  --status-height: 6.35rem;
+  --nav-width: 13.5rem;
+  --evidence-width: 21.5rem;
+  --focus-ring: 0 0 0 2px var(--ink-950), 0 0 0 4px var(--amber-300);
+}

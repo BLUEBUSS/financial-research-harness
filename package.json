@@ -9,12 +9,16 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "vitest run",
-    "test:watch": "vitest",
+    "test": "vitest run src tests skills fixtures",
+    "test:watch": "vitest src tests skills fixtures",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "mcp:start": "tsx src/mcp/server.ts",
     "research": "tsx src/cli.ts",
-    "research:ui": "tsx src/cli.ts ui"
+    "research:ui": "tsx src/cli.ts ui",
+    "ui:dev": "pnpm --filter @frh/finance-ui dev",
+    "ui:test": "pnpm --filter @frh/finance-ui test",
+    "ui:typecheck": "pnpm --filter @frh/finance-ui typecheck",
+    "ui:build": "pnpm --filter @frh/finance-ui build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
