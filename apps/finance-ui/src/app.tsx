@@ -54,6 +54,7 @@ function ConnectionState({ state }: { state: LoadState }) {
 
 function StatusBand({ state }: { state: LoadState }) {
   const overview = state.kind === "ready" ? state.project : undefined;
+  const hasAcceptedBaseline = overview?.acceptedBaseline !== undefined;
   return (
     <header className="status-band">
       <div className="brand-lockup" aria-label="Research Ledger">
@@ -73,7 +74,9 @@ function StatusBand({ state }: { state: LoadState }) {
         </div>
         <div className="identity-cell baseline-cell">
           <span className="eyebrow">已接纳基线 Accepted Baseline</span>
-          <span className="identity-value baseline-value">{overview?.project.acceptedBaselineId ?? "未建立 None"}</span>
+          <span className={`identity-value baseline-value ${hasAcceptedBaseline ? "is-accepted" : "is-empty"}`}>
+            {overview?.project.acceptedBaselineId ?? "未建立 None"}
+          </span>
         </div>
       </div>
       <ConnectionState state={state} />
@@ -158,7 +161,7 @@ function Overview({ project }: { project: ProjectOverview }) {
           <span>当前动作</span>
           <small>NEXT REQUIRED ACTION</small>
         </div>
-        <p>{currentAction(project)}</p>
+        <p className="bounded-copy">{currentAction(project)}</p>
         <span className="ledger-rule" aria-hidden="true" />
       </div>
       <div className="ledger-block claims-block">
@@ -170,7 +173,7 @@ function Overview({ project }: { project: ProjectOverview }) {
           {project.claims.map((claim) => (
             <li key={claim.id}>
               <span className={`claim-state claim-${claim.status}`}>{claim.status}</span>
-              <div>
+              <div className="bounded-copy">
                 <strong>{claim.title}</strong>
                 <span>{claim.id} · v{claim.version} · {claim.evidenceStrength}</span>
               </div>
@@ -213,7 +216,7 @@ function BaselineShell({ project }: { project: ProjectOverview }) {
         <p>基线是明确审批的研究快照，不代表证据强度自动升级。</p>
       </div>
       <div className={`baseline-register ${accepted ? "is-accepted" : "is-empty"}`}>
-        <span className="register-seal">{accepted ? "ACCEPTED" : "NONE"}</span>
+        <span className={`register-seal ${accepted ? "seal-accepted" : "seal-empty"}`}>{accepted ? "ACCEPTED" : "NONE"}</span>
         <div>
           <span className="eyebrow">Baseline ID</span>
           <strong>{accepted?.id ?? "尚未建立 Accepted Baseline"}</strong>
@@ -287,6 +290,7 @@ function EvidenceRail() {
 export function App() {
   const [route, setRoute] = useHashRoute();
   const [reloadVersion, setReloadVersion] = useState(0);
+  const [focusRouteChange, setFocusRouteChange] = useState(false);
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const retry = useCallback(() => setReloadVersion((version) => version + 1), []);
 
@@ -294,7 +298,9 @@ export function App() {
     const controller = new AbortController();
     setState({ kind: "loading" });
     void getProject(controller.signal).then(
-      (project) => setState({ kind: "ready", project }),
+      (project) => {
+        if (!controller.signal.aborted) setState({ kind: "ready", project });
+      },
       (error: unknown) => {
         if (controller.signal.aborted) return;
         setState({
@@ -308,17 +314,33 @@ export function App() {
     return () => controller.abort();
   }, [reloadVersion]);
 
+  useEffect(() => {
+    if (!focusRouteChange) return;
+    document.getElementById("main-content")?.focus({ preventScroll: true });
+    setFocusRouteChange(false);
+  }, [focusRouteChange, route]);
+
+  const navigate = (nextRoute: RouteId) => {
+    setRoute(nextRoute);
+    setFocusRouteChange(true);
+  };
+
+  const routeLabel = NAVIGATION.find((item) => item.id === route)!;
+
   return (
     <div className="app-frame">
       <a className="skip-link" href="#main-content">跳到主要内容 Skip to content</a>
       <StatusBand state={state} />
       <div className="workspace-grid">
-        <Navigation route={route} setRoute={setRoute} />
+        <Navigation route={route} setRoute={navigate} />
         <main id="main-content" tabIndex={-1}>
           <MainRegion route={route} state={state} retry={retry} />
         </main>
         <EvidenceRail />
       </div>
+      <p className="route-announcement" aria-live="polite" aria-atomic="true">
+        {routeLabel.label} {routeLabel.english}
+      </p>
     </div>
   );
 }

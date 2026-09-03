@@ -1,4 +1,6 @@
+import { StrictMode } from "react";
 import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./app";
 
@@ -82,6 +84,16 @@ function stubProject(payload: unknown = projectPayload()): void {
   vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(payload)));
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
 afterEach(() => {
   document.head.querySelector('meta[name="research-session"]')?.remove();
 });
@@ -134,6 +146,8 @@ describe("analyst ledger shell", () => {
     expect(screen.getByRole("heading", { name: "候选审核 Review" })).toBeInTheDocument();
     expect(screen.getByText("候选清单将在下一阶段接入")).toBeInTheDocument();
     expect(screen.queryByText("候选清单接口已连接")).not.toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("main")));
+    expect(document.querySelector(".route-announcement")).toHaveTextContent("候选审核 Review");
   });
 
   it("leaves modified, non-primary and non-self navigation clicks to the browser", async () => {
@@ -141,6 +155,7 @@ describe("analyst ledger shell", () => {
     render(<App />);
     await screen.findByText("Atlas Systems Research");
     const reviewLink = screen.getByRole("link", { name: /候选审核/ });
+    reviewLink.focus();
 
     const dispatchWithoutFollowingLink = (init: MouseEventInit) => {
       const event = createEvent.click(reviewLink, { bubbles: true, cancelable: true, ...init });
@@ -159,6 +174,7 @@ describe("analyst ledger shell", () => {
 
     reviewLink.setAttribute("target", "_blank");
     expect(dispatchWithoutFollowingLink({ button: 0 })).toBe(false);
+    expect(document.activeElement).toBe(reviewLink);
   });
 
   it("restores a valid section from the URL hash", async () => {
@@ -169,6 +185,61 @@ describe("analyst ledger shell", () => {
 
     expect(await screen.findByRole("heading", { name: "基线 Baseline" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /基线/ })).toHaveAttribute("aria-current", "page");
+    expect(document.activeElement).not.toBe(screen.getByRole("main"));
+  });
+
+  it("uses accepted styling only when an accepted Baseline exists", async () => {
+    stubProject();
+    const acceptedView = render(<App />);
+    expect(await screen.findByText("baseline_atlas_001")).toHaveClass("is-accepted");
+    fireEvent.click(screen.getByRole("link", { name: /基线/ }));
+    expect(screen.getByText("ACCEPTED")).toHaveClass("seal-accepted");
+    acceptedView.unmount();
+
+    const payload = projectPayload();
+    const { acceptedBaseline: _acceptedBaseline, ...withoutBaseline } = payload;
+    const { acceptedBaselineId: _acceptedBaselineId, ...project } = withoutBaseline.project;
+    stubProject({ ...withoutBaseline, project });
+    render(<App />);
+    expect(await screen.findByText("未建立 None")).toHaveClass("is-empty");
+    fireEvent.click(screen.getByRole("link", { name: /基线/ }));
+    expect(screen.getByText("NONE")).toHaveClass("seal-empty");
+  });
+
+  it("ignores a late response from an aborted StrictMode request", async () => {
+    const staleRequest = deferred<Response>();
+    const currentRequest = deferred<Response>();
+    const stalePayload = projectPayload();
+    stalePayload.project.name = "Stale Research Project";
+    const currentPayload = projectPayload();
+    currentPayload.project.name = "Current Research Project";
+    const fetcher = vi.fn()
+      .mockImplementationOnce(() => staleRequest.promise)
+      .mockImplementationOnce(() => currentRequest.promise);
+    vi.stubGlobal("fetch", fetcher);
+
+    render(<StrictMode><App /></StrictMode>);
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    await act(async () => currentRequest.resolve(jsonResponse(currentPayload)));
+    expect(await screen.findByText("Current Research Project")).toBeInTheDocument();
+
+    await act(async () => staleRequest.resolve(jsonResponse(stalePayload)));
+    expect(screen.queryByText("Stale Research Project")).not.toBeInTheDocument();
+    expect(screen.getByText("Current Research Project")).toBeInTheDocument();
+  });
+
+  it("marks bounded long-form dynamic copy for safe wrapping", async () => {
+    const payload = projectPayload();
+    const longAction = "A".repeat(2_000);
+    const longClaimTitle = "B".repeat(2_000);
+    payload.dogfood.baseline.nextRequiredAction = longAction;
+    payload.claims[0]!.title = longClaimTitle;
+    stubProject(payload);
+
+    render(<App />);
+
+    expect(await screen.findByText(longAction)).toHaveClass("bounded-copy");
+    expect(screen.getByText(longClaimTitle).closest("div")).toHaveClass("bounded-copy");
   });
 
   it("distinguishes disconnected, recovery-required and invalid-response failures", async () => {

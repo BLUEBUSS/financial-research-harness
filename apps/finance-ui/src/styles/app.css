@@ -20,6 +20,7 @@ body {
   background-size: 2.25rem 2.25rem;
   font-family: var(--font-body);
   font-size: 15px;
+  font-synthesis: none;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -105,7 +106,7 @@ a {
 .failure-code {
   color: var(--amber-300);
   font-family: var(--font-mono);
-  font-size: 0.64rem;
+  font-size: 0.6875rem;
   letter-spacing: 0.13em;
 }
 
@@ -133,7 +134,7 @@ a {
 .claim-register span,
 .evidence-empty span {
   font-family: var(--font-mono);
-  font-size: 0.66rem;
+  font-size: 0.6875rem;
   letter-spacing: 0.055em;
   text-transform: uppercase;
 }
@@ -167,9 +168,16 @@ a {
 }
 
 .baseline-value {
-  color: var(--green-300);
   font-family: var(--font-mono);
   font-size: 0.76rem;
+}
+
+.baseline-value.is-accepted {
+  color: var(--green-300);
+}
+
+.baseline-value.is-empty {
+  color: var(--amber-300);
 }
 
 .connection-state {
@@ -245,6 +253,7 @@ a {
   align-items: center;
   text-decoration: none;
   border: 1px solid transparent;
+  min-width: 0;
 }
 
 .navigation-rail nav a::before {
@@ -273,13 +282,14 @@ a {
 .nav-mark {
   color: var(--ivory-600);
   font-family: var(--font-mono);
-  font-size: 0.62rem;
+  font-size: 0.6875rem;
 }
 
 .nav-copy {
   display: flex;
   flex-direction: column;
   gap: 0.04rem;
+  min-width: 0;
 }
 
 .nav-copy strong {
@@ -290,7 +300,7 @@ a {
 .nav-copy small {
   color: var(--ivory-600);
   font-family: var(--font-mono);
-  font-size: 0.61rem;
+  font-size: 0.6875rem;
   letter-spacing: 0.075em;
   text-transform: uppercase;
 }
@@ -487,11 +497,20 @@ main {
   top: 1.2rem;
   right: 1.2rem;
   padding: 0.25rem 0.5rem;
-  color: var(--green-300);
-  border: 1px solid rgba(111, 157, 117, 0.48);
+  border: 1px solid var(--ledger-line-strong);
   font-family: var(--font-mono);
-  font-size: 0.65rem;
+  font-size: 0.6875rem;
   letter-spacing: 0.12em;
+}
+
+.register-seal.seal-accepted {
+  color: var(--green-300);
+  border-color: rgba(111, 157, 117, 0.48);
+}
+
+.register-seal.seal-empty {
+  color: var(--amber-300);
+  border-color: rgba(213, 168, 76, 0.42);
 }
 
 .baseline-register dl {
@@ -513,7 +532,7 @@ main {
 .baseline-register dt {
   color: var(--ivory-400);
   font-family: var(--font-mono);
-  font-size: 0.68rem;
+  font-size: 0.6875rem;
 }
 
 .baseline-register dd {
@@ -612,7 +631,7 @@ main {
   color: var(--ivory-600);
   border-top: 1px solid var(--ledger-line);
   font-family: var(--font-mono);
-  font-size: 0.58rem;
+  font-size: 0.6875rem;
   letter-spacing: 0.075em;
 }
 
@@ -659,6 +678,33 @@ main {
   border: 1px solid rgba(197, 102, 86, 0.35);
   font-family: var(--font-mono);
   font-size: 0.72rem;
+}
+
+.bounded-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.section-heading > *,
+.ledger-block > *,
+.claim-register li > *,
+.baseline-register > *,
+.evidence-heading > *,
+.ledger-placeholder > *,
+.failure-panel > * {
+  min-width: 0;
+}
+
+.route-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .failure-panel button {
@@ -821,6 +867,41 @@ main {
   .navigation-rail nav {
     grid-template-columns: repeat(3, 1fr);
     margin: 0;
+  }
+
+  .navigation-rail nav a {
+    min-width: 0;
+    min-height: 2.75rem;
+    padding: 0.55rem 0.3rem;
+  }
+
+  .nav-mark {
+    display: none;
+  }
+
+  .nav-copy {
+    position: static;
+    display: flex;
+    width: auto;
+    height: auto;
+    min-width: 0;
+    padding: 0;
+    overflow: visible;
+    clip: auto;
+    align-items: center;
+    white-space: normal;
+    border: 0;
+  }
+
+  .nav-copy strong {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .nav-copy small {
+    display: none;
   }
 
   .navigation-rail nav a::before {

@@ -158,6 +158,24 @@ describe("review console API client", () => {
     expect(String(failure)).not.toContain("must-not-cross-boundary");
   });
 
+  it("rejects unbounded diagnostic code maps", async () => {
+    const payload = projectPayload();
+    payload.dogfood.baseline.diagnosticCounts = Object.fromEntries(
+      Array.from({ length: 101 }, (_, index) => [`diagnostic_${index}`, 1])
+    );
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(payload)));
+
+    await expect(getProject()).rejects.toMatchObject({ kind: "invalid-response", code: "INVALID_RESPONSE" });
+  });
+
+  it("rejects error envelopes with codes outside the local API contract", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({
+      error: { code: "MADE_UP_FAILURE", message: "Unknown failure." }
+    }, 500)));
+
+    await expect(getProject()).rejects.toMatchObject({ kind: "invalid-response", code: "INVALID_RESPONSE" });
+  });
+
   it("classifies an unavailable loopback API without logging the token or response", async () => {
     const token = "c".repeat(64);
     const meta = document.createElement("meta");

@@ -46,6 +46,11 @@ const CandidateLifecycleSchema = z.object({
   promoted: z.number().int().nonnegative()
 }).strict();
 
+const DiagnosticCountsSchema = z.record(safeId, z.number().int().positive()).refine(
+  (counts) => Object.keys(counts).length <= 100,
+  "diagnostic code count exceeds limit"
+);
+
 const DogfoodWindowSchema = z.object({
   stage: z.enum([
     "pending_review",
@@ -66,7 +71,7 @@ const DogfoodWindowSchema = z.object({
   parserVersions: z.object({ html: safeId, xbrl: safeId, pdf: safeId }).strict(),
   warningCount: z.number().int().nonnegative(),
   diagnosticCount: z.number().int().nonnegative(),
-  diagnosticCounts: z.record(safeId, z.number().int().positive()),
+  diagnosticCounts: DiagnosticCountsSchema,
   nextRequiredAction: boundedText,
   diagnosticsPointer: safePointer
 }).strict();
@@ -94,6 +99,23 @@ const AuditEventSchema = z.object({
   pointer: safePointer
 }).strict();
 
+const ErrorCodeSchema = z.enum([
+  "INVALID_INPUT",
+  "SESSION_REQUIRED",
+  "SESSION_INVALID",
+  "ORIGIN_FORBIDDEN",
+  "METHOD_NOT_ALLOWED",
+  "NOT_FOUND",
+  "STALE_STATE",
+  "PAYLOAD_TOO_LARGE",
+  "UNSUPPORTED_MEDIA_TYPE",
+  "DOMAIN_REJECTED",
+  "REQUEST_TIMEOUT",
+  "RECOVERY_REQUIRED",
+  "INTEGRITY_CHECK_FAILED",
+  "INTERNAL_ERROR"
+]);
+
 export const ProjectOverviewSchema = z.object({
   project: z.object({
     id: safeId,
@@ -119,7 +141,7 @@ export const ProjectOverviewSchema = z.object({
 
 const ErrorEnvelopeSchema = z.object({
   error: z.object({
-    code: z.string().min(1).max(64),
+    code: ErrorCodeSchema,
     message: z.string().min(1).max(2_000),
     action: z.enum(["refresh", "recover"]).optional(),
     pointer: safePointer.optional()
