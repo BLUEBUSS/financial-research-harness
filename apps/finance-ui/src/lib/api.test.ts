@@ -385,6 +385,8 @@ describe("review console API client", () => {
     const binding = {
       claimId: "claim_demand",
       candidateVersion: 1,
+      candidateHash: HASH_A,
+      candidateCurrent: true,
       currentVersion: 1,
       currentHash: HASH_A,
       currentStatus: "draft",
@@ -415,15 +417,27 @@ describe("review console API client", () => {
     };
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse({ state: "none", claimBindings: [] }))
-      .mockResolvedValueOnce(jsonResponse({ state: "candidate", candidate, claimBindings: [binding] }))
+      .mockResolvedValueOnce(jsonResponse({ state: "candidate", candidate, approvable: true, claimBindings: [binding] }))
       .mockResolvedValueOnce(jsonResponse({
         state: "accepted",
         candidate,
         accepted,
         approval,
-        claimBindings: [{ ...binding, acceptedVersion: 2, currentVersion: 2, currentStatus: "active" }]
+        claimBindings: [{
+          ...binding,
+          candidateCurrent: undefined,
+          acceptedVersion: 2,
+          acceptedSnapshot: {
+            title: "Demand remains durable", statement: "Infrastructure investment supports demand.",
+            status: "active", evidenceStrength: "insufficient", version: 2,
+            openQuestions: [], invalidationConditions: [], hash: "c".repeat(64)
+          },
+          currentVersion: 2,
+          currentHash: "c".repeat(64),
+          currentStatus: "active"
+        }]
       }))
-      .mockResolvedValueOnce(jsonResponse({ state: "candidate", candidate, claimBindings: [{ ...binding, currentHash: undefined }] }));
+      .mockResolvedValueOnce(jsonResponse({ state: "candidate", candidate, approvable: false, claimBindings: [{ ...binding, currentHash: undefined }] }));
     vi.stubGlobal("fetch", fetcher);
 
     await expect(getBaselineCandidate()).resolves.toEqual({ state: "none", claimBindings: [] });
@@ -435,7 +449,7 @@ describe("review console API client", () => {
 
   it("rejects semantically inconsistent Baseline view responses", async () => {
     const binding = {
-      claimId: "claim_demand", candidateVersion: 1, currentVersion: 1, currentHash: HASH_A,
+      claimId: "claim_demand", candidateVersion: 1, candidateHash: HASH_A, candidateCurrent: true, currentVersion: 1, currentHash: HASH_A,
       currentStatus: "draft", evidenceStrength: "insufficient", pointer: "research/claims/claim_demand.md"
     };
     const candidate = {
@@ -451,11 +465,23 @@ describe("review console API client", () => {
       auditPointer: ".research/initial-baseline-approvals/audits/initial_baseline_approval_1.json",
       journalPointer: ".research/initial-baseline-approvals/journals/initial_baseline_approval_1.json"
     };
-    const acceptedBinding = { ...binding, acceptedVersion: 2, currentVersion: 2, currentStatus: "active" };
+    const acceptedBinding = {
+      ...binding,
+      candidateCurrent: undefined,
+      acceptedVersion: 2,
+      acceptedSnapshot: {
+        title: "Demand remains durable", statement: "Infrastructure investment supports demand.", status: "active",
+        evidenceStrength: "insufficient", version: 2, openQuestions: [], invalidationConditions: [], hash: "c".repeat(64)
+      },
+      currentVersion: 2,
+      currentHash: "c".repeat(64),
+      currentStatus: "active"
+    };
     const invalid = [
       { state: "none", claimBindings: [binding] },
-      { state: "candidate", candidate: { ...candidate, counts: { ...candidate.counts, claims: 2 } }, claimBindings: [binding] },
-      { state: "candidate", candidate, claimBindings: [binding, binding] },
+      { state: "candidate", candidate: { ...candidate, counts: { ...candidate.counts, claims: 2 } }, approvable: true, claimBindings: [binding] },
+      { state: "candidate", candidate, approvable: true, claimBindings: [binding, binding] },
+      { state: "candidate", candidate, approvable: true, claimBindings: [{ ...binding, candidateCurrent: false }] },
       { state: "accepted", candidate, accepted: { ...accepted, id: "candidate_other" }, approval, claimBindings: [acceptedBinding] },
       { state: "accepted", candidate, accepted: { ...accepted, counts: { ...accepted.counts, facts: 9 } }, approval, claimBindings: [acceptedBinding] },
       { state: "accepted", candidate, accepted: { ...accepted, claimVersions: { claim_demand: 2, claim_extra: 2 } }, approval, claimBindings: [acceptedBinding] },

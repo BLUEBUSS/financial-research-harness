@@ -234,13 +234,31 @@ export const BaselineCandidateSummarySchema = z.object({
 export const BaselineClaimBindingSchema = z.object({
   claimId: safeId,
   candidateVersion: z.number().int().positive(),
+  candidateHash: sha256,
+  candidateCurrent: z.boolean().optional(),
   acceptedVersion: z.number().int().positive().optional(),
+  acceptedSnapshot: z.object({
+    title: boundedText,
+    statement: boundedText,
+    status: ClaimStatusSchema,
+    evidenceStrength: EvidenceStrengthSchema,
+    version: z.number().int().positive(),
+    openQuestions: z.array(boundedText).max(100),
+    invalidationConditions: z.array(boundedText).max(100),
+    hash: sha256
+  }).strict().optional(),
   currentVersion: z.number().int().positive(),
   currentHash: sha256,
   currentStatus: ClaimStatusSchema,
   evidenceStrength: EvidenceStrengthSchema,
   pointer: safePointer
 }).strict();
+
+function candidateBindingIsCurrent(binding: z.infer<typeof BaselineClaimBindingSchema>): boolean {
+  return binding.candidateVersion === binding.currentVersion
+    && binding.candidateHash === binding.currentHash
+    && binding.currentStatus === "draft";
+}
 
 const AcceptedBaselineSummarySchema = z.object({
   id: safeId,
@@ -267,6 +285,7 @@ export const BaselineCandidateViewSchema = z.discriminatedUnion("state", [
   z.object({
     state: z.literal("candidate"),
     candidate: BaselineCandidateSummarySchema,
+    approvable: z.boolean(),
     claimBindings: z.array(BaselineClaimBindingSchema).max(100)
   }).strict(),
   z.object({
@@ -290,8 +309,15 @@ export const BaselineCandidateViewSchema = z.discriminatedUnion("state", [
     context.addIssue({ code: "custom", path: ["candidate", "counts", "claims"], message: "Baseline Claim count must match bindings" });
   }
   if (view.state === "candidate") {
+    const expectedApprovable = bindings.every(candidateBindingIsCurrent);
+    if (view.approvable !== expectedApprovable) {
+      context.addIssue({ code: "custom", path: ["approvable"], message: "candidate approvable flag must match Claim bindings" });
+    }
     for (const [index, binding] of bindings.entries()) {
-      if (binding.acceptedVersion !== undefined || binding.currentVersion < binding.candidateVersion) {
+      const expectedCurrent = candidateBindingIsCurrent(binding);
+      if (binding.candidateCurrent !== expectedCurrent
+        || binding.acceptedVersion !== undefined
+        || binding.acceptedSnapshot !== undefined) {
         context.addIssue({ code: "custom", path: ["claimBindings", index], message: "pending Claim binding versions are inconsistent" });
       }
     }
@@ -313,10 +339,19 @@ export const BaselineCandidateViewSchema = z.discriminatedUnion("state", [
   }
   for (const [index, binding] of bindings.entries()) {
     const acceptedVersion = view.accepted.claimVersions[binding.claimId];
-    if (binding.acceptedVersion === undefined
+    const snapshot = binding.acceptedSnapshot;
+    if (binding.candidateCurrent !== undefined
+      || binding.acceptedVersion === undefined
+      || snapshot === undefined
       || acceptedVersion !== binding.acceptedVersion
       || binding.acceptedVersion !== binding.candidateVersion + 1
-      || binding.currentVersion < binding.acceptedVersion) {
+      || snapshot.version !== binding.acceptedVersion
+      || snapshot.status !== "active"
+      || snapshot.hash === binding.candidateHash
+      || binding.currentVersion < binding.acceptedVersion
+      || (binding.currentVersion === binding.acceptedVersion && (binding.currentHash !== snapshot.hash
+        || binding.currentStatus !== snapshot.status
+        || binding.evidenceStrength !== snapshot.evidenceStrength))) {
       context.addIssue({ code: "custom", path: ["claimBindings", index], message: "accepted Claim binding versions are inconsistent" });
     }
   }

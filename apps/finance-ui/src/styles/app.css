@@ -1569,12 +1569,25 @@ main {
   font-size: 0.7rem;
 }
 
+.stale-mark {
+  color: #eea89b;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+}
+
 .claim-record-heading {
   display: flex;
   margin-top: 0.35rem;
   align-items: flex-start;
   justify-content: space-between;
   gap: 1rem;
+}
+
+.claim-record-heading > div,
+.claim-questions > div,
+.current-divergence-card,
+.current-divergence-card > * {
+  min-width: 0;
 }
 
 .claim-record-heading h2 {
@@ -1698,6 +1711,78 @@ main {
 .evidence-caveat {
   color: var(--amber-300);
   font-weight: 500;
+}
+
+.snapshot-changed,
+.baseline-stale {
+  margin: 1rem 0 0;
+  padding: 0.75rem;
+  color: var(--amber-300);
+  border: 1px solid rgba(213, 168, 76, 0.48);
+  background: rgba(213, 168, 76, 0.06);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+
+.baseline-stale {
+  color: #eea89b;
+  border-color: rgba(197, 102, 86, 0.48);
+  background: rgba(197, 102, 86, 0.075);
+}
+
+.baseline-stale p {
+  margin: 0.45rem 0 0;
+}
+
+.current-divergence {
+  min-width: 0;
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 1px solid rgba(197, 102, 86, 0.42);
+  background: rgba(197, 102, 86, 0.035);
+}
+
+.current-divergence h2 {
+  margin: 0.35rem 0 0;
+  font-family: var(--font-display);
+  font-size: 1.65rem;
+  font-weight: 500;
+}
+
+.current-divergence h2 em {
+  color: var(--ivory-600);
+  font-weight: 500;
+}
+
+.current-divergence > p,
+.current-statement {
+  overflow-wrap: anywhere;
+  color: var(--ivory-400);
+  line-height: 1.5;
+}
+
+.current-divergence-list {
+  display: grid;
+  margin-top: 0.8rem;
+  gap: 0.8rem;
+}
+
+.current-divergence-card {
+  padding: 0.85rem;
+  border: 1px solid var(--ledger-line);
+  background: rgba(17, 18, 16, 0.38);
+}
+
+.current-divergence-card h3 {
+  margin: 0.32rem 0 0;
+  overflow-wrap: anywhere;
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  font-weight: 500;
+}
+
+.current-divergence-card .claim-binding-ledger {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .baseline-reviewer-grid {
@@ -2078,6 +2163,10 @@ main {
 
   .claim-binding-ledger .baseline-trace:nth-child(n + 4) {
     grid-column: auto;
+  }
+
+  .current-divergence-card .claim-binding-ledger {
+    grid-template-columns: 1fr;
   }
 
   .baseline-counts {

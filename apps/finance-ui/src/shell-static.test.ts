@@ -78,6 +78,12 @@ describe("review console static shell contract", () => {
     expect(appCss).toMatch(/\.bounded-copy\s*\{[^}]*min-width:\s*0[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word/);
   });
 
+  it("keeps accepted and current Claim traces bounded on mobile", () => {
+    expect(appCss).toMatch(/\.claim-record-heading > div,[^{]*\.current-divergence-card[^}]*min-width:\s*0/);
+    const mobile = cssBlockAfter("@media (max-width: 720px)");
+    expect(mobile).toMatch(/\.current-divergence-card \.claim-binding-ledger\s*\{[^}]*grid-template-columns:\s*1fr/);
+  });
+
   it("lets the browser skip off-screen candidate row paint without virtualizing semantics", () => {
     const row = cssBlockAfter(".candidate-row");
     expect(row).toContain("content-visibility: auto");

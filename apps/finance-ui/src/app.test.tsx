@@ -112,9 +112,20 @@ function baselinePayload(project = projectPayload()) {
     claimBindings: project.claims.map((claim, index) => ({
       claimId: claim.id,
       candidateVersion: Math.max(1, claim.version - 1),
+      candidateHash: String(index ? "d" : "c").repeat(64),
       acceptedVersion: claim.version,
+      acceptedSnapshot: {
+        title: claim.title,
+        statement: claim.statement,
+        status: claim.status,
+        evidenceStrength: claim.evidenceStrength,
+        version: claim.version,
+        openQuestions: claim.openQuestions,
+        invalidationConditions: claim.invalidationConditions,
+        hash: claim.currentHash
+      },
       currentVersion: claim.version,
-      currentHash: String(index ? "b" : "a").repeat(64),
+      currentHash: claim.currentHash,
       currentStatus: claim.status,
       evidenceStrength: claim.evidenceStrength,
       pointer: claim.pointer
@@ -385,8 +396,9 @@ describe("analyst ledger shell", () => {
     pending.claims = pending.claims.map((claim) => ({ ...claim, status: "draft", version: 1 }));
     const candidate = {
       state: "candidate",
+      approvable: true,
       candidate: { id: "candidate_project_atlas", candidateHash: "c".repeat(64), builtAt: "2026-09-01T02:00:00Z", counts: { claims: 2, facts: 10, relationships: 3, watchpoints: 4 }, pointer: ".research/baseline-candidates/candidate_project_atlas.json" },
-      claimBindings: pending.claims.map((claim, index) => ({ claimId: claim.id, candidateVersion: 1, currentVersion: 1, currentHash: String(index ? "b" : "a").repeat(64), currentStatus: "draft", evidenceStrength: claim.evidenceStrength, pointer: claim.pointer }))
+      claimBindings: pending.claims.map((claim) => ({ claimId: claim.id, candidateVersion: 1, candidateHash: claim.currentHash, candidateCurrent: true, currentVersion: 1, currentHash: claim.currentHash, currentStatus: "draft", evidenceStrength: claim.evidenceStrength, pointer: claim.pointer }))
     };
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/baseline-candidate" ? jsonResponse(candidate) : jsonResponse(pending)));
     const confirm = vi.fn(() => false);

@@ -140,7 +140,7 @@ async function writeLegacyBaselineArchive(root: string, baselineCandidate: Await
   await writeFile(join(root, summaryArchivePath), summary, "utf8");
 }
 
-async function createAcceptedProjectFresh(trackRoot = true): Promise<{ root: string; candidates: FactCandidate[] }> {
+async function createAcceptedProjectFresh(trackRoot = true, approve = true): Promise<{ root: string; candidates: FactCandidate[] }> {
   const root = await mkdtemp(join(tmpdir(), "review-console-accepted-"));
   if (trackRoot) roots.push(root);
   process.env.FRH_SEC_USER_AGENT = USER_AGENT_SENTINEL;
@@ -270,21 +270,23 @@ async function createAcceptedProjectFresh(trackRoot = true): Promise<{ root: str
   });
 
   const baselineCandidate = await buildBaselineCandidate({ projectRoot: root, candidateId: "candidate_project_nvda", now: "2026-09-01T02:00:00Z" });
-  await writeLegacyBaselineArchive(root, baselineCandidate);
-  await approveInitialBaseline({
-    projectRoot: root,
-    candidateId: baselineCandidate.id,
-    now: "2026-09-01T03:00:00Z",
-    request: {
-      kind: "initial_baseline_approval_request", projectId: "project_nvda", candidateId: baselineCandidate.id,
-      expectedCandidateHash: baselineCandidate.candidateHash,
-      claimApprovals: Object.entries(baselineCandidate.claimVersions).map(([claimId, expectedVersion]) => ({
-        claimId, expectedVersion, expectedClaimHash: baselineCandidate.contentBindings.claims[claimId]!, expectedEvidenceStrength: "insufficient"
-      })),
-      reviewer: "project_owner", reason: "Activate reviewed hypotheses while preserving insufficient evidence strength."
-    }
-  });
-  await writeDogfoodCheckpoint(root, candidates.map((candidate) => candidate.id));
+  if (approve) {
+    await writeLegacyBaselineArchive(root, baselineCandidate);
+    await approveInitialBaseline({
+      projectRoot: root,
+      candidateId: baselineCandidate.id,
+      now: "2026-09-01T03:00:00Z",
+      request: {
+        kind: "initial_baseline_approval_request", projectId: "project_nvda", candidateId: baselineCandidate.id,
+        expectedCandidateHash: baselineCandidate.candidateHash,
+        claimApprovals: Object.entries(baselineCandidate.claimVersions).map(([claimId, expectedVersion]) => ({
+          claimId, expectedVersion, expectedClaimHash: baselineCandidate.contentBindings.claims[claimId]!, expectedEvidenceStrength: "insufficient"
+        })),
+        reviewer: "project_owner", reason: "Activate reviewed hypotheses while preserving insufficient evidence strength."
+      }
+    });
+    await writeDogfoodCheckpoint(root, candidates.map((candidate) => candidate.id));
+  }
   return { root, candidates };
 }
 
@@ -460,7 +462,7 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
 
   it("rejects semantically inconsistent Baseline state DTOs", () => {
     const binding = {
-      claimId: "claim_demand", candidateVersion: 1, currentVersion: 1, currentHash: "a".repeat(64),
+      claimId: "claim_demand", candidateVersion: 1, candidateHash: "a".repeat(64), candidateCurrent: true, currentVersion: 1, currentHash: "a".repeat(64),
       currentStatus: "draft" as const, evidenceStrength: "insufficient" as const,
       pointer: "research/claims/claim_demand.md"
     };
@@ -479,9 +481,21 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
       journalPointer: ".research/initial-baseline-approvals/journals/initial_baseline_approval_1.json"
     };
     expect(() => BaselineCandidateViewSchema.parse({ state: "none", claimBindings: [binding] })).toThrow();
-    expect(() => BaselineCandidateViewSchema.parse({ state: "candidate", candidate: { ...candidate, counts: { ...candidate.counts, claims: 2 } }, claimBindings: [binding] })).toThrow();
-    expect(() => BaselineCandidateViewSchema.parse({ state: "candidate", candidate, claimBindings: [binding, binding] })).toThrow();
-    const acceptedBinding = { ...binding, acceptedVersion: 2, currentVersion: 2, currentStatus: "active" as const };
+    expect(() => BaselineCandidateViewSchema.parse({ state: "candidate", candidate: { ...candidate, counts: { ...candidate.counts, claims: 2 } }, approvable: true, claimBindings: [binding] })).toThrow();
+    expect(() => BaselineCandidateViewSchema.parse({ state: "candidate", candidate, approvable: true, claimBindings: [binding, binding] })).toThrow();
+    expect(() => BaselineCandidateViewSchema.parse({ state: "candidate", candidate, approvable: true, claimBindings: [{ ...binding, candidateCurrent: false }] })).toThrow();
+    const acceptedBinding = {
+      ...binding,
+      candidateCurrent: undefined,
+      acceptedVersion: 2,
+      acceptedSnapshot: {
+        title: "Demand", statement: "Demand remains durable.", status: "active" as const,
+        evidenceStrength: "insufficient" as const, version: 2, openQuestions: [], invalidationConditions: [], hash: "c".repeat(64)
+      },
+      currentVersion: 2,
+      currentHash: "c".repeat(64),
+      currentStatus: "active" as const
+    };
     expect(() => BaselineCandidateViewSchema.parse({ state: "accepted", candidate, accepted: { ...accepted, id: "candidate_other" }, approval, claimBindings: [acceptedBinding] })).toThrow();
     expect(() => BaselineCandidateViewSchema.parse({ state: "accepted", candidate, accepted: { ...accepted, counts: { ...accepted.counts, facts: 9 } }, approval, claimBindings: [acceptedBinding] })).toThrow();
     expect(() => BaselineCandidateViewSchema.parse({ state: "accepted", candidate, accepted: { ...accepted, claimVersions: { claim_demand: 2, claim_extra: 2 } }, approval, claimBindings: [acceptedBinding] })).toThrow();
@@ -561,7 +575,18 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
       expect.objectContaining({
         claimId: "claim_demand",
         candidateVersion: 1,
+        candidateHash: expect.stringMatching(/^[0-9a-f]{64}$/),
         acceptedVersion: 2,
+        acceptedSnapshot: {
+          title: "Data center demand remains durable",
+          statement: "Cloud investment supports demand.",
+          status: "active",
+          evidenceStrength: "insufficient",
+          version: 2,
+          openQuestions: ["Is cloud capex accelerating?"],
+          invalidationConditions: ["Cloud capex contracts."],
+          hash: expect.stringMatching(/^[0-9a-f]{64}$/)
+        },
         currentVersion: 2,
         currentStatus: "active",
         evidenceStrength: "insufficient",
@@ -575,6 +600,76 @@ describe("bounded Review Console project read model", { timeout: 30_000 }, () =>
     expect(await readRecentAuditEvents(root, 0).catch((error) => error)).toMatchObject({ code: "INVALID_INPUT" });
     expect(await readRecentAuditEvents(root, 101).catch((error) => error)).toMatchObject({ code: "INVALID_INPUT" });
     assertNoSensitiveContent([view, audits]);
+  });
+
+  it("keeps the accepted Claim snapshot immutable when the current Claim diverges", async () => {
+    const { root } = await createAcceptedProject();
+    const store = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
+    const current = await store.read("claim_demand");
+    await store.write({
+      ...current.object,
+      title: "Current demand is challenged",
+      statement: "New evidence challenges the accepted statement.",
+      status: "challenged",
+      evidenceStrength: "strong",
+      version: 3,
+      openQuestions: ["What changed after acceptance?"],
+      invalidationConditions: ["Current evidence reverses."],
+      updatedAt: "2026-09-02T00:00:00Z"
+    }, current.body);
+
+    const view = await readBaselineCandidateView(root);
+
+    expect(view).toMatchObject({ state: "accepted" });
+    if (view.state !== "accepted") throw new Error("accepted view required");
+    const demand = view.claimBindings.find((binding) => binding.claimId === "claim_demand");
+    expect(demand).toMatchObject({
+      candidateVersion: 1,
+      candidateHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+      acceptedVersion: 2,
+      acceptedSnapshot: {
+        title: "Data center demand remains durable",
+        statement: "Cloud investment supports demand.",
+        status: "active",
+        evidenceStrength: "insufficient",
+        version: 2,
+        openQuestions: ["Is cloud capex accelerating?"],
+        invalidationConditions: ["Cloud capex contracts."],
+        hash: expect.stringMatching(/^[0-9a-f]{64}$/)
+      },
+      currentVersion: 3,
+      currentStatus: "challenged",
+      evidenceStrength: "strong",
+      currentHash: expect.stringMatching(/^[0-9a-f]{64}$/)
+    });
+    expect(demand?.currentHash).not.toBe(demand?.acceptedSnapshot?.hash);
+    assertNoSensitiveContent(view);
+  });
+
+  it("marks pending Claim bindings stale for body hash, version, or status changes", async () => {
+    const { root } = await createAcceptedProjectFresh(true, false);
+    const store = new MarkdownObjectStore({ root, directory: "research/claims", schema: ClaimSchema });
+    const original = await store.read("claim_demand");
+    const initial = await readBaselineCandidateView(root);
+    expect(initial).toMatchObject({
+      state: "candidate",
+      approvable: true,
+      claimBindings: expect.arrayContaining([expect.objectContaining({ claimId: "claim_demand", candidateCurrent: true, candidateHash: expect.stringMatching(/^[0-9a-f]{64}$/) })])
+    });
+    if (initial.state !== "candidate") throw new Error("candidate view required");
+    const candidateHash = initial.claimBindings.find((binding) => binding.claimId === "claim_demand")?.candidateHash;
+
+    await store.write(original.object, `${original.body}\nChanged body only.\n`);
+    const bodyChanged = await readBaselineCandidateView(root);
+    expect(bodyChanged).toMatchObject({ state: "candidate", approvable: false, claimBindings: expect.arrayContaining([expect.objectContaining({ claimId: "claim_demand", candidateCurrent: false, candidateHash })]) });
+
+    await store.write({ ...original.object, version: 2, updatedAt: "2026-09-02T00:00:00Z" }, original.body);
+    const versionChanged = await readBaselineCandidateView(root);
+    expect(versionChanged).toMatchObject({ state: "candidate", approvable: false, claimBindings: expect.arrayContaining([expect.objectContaining({ claimId: "claim_demand", candidateVersion: 1, currentVersion: 2, candidateCurrent: false })]) });
+
+    await store.write({ ...original.object, status: "active", updatedAt: "2026-09-02T00:00:00Z" }, original.body);
+    const statusChanged = await readBaselineCandidateView(root);
+    expect(statusChanged).toMatchObject({ state: "candidate", approvable: false, claimBindings: expect.arrayContaining([expect.objectContaining({ claimId: "claim_demand", currentStatus: "active", candidateCurrent: false })]) });
   });
 
   it("fails closed when an accept audit and current candidate are semantically rewritten behind a valid state hash", async () => {

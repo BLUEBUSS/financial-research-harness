@@ -1,6 +1,6 @@
 import type { Dirent } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { SafeRelativePathSchema, type Baseline, type InitialBaselineApprovalAudit } from "../domain/schemas.js";
+import { SafeRelativePathSchema, type Baseline, type Claim, type InitialBaselineApprovalAudit } from "../domain/schemas.js";
 import {
   assertJournalIntegrity,
   hashText
@@ -63,7 +63,11 @@ export interface CommittedInitialBaselineApprovalRecord {
   audit: InitialBaselineApprovalAudit;
   baseline: Baseline;
   candidate: { id: string; path: string; hash: string };
-  claimAfterBindings: Array<{ claimId: string; version: number; hash: string }>;
+  claimAfterBindings: Array<{
+    claimId: string;
+    candidateHash: string;
+    acceptedSnapshot: { object: Claim; hash: string };
+  }>;
   auditPointer: string;
   journalPointer: string;
   baselinePointer: string;
@@ -132,7 +136,11 @@ export async function readCommittedInitialBaselineApprovalRecords(
       audit: journal.audit,
       baseline: journal.baseline.object,
       candidate: journal.candidate,
-      claimAfterBindings: journal.claims.map((claim) => ({ claimId: claim.claimId, version: claim.after.object.version, hash: claim.afterHash })),
+      claimAfterBindings: journal.claims.map((claim) => ({
+        claimId: claim.claimId,
+        candidateHash: claim.beforeHash,
+        acceptedSnapshot: { object: claim.after.object, hash: claim.afterHash }
+      })),
       auditPointer: safeProjectPointer(projectRoot, join(projectRoot, journal.auditFile.path)),
       journalPointer: safeProjectPointer(projectRoot, join(projectRoot, journalDirectory, entry.name)),
       baselinePointer: safeProjectPointer(projectRoot, join(projectRoot, journal.baseline.objectFile.path)),

@@ -2,10 +2,12 @@ import { StrictMode } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BaselineConfirmation } from "./baseline-confirmation";
-import { ResearchApiError } from "../../lib/api";
+import { ResearchApiError, type BaselineCandidateView } from "../../lib/api";
 import { HASH_A, HASH_B, projectFixture } from "../../test/fixtures";
 
 const HASH_C = "c".repeat(64);
+const HASH_D = "d".repeat(64);
+const HASH_E = "e".repeat(64);
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), { status, headers: { "Content-Type": "application/json" } });
@@ -14,6 +16,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 function candidateView() {
   return {
     state: "candidate" as const,
+    approvable: true,
     candidate: {
       id: "candidate_project_atlas",
       candidateHash: HASH_C,
@@ -23,12 +26,12 @@ function candidateView() {
     },
     claimBindings: [
       {
-        claimId: "claim_demand", candidateVersion: 1, currentVersion: 1, currentHash: HASH_A,
+        claimId: "claim_demand", candidateVersion: 1, candidateHash: HASH_A, candidateCurrent: true, currentVersion: 1, currentHash: HASH_A,
         currentStatus: "draft" as const, evidenceStrength: "insufficient" as const,
         pointer: "research/claims/claim_demand.md"
       },
       {
-        claimId: "claim_supply", candidateVersion: 1, currentVersion: 1, currentHash: HASH_B,
+        claimId: "claim_supply", candidateVersion: 1, candidateHash: HASH_B, candidateCurrent: true, currentVersion: 1, currentHash: HASH_B,
         currentStatus: "draft" as const, evidenceStrength: "insufficient" as const,
         pointer: "research/claims/claim_supply.md"
       }
@@ -63,7 +66,7 @@ function project() {
 }
 
 function acceptedView() {
-  const candidate = candidateView();
+  const { approvable: _approvable, ...candidate } = candidateView();
   return {
     ...candidate,
     state: "accepted" as const,
@@ -82,8 +85,22 @@ function acceptedView() {
       auditPointer: ".research/initial-baseline-approvals/audits/initial_baseline_approval_1.json",
       journalPointer: ".research/initial-baseline-approvals/journals/initial_baseline_approval_1.json"
     },
-    claimBindings: candidate.claimBindings.map((binding) => ({
-      ...binding, acceptedVersion: 2, currentVersion: 2, currentStatus: "active" as const
+    claimBindings: candidate.claimBindings.map(({ candidateCurrent: _candidateCurrent, ...binding }, index) => ({
+      ...binding,
+      acceptedVersion: 2,
+      acceptedSnapshot: {
+        title: index === 0 ? "Demand remains durable" : "Supply remains constrained",
+        statement: index === 0 ? "Infrastructure investment supports demand." : "Packaging capacity controls conversion.",
+        status: "active" as const,
+        evidenceStrength: "insufficient" as const,
+        version: 2,
+        openQuestions: index === 0 ? ["How durable is customer concentration?"] : [],
+        invalidationConditions: index === 0 ? ["Material demand contraction"] : ["Packaging capacity expands faster than demand"],
+        hash: index === 0 ? HASH_D : HASH_E
+      },
+      currentVersion: 2,
+      currentHash: index === 0 ? HASH_D : HASH_E,
+      currentStatus: "active" as const
     }))
   };
 }
@@ -131,7 +148,7 @@ describe("Baseline confirmation", () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(acceptedView())));
     const acceptedProject = project();
     acceptedProject.project.acceptedBaselineId = "candidate_project_atlas";
-    acceptedProject.claims = acceptedProject.claims.map((claim) => ({ ...claim, status: "active", version: 2 }));
+    acceptedProject.claims = acceptedProject.claims.map((claim, index) => ({ ...claim, status: "active", version: 2, currentHash: index === 0 ? HASH_D : HASH_E }));
     const acceptedRecord = acceptedView().accepted;
     acceptedProject.acceptedBaseline = {
       id: acceptedRecord.id, acceptedAt: acceptedRecord.acceptedAt, counts: acceptedRecord.counts, pointer: acceptedRecord.pointer
@@ -190,7 +207,7 @@ describe("Baseline confirmation", () => {
   it("fails closed when an accepted Baseline disagrees with the overview identity or pointer", async () => {
     const acceptedProject = project();
     acceptedProject.project.acceptedBaselineId = "candidate_project_atlas";
-    acceptedProject.claims = acceptedProject.claims.map((claim) => ({ ...claim, status: "active", version: 2 }));
+    acceptedProject.claims = acceptedProject.claims.map((claim, index) => ({ ...claim, status: "active", version: 2, currentHash: index === 0 ? HASH_D : HASH_E }));
     acceptedProject.acceptedBaseline = {
       id: "candidate_project_atlas", acceptedAt: "2026-09-01T03:00:00Z",
       counts: { claims: 2, facts: 10, relationships: 3, watchpoints: 4 },
@@ -205,6 +222,65 @@ describe("Baseline confirmation", () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(acceptedView())));
     render(<BaselineConfirmation project={acceptedProject} sessionAvailable onProjectRefresh={noProjectRefresh} onDirtyChange={() => undefined} />);
     expect(await screen.findByRole("alert")).toHaveTextContent("Baseline 数据不一致");
+  });
+
+  it("renders the accepted historical snapshot separately from current Claim divergence", async () => {
+    const currentProject = project();
+    currentProject.project.acceptedBaselineId = "candidate_project_atlas";
+    currentProject.acceptedBaseline = {
+      id: "candidate_project_atlas", acceptedAt: "2026-09-01T03:00:00Z",
+      counts: { claims: 2, facts: 10, relationships: 3, watchpoints: 4 },
+      pointer: ".research/baselines/candidate_project_atlas.json"
+    };
+    currentProject.claims = currentProject.claims.map((claim, index) => index === 0 ? {
+      ...claim,
+      title: `Current challenged demand ${"T".repeat(300)}`,
+      statement: `Current statement ${"S".repeat(500)}`,
+      status: "challenged",
+      evidenceStrength: "strong",
+      version: 3,
+      currentHash: "f".repeat(64),
+      openQuestions: [`Current question ${"Q".repeat(300)}`],
+      invalidationConditions: [`Current invalidation ${"I".repeat(300)}`]
+    } : { ...claim, status: "active", version: 2, currentHash: HASH_E });
+    const view = structuredClone(acceptedView()) as BaselineCandidateView;
+    if (view.state !== "accepted") throw new Error("accepted view required");
+    view.claimBindings[0] = {
+      ...view.claimBindings[0]!, currentVersion: 3, currentHash: "f".repeat(64), currentStatus: "challenged", evidenceStrength: "strong"
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(view)));
+
+    render(<BaselineConfirmation project={currentProject} sessionAvailable onProjectRefresh={async () => currentProject} onDirtyChange={() => undefined} />);
+
+    const acceptedClaim = await screen.findByRole("group", { name: /Demand remains durable Claim/ });
+    expect(acceptedClaim).toHaveTextContent("Infrastructure investment supports demand.");
+    expect(acceptedClaim).toHaveTextContent("active");
+    expect(acceptedClaim).toHaveTextContent("insufficient");
+    expect(acceptedClaim).not.toHaveTextContent("Current challenged demand");
+    const divergence = screen.getByRole("region", { name: "当前状态变化 Current divergence" });
+    expect(divergence).toHaveTextContent("Current challenged demand");
+    expect(divergence).toHaveTextContent("Current statement");
+    expect(divergence).toHaveTextContent("challenged");
+    expect(divergence).toHaveTextContent("strong");
+    expect(within(divergence).getByText(/Current challenged demand/)).toHaveClass("bounded-copy");
+    expect(within(divergence).getByText(/Current statement/)).toHaveClass("bounded-copy");
+  });
+
+  it("blocks a stale pending candidate and directs the analyst back to the Agent", async () => {
+    const currentProject = project();
+    currentProject.claims[0] = { ...currentProject.claims[0]!, currentHash: "f".repeat(64) };
+    const stale = candidateView();
+    stale.approvable = false;
+    stale.claimBindings[0] = { ...stale.claimBindings[0]!, currentHash: "f".repeat(64), candidateCurrent: false };
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(stale)));
+
+    render(<BaselineConfirmation project={currentProject} sessionAvailable onProjectRefresh={async () => currentProject} onDirtyChange={() => undefined} />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Baseline candidate 已过期");
+    expect(screen.getByRole("alert")).toHaveTextContent("claim_demand");
+    expect(screen.getByRole("alert")).toHaveTextContent("返回 Agent 重新构建 Baseline candidate");
+    expect(screen.queryByRole("button", { name: "确认并激活 Approve baseline" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
   });
 
   it("requires every Claim, explicit evidence acknowledgement, reviewer, and reason before approval", async () => {
@@ -233,12 +309,16 @@ describe("Baseline confirmation", () => {
     const reviewer = screen.getByLabelText("审核人 Reviewer");
     expect(reviewer).toHaveFocus();
     expect(reviewer).toHaveAttribute("aria-describedby", "baseline-reviewer-description baseline-reviewer-error");
+    expect(reviewer).toHaveAttribute("name", "reviewer");
+    expect(reviewer).toHaveAttribute("autocomplete", "off");
     fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
     fireEvent.click(submit);
     expect(screen.getByText("审核理由必填且不得超过 2000 字符")).toBeInTheDocument();
     const reason = screen.getByLabelText("审核理由 Reason");
     expect(reason).toHaveFocus();
     expect(reason).toHaveAttribute("aria-describedby", "baseline-reason-description baseline-reason-error");
+    expect(reason).toHaveAttribute("name", "reason");
+    expect(reason).toHaveAttribute("autocomplete", "off");
   });
 
   it("posts the exact complete Claim set and refetches Baseline plus overview only after success", async () => {
@@ -251,7 +331,7 @@ describe("Baseline confirmation", () => {
       counts: { claims: 2, facts: 10, relationships: 3, watchpoints: 4 },
       pointer: ".research/baselines/candidate_project_atlas.json"
     };
-    refreshedProject.claims = refreshedProject.claims.map((claim) => ({ ...claim, status: "active", version: 2 }));
+    refreshedProject.claims = refreshedProject.claims.map((claim, index) => ({ ...claim, status: "active", version: 2, currentHash: index === 0 ? HASH_D : HASH_E }));
     const onProjectRefresh = vi.fn(async () => refreshedProject);
     let baselineReads = 0;
     const fetcher = vi.fn<typeof fetch>(async (input, init) => {
@@ -333,7 +413,7 @@ describe("Baseline confirmation", () => {
     }
   });
 
-  it("refreshes overview and Baseline as one generation after 409 while preserving the form", async () => {
+  it("clears Claim confirmations when a 409 refresh returns a changed snapshot", async () => {
     addSession();
     const nextProject = project();
     nextProject.claims[0] = {
@@ -342,7 +422,7 @@ describe("Baseline confirmation", () => {
     const nextView = candidateView();
     nextView.candidate.candidateHash = "f".repeat(64);
     nextView.claimBindings[0] = {
-      ...nextView.claimBindings[0]!, candidateVersion: 2, currentVersion: 2, currentHash: "e".repeat(64)
+      ...nextView.claimBindings[0]!, candidateVersion: 2, candidateHash: "e".repeat(64), currentVersion: 2, currentHash: "e".repeat(64)
     };
     const projectRefresh = deferred<ReturnType<typeof project>>();
     const baselineRefresh = deferred<Response>();
@@ -369,11 +449,39 @@ describe("Baseline confirmation", () => {
     await act(async () => projectRefresh.resolve(nextProject));
 
     expect(await screen.findByText("Updated demand statement.")).toBeInTheDocument();
-    expect(screen.getByText("e".repeat(64))).toBeInTheDocument();
+    expect(screen.getAllByText("e".repeat(64))).toHaveLength(2);
     expect(screen.getByLabelText("审核人 Reviewer")).toHaveValue("owner");
     expect(screen.getByLabelText("审核理由 Reason")).toHaveValue("Preserve this stale review.");
-    expect(screen.getByLabelText("确认 Claim claim_demand")).toBeChecked();
+    expect(screen.getByLabelText("确认 Claim claim_demand")).not.toBeChecked();
+    expect(screen.getByLabelText(/我理解激活工作假设不等于提高证据强度/)).not.toBeChecked();
+    expect(screen.getByRole("status")).toHaveTextContent("研究快照已变化，请重新逐条确认");
+    fireEvent.click(screen.getByRole("button", { name: "确认并激活 Approve baseline" }));
+    expect(fetcher.mock.calls.filter(([input]) => String(input).endsWith("/approve-initial"))).toHaveLength(1);
+  });
+
+  it("preserves Claim confirmations when a 409 refresh returns the identical snapshot", async () => {
+    addSession();
+    let baselineReads = 0;
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith("/approve-initial")) return jsonResponse({ error: { code: "STALE_STATE", message: "safe", action: "refresh" } }, 409);
+      baselineReads += 1;
+      return jsonResponse(candidateView());
+    });
+    vi.stubGlobal("fetch", fetcher);
+    render(<BaselineConfirmation project={project()} sessionAvailable onProjectRefresh={async () => project()} onDirtyChange={() => undefined} />);
+    await screen.findByText("candidate_project_atlas");
+    for (const checkbox of screen.getAllByRole("checkbox")) fireEvent.click(checkbox);
+    fireEvent.change(screen.getByLabelText("审核人 Reviewer"), { target: { value: "owner" } });
+    fireEvent.change(screen.getByLabelText("审核理由 Reason"), { target: { value: "Preserve identical snapshot." } });
+    fireEvent.click(screen.getByRole("button", { name: "确认并激活 Approve baseline" }));
+    fireEvent.click(await screen.findByRole("button", { name: "刷新 Baseline Refresh" }));
+
+    expect(await screen.findByLabelText("确认 Claim claim_demand")).toBeChecked();
     expect(screen.getByLabelText(/我理解激活工作假设不等于提高证据强度/)).toBeChecked();
+    expect(screen.getByLabelText("审核人 Reviewer")).toHaveValue("owner");
+    expect(screen.getByLabelText("审核理由 Reason")).toHaveValue("Preserve identical snapshot.");
+    expect(screen.queryByText("研究快照已变化，请重新逐条确认")).not.toBeInTheDocument();
+    expect(baselineReads).toBe(2);
   });
 
   it("shows the failing side when either half of a paired refresh fails", async () => {

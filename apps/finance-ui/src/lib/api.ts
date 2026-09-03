@@ -264,7 +264,19 @@ const BaselineCandidateSummarySchema = z.object({
 const BaselineClaimBindingSchema = z.object({
   claimId: safeId,
   candidateVersion: z.number().int().positive(),
+  candidateHash: sha256,
+  candidateCurrent: z.boolean().optional(),
   acceptedVersion: z.number().int().positive().optional(),
+  acceptedSnapshot: z.object({
+    title: boundedText,
+    statement: boundedText,
+    status: z.enum(["draft", "active", "challenged", "invalidated", "archived"]),
+    evidenceStrength: z.enum(["insufficient", "weak", "moderate", "strong", "conflicted"]),
+    version: z.number().int().positive(),
+    openQuestions: z.array(boundedText).max(100),
+    invalidationConditions: z.array(boundedText).max(100),
+    hash: sha256
+  }).strict().optional(),
   currentVersion: z.number().int().positive(),
   currentHash: sha256,
   currentStatus: z.enum(["draft", "active", "challenged", "invalidated", "archived"]),
@@ -272,10 +284,13 @@ const BaselineClaimBindingSchema = z.object({
   pointer: safePointer
 }).strict();
 
-const BaselineClaimBindingsSchema = z.array(BaselineClaimBindingSchema).max(100).refine(
-  (bindings) => new Set(bindings.map((binding) => binding.claimId)).size === bindings.length,
-  "Baseline Claim bindings must be unique"
-);
+function candidateBindingIsCurrent(binding: z.infer<typeof BaselineClaimBindingSchema>): boolean {
+  return binding.candidateVersion === binding.currentVersion
+    && binding.candidateHash === binding.currentHash
+    && binding.currentStatus === "draft";
+}
+
+const BaselineClaimBindingsSchema = z.array(BaselineClaimBindingSchema).max(100);
 
 const boundedClaimVersions = z.record(safeId, z.number().int().positive()).refine(
   (versions) => Object.keys(versions).length <= 100,
@@ -284,7 +299,7 @@ const boundedClaimVersions = z.record(safeId, z.number().int().positive()).refin
 
 export const BaselineCandidateViewSchema = z.discriminatedUnion("state", [
   z.object({ state: z.literal("none"), claimBindings: BaselineClaimBindingsSchema }).strict(),
-  z.object({ state: z.literal("candidate"), candidate: BaselineCandidateSummarySchema, claimBindings: BaselineClaimBindingsSchema }).strict(),
+  z.object({ state: z.literal("candidate"), candidate: BaselineCandidateSummarySchema, approvable: z.boolean(), claimBindings: BaselineClaimBindingsSchema }).strict(),
   z.object({
     state: z.literal("accepted"),
     candidate: BaselineCandidateSummarySchema,
@@ -319,8 +334,15 @@ export const BaselineCandidateViewSchema = z.discriminatedUnion("state", [
     context.addIssue({ code: "custom", path: ["candidate", "counts", "claims"], message: "Baseline Claim count must match bindings" });
   }
   if (view.state === "candidate") {
+    const expectedApprovable = bindings.every(candidateBindingIsCurrent);
+    if (view.approvable !== expectedApprovable) {
+      context.addIssue({ code: "custom", path: ["approvable"], message: "candidate approvable flag must match Claim bindings" });
+    }
     for (const [index, binding] of bindings.entries()) {
-      if (binding.acceptedVersion !== undefined || binding.currentVersion < binding.candidateVersion) {
+      const expectedCurrent = candidateBindingIsCurrent(binding);
+      if (binding.candidateCurrent !== expectedCurrent
+        || binding.acceptedVersion !== undefined
+        || binding.acceptedSnapshot !== undefined) {
         context.addIssue({ code: "custom", path: ["claimBindings", index], message: "pending Claim binding versions are inconsistent" });
       }
     }
@@ -342,10 +364,19 @@ export const BaselineCandidateViewSchema = z.discriminatedUnion("state", [
   }
   for (const [index, binding] of bindings.entries()) {
     const acceptedVersion = view.accepted.claimVersions[binding.claimId];
-    if (binding.acceptedVersion === undefined
+    const snapshot = binding.acceptedSnapshot;
+    if (binding.candidateCurrent !== undefined
+      || binding.acceptedVersion === undefined
+      || snapshot === undefined
       || acceptedVersion !== binding.acceptedVersion
       || binding.acceptedVersion !== binding.candidateVersion + 1
-      || binding.currentVersion < binding.acceptedVersion) {
+      || snapshot.version !== binding.acceptedVersion
+      || snapshot.status !== "active"
+      || snapshot.hash === binding.candidateHash
+      || binding.currentVersion < binding.acceptedVersion
+      || (binding.currentVersion === binding.acceptedVersion && (binding.currentHash !== snapshot.hash
+        || binding.currentStatus !== snapshot.status
+        || binding.evidenceStrength !== snapshot.evidenceStrength))) {
       context.addIssue({ code: "custom", path: ["claimBindings", index], message: "accepted Claim binding versions are inconsistent" });
     }
   }

@@ -625,9 +625,12 @@ async function readBaselineViewInternal(projectRoot: string, manifest: Manifest,
     const claimBindings = Object.entries(candidate.claimVersions).sort(([left], [right]) => compareOrdinal(left, right)).map(([claimId, candidateVersion]) => {
       const current = currentClaims.get(claimId);
       if (!current) throw new Error("baseline candidate references an orphan Claim");
-      return { claimId, candidateVersion, currentVersion: current.object.version, currentHash: current.hash, currentStatus: current.object.status, evidenceStrength: current.object.evidenceStrength, pointer: current.pointer };
+      const candidateHash = candidate.contentBindings.claims[claimId];
+      if (!candidateHash) throw new Error("baseline candidate Claim content binding is missing");
+      const candidateCurrent = candidateVersion === current.object.version && candidateHash === current.hash && current.object.status === "draft";
+      return { claimId, candidateVersion, candidateHash, candidateCurrent, currentVersion: current.object.version, currentHash: current.hash, currentStatus: current.object.status, evidenceStrength: current.object.evidenceStrength, pointer: current.pointer };
     });
-    return BaselineCandidateViewSchema.parse({ state: "candidate", candidate: baseCandidate, claimBindings });
+    return BaselineCandidateViewSchema.parse({ state: "candidate", candidate: baseCandidate, approvable: claimBindings.every((binding) => binding.candidateCurrent), claimBindings });
   }
 
   const acceptedPointer = pointerForId(".research/baselines", manifest.acceptedBaselineId, "json");
@@ -659,13 +662,31 @@ async function readBaselineViewInternal(projectRoot: string, manifest: Manifest,
     const transition = transitions.get(claimId);
     const acceptedVersion = accepted.claimVersions[claimId];
     const acceptedBinding = acceptedClaimBindings.get(claimId);
-    if (!current || !transition || !acceptedBinding || acceptedVersion === undefined || transition.beforeVersion !== candidateVersion || transition.afterVersion !== acceptedVersion || acceptedBinding.version !== acceptedVersion || current.object.version < acceptedVersion || (current.object.version === acceptedVersion && current.hash !== acceptedBinding.hash)) {
+    const candidateHash = candidate.contentBindings.claims[claimId];
+    if (!current || !transition || !acceptedBinding || !candidateHash || acceptedVersion === undefined
+      || transition.beforeVersion !== candidateVersion
+      || transition.afterVersion !== acceptedVersion
+      || acceptedBinding.candidateHash !== candidateHash
+      || acceptedBinding.acceptedSnapshot.object.version !== acceptedVersion
+      || current.object.version < acceptedVersion
+      || (current.object.version === acceptedVersion && current.hash !== acceptedBinding.acceptedSnapshot.hash)) {
       throw new Error("accepted baseline Claim binding mismatch or orphan");
     }
     return {
       claimId,
       candidateVersion,
+      candidateHash,
       acceptedVersion,
+      acceptedSnapshot: {
+        title: bounded(acceptedBinding.acceptedSnapshot.object.title, 2_000),
+        statement: bounded(acceptedBinding.acceptedSnapshot.object.statement, 2_000),
+        status: acceptedBinding.acceptedSnapshot.object.status,
+        evidenceStrength: acceptedBinding.acceptedSnapshot.object.evidenceStrength,
+        version: acceptedBinding.acceptedSnapshot.object.version,
+        openQuestions: acceptedBinding.acceptedSnapshot.object.openQuestions.slice(0, 100).map((question) => bounded(question, 2_000)),
+        invalidationConditions: acceptedBinding.acceptedSnapshot.object.invalidationConditions.slice(0, 100).map((condition) => bounded(condition, 2_000)),
+        hash: acceptedBinding.acceptedSnapshot.hash
+      },
       currentVersion: current.object.version,
       currentHash: current.hash,
       currentStatus: current.object.status,

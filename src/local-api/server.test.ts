@@ -759,6 +759,38 @@ describe("loopback local Research API", { timeout: 30_000 }, () => {
     expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
   });
 
+  it("rejects a stale pending Baseline before attempting approval with current Claim fields", async () => {
+    const fixture = await createFixture({ baselineCandidate: true });
+    const baseline = fixture.baselineCandidate!;
+    const claimStore = new MarkdownObjectStore({ root: fixture.root, directory: "research/claims", schema: ClaimSchema });
+    const claim = await claimStore.read("claim_demand");
+    await claimStore.write(claim.object, `${claim.body}\nChanged after candidate build.\n`);
+    const handle = await start(fixture);
+    const view = await call(handle, { path: "/api/baseline-candidate" });
+    expect(view.json).toMatchObject({ state: "candidate", approvable: false, claimBindings: [{ candidateCurrent: false }] });
+    const binding = (view.json as { claimBindings: Array<{ currentVersion: number; currentHash: string; evidenceStrength: string }> }).claimBindings[0]!;
+
+    const result = await call(handle, {
+      method: "POST",
+      path: `/api/baseline-candidate/${baseline.id}/approve-initial`,
+      headers: mutationHeaders(handle),
+      body: JSON.stringify({
+        expectedCandidateHash: baseline.candidateHash,
+        claimApprovals: [{
+          claimId: "claim_demand",
+          expectedVersion: binding.currentVersion,
+          expectedClaimHash: binding.currentHash,
+          expectedEvidenceStrength: binding.evidenceStrength
+        }],
+        reviewer: "project_owner",
+        reason: "A stale candidate must be rebuilt."
+      })
+    });
+    expect(result.status).toBe(409);
+    expect(result.json).toMatchObject({ error: { code: "STALE_STATE", action: "refresh" } });
+    expect(parseManifest(await readFile(join(fixture.root, "research-project.yaml"), "utf8")).acceptedBaselineId).toBeUndefined();
+  });
+
   it("recovers the same prepared initial Baseline approval through the guarded route", async () => {
     const fixture = await createFixture({ baselineCandidate: true });
     const baseline = fixture.baselineCandidate!;
